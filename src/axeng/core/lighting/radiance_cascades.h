@@ -198,12 +198,14 @@ namespace ax
 		wgpu::TextureFormat m_lightMapFormat{ wgpu::TextureFormat::Undefined };
 		wgpu::BindGroupLayout m_layout{};
 		wgpu::RenderPipeline m_circlePipeline{}, m_emitterPipeline{}, m_seedPipeline{}, m_jumpPipeline{},
-			m_distancePipeline{}, m_cascadePipeline{}, m_resolvePipeline{}, m_resolveBlendPipeline{}, m_combinePipeline{}, m_stampPipeline{};
+			m_distancePipeline{}, m_cascadePipeline{}, m_resolvePipeline{}, m_resolveBlendPipeline{}, m_combinePipeline{}, m_stampPipeline{},
+			m_interiorPipeline{};
 		gpu::TrackedBuffer m_uniforms{}, m_lights{}, m_circles{}, m_bodies{}, m_bodiesWriteStandIn{}, m_bodiesReadStandIn{};
 		std::size_t m_lightCapacity{}, m_circleCapacity{};
 		wgpu::Sampler m_sampler{};
 		// Occluders and lights' discs are drawn apart and combined into the scene.
-		Target m_occluders{}, m_discs{}, m_scene{}, m_jump[2]{}, m_distance{}, m_cascade[2]{};
+		// m_interior: the light inside occluders at each texel (fs_interior), which the resolve samples.
+		Target m_occluders{}, m_discs{}, m_scene{}, m_jump[2]{}, m_distance{}, m_cascade[2]{}, m_interior{};
 		Target m_dummyFloat{}, m_dummyUint{};
 		// Set (from an error scope's callback, maybe a frame or two later) when the GPU had no memory for the targets.
 		std::shared_ptr<std::atomic<bool>> m_outOfMemory{ std::make_shared<std::atomic<bool>>(false) };

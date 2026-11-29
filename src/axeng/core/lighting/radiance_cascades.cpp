@@ -260,6 +260,7 @@ bool ax::RadianceCascades::init(const wgpu::Device& device, wgpu::TextureFormat 
 	m_cascadePipeline = pipeline("vs_full", "fs_cascade", { s_cascade_format });
 	m_combinePipeline = pipeline("vs_full", "fs_combine", { radiance_scene_format });
 	m_stampPipeline = pipeline("vs_full", "fs_stamp", { radiance_scene_format });
+	m_interiorPipeline = pipeline("vs_full", "fs_interior", { radiance_scene_format });
 
 	wgpu::BufferDescriptor uniformDesc{};
 	uniformDesc.size = s_slot_stride * s_slots;
@@ -305,7 +306,8 @@ bool ax::RadianceCascades::init(const wgpu::Device& device, wgpu::TextureFormat 
 	m_dummyUint = dummy(wgpu::TextureFormat::R32Uint, "Radiance dummy uint");
 
 	if (!m_circlePipeline || !m_emitterPipeline || !m_seedPipeline || !m_jumpPipeline || !m_distancePipeline
-		|| !m_resolvePipeline || !m_resolveBlendPipeline || !m_cascadePipeline || !m_combinePipeline || !m_stampPipeline)
+		|| !m_resolvePipeline || !m_resolveBlendPipeline || !m_cascadePipeline || !m_combinePipeline || !m_stampPipeline
+		|| !m_interiorPipeline)
 	{
 		spdlog::error("Failed to create the radiance cascades pipelines.");
 		m_cascadePipeline = {};
@@ -329,7 +331,7 @@ void ax::RadianceCascades::ensure_storage(const wgpu::Device& device, gpu::Track
 
 void ax::RadianceCascades::release_targets()
 {
-	for (auto* target : { &m_occluders, &m_discs, &m_scene, &m_jump[0], &m_jump[1], &m_distance, &m_cascade[0], &m_cascade[1] })
+	for (auto* target : { &m_occluders, &m_discs, &m_scene, &m_jump[0], &m_jump[1], &m_distance, &m_cascade[0], &m_cascade[1], &m_interior })
 	{
 		if (target->texture)
 			target->texture.Destroy();
@@ -367,6 +369,7 @@ bool ax::RadianceCascades::ensure_targets(const wgpu::Device& device, std::uint3
 	m_distance = make(width, height, s_distance_format, "Radiance distance");
 	m_cascade[0] = make(width / probeSpacing, height / probeSpacing, s_cascade_format, "Radiance cascade A");
 	m_cascade[1] = make(width / probeSpacing, height / probeSpacing, s_cascade_format, "Radiance cascade B");
+	m_interior = make(width, height, radiance_scene_format, "Radiance interior light");
 	device.PopErrorScope(wgpu::CallbackMode::AllowSpontaneous,
 		[flag = m_outOfMemory](wgpu::PopErrorScopeStatus status, wgpu::ErrorType type, wgpu::StringView)
 		{
@@ -374,7 +377,7 @@ bool ax::RadianceCascades::ensure_targets(const wgpu::Device& device, std::uint3
 				flag->store(true);
 		});
 	const bool ok{ m_occluders.view && m_discs.view && m_scene.view && m_jump[0].view && m_jump[1].view && m_distance.view
-		&& m_cascade[0].view && m_cascade[1].view };
+		&& m_cascade[0].view && m_cascade[1].view && m_interior.view };
 	m_width = ok ? width : 0;
 	m_height = ok ? height : 0;
 	m_probeSpacing = ok ? probeSpacing : 0;
@@ -649,7 +652,10 @@ void ax::RadianceCascades::encode(const wgpu::Device& device, const wgpu::Queue&
 				"Radiance cascade");
 	}
 
-	m_resolveGroup = bind(device, {}, m_scene.view, m_distance.view, m_cascade[0].view, {}, {});
+	// The light inside occluders, at each texel near one, for the resolve to sample.
+	fullscreen(m_interiorPipeline, m_interior.view, bind(device, {}, m_scene.view, m_distance.view, m_cascade[0].view, {}, {}),
+		sceneOffset, "Radiance cascade interior");
+	m_resolveGroup = bind(device, {}, m_scene.view, m_distance.view, m_cascade[0].view, m_interior.view, {});
 	m_grid = grid;
 	m_resolveOffset = sceneOffset;
 	std::memcpy(m_resolveUniforms.data(), &base, sizeof(base));

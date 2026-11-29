@@ -659,6 +659,18 @@ fn interior(g: vec2<f32>) -> vec4<f32> {
 	return vec4<f32>(0.0, 0.0, 0.0, 1.0);
 }
 
+// The light inside occluders (interior()), worked out once a trace at each texel within two of a solid, for the resolve
+// to sample between texels instead of marching from every pixel of the light map (texE there). Farther out it is never
+// read, and holds what interior() gives with nothing to see.
+@fragment
+fn fs_interior(in_: FullscreenOut) -> @location(0) vec4<f32> {
+	let g = in_.pos.xy;
+	if (smooth_distance(g) >= 2.0) {
+		return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+	}
+	return interior(g);
+}
+
 @fragment
 fn fs_resolve(in_: FullscreenOut) -> @location(0) vec4<f32> {
 	let screen = in_.pos.xy * rc.view.w;
@@ -682,7 +694,7 @@ fn fs_resolve(in_: FullscreenOut) -> @location(0) vec4<f32> {
 		let open = (1.0 - inside) * open_share(g);
 		light = vec4<f32>(0.0);
 		if (open < 1.0) {
-			light = interior(g) * (1.0 - open);
+			light = textureSampleLevel(texE, samp, g / rc.grid.xy, 0.0) * (1.0 - open);
 		}
 		if (open > 0.0) {
 			light += gather(g, false) * open;
