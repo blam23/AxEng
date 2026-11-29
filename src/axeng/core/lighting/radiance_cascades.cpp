@@ -122,7 +122,10 @@ ax::RadianceGrid ax::radiance_grid(const LightView& view, const RadianceSettings
 	const auto snap{ grid.probeSpacing << (grid.cascades - 1) };
 	const auto snapWorld{ static_cast<float>(snap) / grid.texelsPerPixel };
 	grid.origin = glm::floor(low / snapWorld) * snapWorld;
-	const auto extent{ (high - grid.origin) * grid.texelsPerPixel };
+	// Sized for wherever the snapping puts the origin (it lies less than one snap below low), so the grid keeps its size
+	// as the view moves: sized from the origin, it gained and lost a column as the snapping moved, and every change made
+	// all its targets again and traced afresh.
+	const auto extent{ (high - low) * grid.texelsPerPixel + glm::vec2{ static_cast<float>(snap) } };
 	const auto padded{ [&](float texelsNeeded)
 	{
 		return std::max<std::uint32_t>(snap, static_cast<std::uint32_t>(std::ceil(texelsNeeded / static_cast<float>(snap))) * snap);

@@ -742,6 +742,26 @@ TEST(RadianceGrid, CoversTheViewAndMarginSnappedToTheCoarsestProbes)
 	EXPECT_EQ(ax::radiance_grid(moved, radiance, 100.0f).origin, grid.origin);
 }
 
+TEST(RadianceGrid, KeepsItsSizeAsTheViewMoves)
+{
+	// However the snapping moves the origin, the grid covers the view and margin at one size, so its targets are not made
+	// again as the camera pans.
+	const ax::RadianceSettings radiance{ .enabled = true, .divisor = 2, .probeSpacing = 1, .margin = 20.0f };
+	ax::LightView view{ .viewport = { 200.0f, 100.0f }, .cameraPosition = { 13.0f, -7.0f }, .zoom = 2.0f };
+	const auto first{ ax::radiance_grid(view, radiance, 100.0f) };
+	for (int step{}; step < 64; ++step)
+	{
+		view.cameraPosition += glm::vec2{ 0.37f, -0.23f };
+		const auto grid{ ax::radiance_grid(view, radiance, 100.0f) };
+		EXPECT_EQ(grid.width, first.width);
+		EXPECT_EQ(grid.height, first.height);
+		EXPECT_LE(grid.world_min().x, view.cameraPosition.x - 50.0f - 20.0f);
+		EXPECT_GE(grid.world_max().x, view.cameraPosition.x + 50.0f + 20.0f);
+		EXPECT_LE(grid.world_min().y, view.cameraPosition.y - 25.0f - 20.0f);
+		EXPECT_GE(grid.world_max().y, view.cameraPosition.y + 25.0f + 20.0f);
+	}
+}
+
 TEST(RadianceGrid, CoarsensToStayWithinTheTexelBudget)
 {
 	// A large high-DPI fullscreen view with its margin: too many texels at the zoom's density.
