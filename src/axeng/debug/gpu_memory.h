@@ -113,4 +113,8 @@ namespace ax::gpu
 	void destroy_released();
 	// Released textures waiting for destroy_released.
 	std::size_t pending_destroys();
+
+	// Called at engine teardown, after the device's owners are gone. Warns about each allocation still live (something
+	// holding a GPU object past shutdown) and drops the pending destroys.
+	void shutdown();
 }

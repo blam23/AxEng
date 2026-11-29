@@ -8,6 +8,7 @@
 #include "axeng/core/input/mouse.h"
 #include "axeng/core/shapes/debug_shapes.h"
 #include "axeng/core/shapes/shape_renderer.h"
+#include "axeng/core/materials/texture_filter.h"
 
 #include "spdlog/spdlog.h"
 
@@ -198,8 +199,13 @@ ax::Window::~Window()
 
 			if (s_windows.size() == 0)
 			{
+				// The last window takes down the shared GPU state while the device is still alive, in this order:
+				// users of the renderers first, then the renderers, then the destroys their releases queued.
+				DebugShapes::clear();
+				TextureFilter::shutdown();
 				ShapeRenderer::shutdown();
 				MaterialRenderer::shutdown();
+				gpu::destroy_released();
 				if (s_imgui_initialized)
 				{
 					ImGui_ImplGlfw_Shutdown();

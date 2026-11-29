@@ -1,6 +1,7 @@
 #include "axeng/core/axeng.h"
 #include "imgui.h"
 #include "axeng/core/lua/external/lua_libs.h"
+#include "axeng/debug/gpu_memory.h"
 
 void ax::init()
 {
@@ -14,6 +15,9 @@ void ax::init()
 
 void ax::teardown()
 {
+	// Every GPU object is released by now (the last window shuts the shared renderers down); this reports any that
+	// are not, before logging goes.
+	gpu::shutdown();
 	debug::ViewManager::teardown_console_logging();
 	ax::teardown_glfw();
 }

@@ -486,15 +486,19 @@ void ax::Application::cleanup()
 
 	m_scripts.cleanup({});
 
-	if (m_window)
-		m_window = nullptr;
-
+	// Everything holding GPU objects goes before the window, which owns the device: the native module (its renderers
+	// hold textures), then temporary and loaded textures.
+	m_nativeModule.reset();
 	{
 		std::lock_guard lock{ m_tempTexturesMutex };
 		for (const auto& entry : m_tempTextures)
 			entry.second->active.store(false, std::memory_order_relaxed);
 		m_tempTextures.clear();
 	}
+	m_textures.unload_all({});
+
+	if (m_window)
+		m_window = nullptr;
 
 	ax::Resource::cleanup_loader(m_loader);
 }

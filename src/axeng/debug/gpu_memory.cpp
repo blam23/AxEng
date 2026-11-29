@@ -106,6 +106,19 @@ std::size_t ax::gpu::pending_destroys()
 	return s_pendingDestroys.size();
 }
 
+void ax::gpu::shutdown()
+{
+	std::vector<std::function<void()>> pending;
+	{
+		std::lock_guard lock{ s_mutex };
+		for (const auto& [id, allocation] : s_live)
+			spdlog::warn("<GpuMemory> Still live at shutdown: {} '{}' ({}, {}).",
+				allocation.kind == AllocationKind::Buffer ? "buffer" : "texture", allocation.name, allocation.category,
+				format_bytes(allocation.bytes));
+		pending.swap(s_pendingDestroys);
+	}
+}
+
 std::string ax::gpu::format_bytes(std::uint64_t bytes)
 {
 	constexpr const char* units[]{ "B", "KiB", "MiB", "GiB" };
