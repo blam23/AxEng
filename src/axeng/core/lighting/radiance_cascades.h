@@ -61,6 +61,10 @@ namespace ax
 		float minLightTexels{ 6.0f };
 		// 0 off, 1 scene (occluders and emitters), 2 distance field, 3 traced light only, 4 sky visibility.
 		std::uint32_t debugView{ 0 };
+		// Traces at most once every this many frames while the grid keeps its size and density: in between, the last
+		// trace (fixed in the world) is resolved again for the new view, so changes to lights and occluders show up to
+		// traceInterval - 1 frames late. 1 traces every frame anything changed.
+		std::uint32_t traceInterval{ 1 };
 
 		bool operator==(const RadianceSettings&) const = default;
 	};
@@ -212,6 +216,8 @@ namespace ax
 		bool m_ready{};
 		GpuPassTimer* m_timer{};
 		std::uint64_t m_signature{};
+		// Frames since the last trace (for RadianceSettings::traceInterval).
+		std::uint32_t m_sinceTrace{};
 		bool m_reused{};
 		RadianceGrid m_grid{};
 		Stats m_stats{};

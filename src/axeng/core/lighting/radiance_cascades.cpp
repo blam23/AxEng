@@ -467,6 +467,17 @@ void ax::RadianceCascades::encode(const wgpu::Device& device, const wgpu::Queue&
 		m_reused = true;
 		return;
 	}
+	// Something changed, but the last trace is recent enough: it still lies where it was in the world, so it is
+	// resolved for this view and traced again on a later frame.
+	const bool sameShape{ m_ready && m_width == grid.width && m_height == grid.height && m_probeSpacing == grid.probeSpacing
+		&& m_grid.texelsPerPixel == grid.texelsPerPixel && m_grid.cascades == grid.cascades };
+	if (sameShape && ++m_sinceTrace < std::max(settings.traceInterval, 1u))
+	{
+		refresh_resolve(queue, view, lightMapDivisor, ambient, &settings);
+		m_reused = true;
+		return;
+	}
+	m_sinceTrace = 0;
 	m_signature = knowable ? signature : 0;
 	m_ready = false;
 	m_stats = {};

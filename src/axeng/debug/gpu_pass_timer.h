@@ -48,7 +48,8 @@ namespace ax
 		const std::vector<Timing>& last() const noexcept { return m_last; }
 
 	private:
-		static constexpr std::uint32_t s_max_passes{ 64 };
+		// Passes past this many in a frame go untimed; a busy lit frame (shadows, mist, weather) passed 64.
+		static constexpr std::uint32_t s_max_passes{ 256 };
 		static constexpr std::uint32_t s_slots{ 4 };
 		enum class SlotState { free, recorded, submitted, mapping, ready };
 		struct Slot
