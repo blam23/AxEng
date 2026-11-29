@@ -102,6 +102,18 @@ namespace
 		wgpu::RenderPipeline opaquePipeline;
 		wgpu::RenderPipeline translucentPipeline;
 		wgpu::RenderPipeline heightPipeline;
+		// Building pipelines compiles the shader, which takes milliseconds: each config's set is kept, so switching
+		// between render targets of different formats only swaps them.
+		struct PipelineSet
+		{
+			ax::ShapeRendererConfig config;
+			wgpu::RenderPipeline opaque;
+			wgpu::RenderPipeline translucent;
+			wgpu::RenderPipeline height;
+		};
+		std::vector<PipelineSet> pipelineSets;
+		wgpu::ShaderModule shader;
+		wgpu::PipelineLayout pipelineLayout;
 		ax::gpu::TrackedBuffer viewBuffer;
 		wgpu::BindGroup viewBindGroup;
 		// Group 1: the draw's surfaces and the polygon points their edges are measured from.
@@ -1090,9 +1102,39 @@ bool ax::ShapeRenderer::init(const wgpu::Device& device, const ShapeRendererConf
 		return false;
 	}
 
-	if (s_state && s_state->device.Get() == device.Get() && s_state->config == config)
+	if (s_state && s_state->device.Get() == device.Get())
+	{
+		auto& state{ *s_state };
+		if (state.config == config)
+			return true;
+		// The buffers, bind groups and view stay: only the pipelines depend on the config.
+		const auto use = [&state](const State::PipelineSet& set)
+		{
+			state.config = set.config;
+			state.opaquePipeline = set.opaque;
+			state.translucentPipeline = set.translucent;
+			state.heightPipeline = set.height;
+		};
+		if (const auto found{ std::ranges::find(state.pipelineSets, config, &State::PipelineSet::config) };
+			found != state.pipelineSets.end())
+		{
+			use(*found);
+			return true;
+		}
+		ZoneScopedN("ShapeRenderer::init pipelines");
+		state.config = config;
+		State::PipelineSet set{
+			.config = config,
+			.opaque = create_pipeline(state, state.shader, state.pipelineLayout, false),
+			.translucent = create_pipeline(state, state.shader, state.pipelineLayout, true),
+			.height = create_pipeline(state, state.shader, state.pipelineLayout, true, Output::Height),
+		};
+		use(set);
+		state.pipelineSets.push_back(std::move(set));
 		return true;
+	}
 
+	ZoneScopedN("ShapeRenderer::init rebuild");
 	auto state{ std::make_unique<State>() };
 	state->device = device;
 	state->queue = device.GetQueue();
@@ -1181,6 +1223,9 @@ bool ax::ShapeRenderer::init(const wgpu::Device& device, const ShapeRendererConf
 	state->opaquePipeline = create_pipeline(*state, shader, layout, false);
 	state->translucentPipeline = create_pipeline(*state, shader, layout, true);
 	state->heightPipeline = create_pipeline(*state, shader, layout, true, Output::Height);
+	state->shader = shader;
+	state->pipelineLayout = layout;
+	state->pipelineSets.push_back({ config, state->opaquePipeline, state->translucentPipeline, state->heightPipeline });
 
 	// Keep the current view so re-initialising (e.g. on resize) mid-frame keeps working.
 	if (s_state)

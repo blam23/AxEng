@@ -1716,7 +1716,12 @@ wgpu::RenderPipeline ax::Window::setup_pending_pipeline(wgpu::TextureFormat form
 
 void ax::Window::draw_pending_batch(const PendingDrawBatch& batch, const wgpu::TextureView& screenView)
 {
-	const auto targetView{ batch.target != nullptr ? batch.target->view() : screenView };
+	ZoneScopedN("Window::pending-batch");
+	wgpu::TextureView targetView{};
+	{
+		ZoneScopedN("Pending batch: target view");
+		targetView = batch.target != nullptr ? batch.target->view() : screenView;
+	}
 	const auto format{ batch.target != nullptr ? batch.target->texture().GetFormat() : m_surfaceFormat };
 	const auto width{ batch.target != nullptr ? batch.target->width() : m_width };
 	const auto height{ batch.target != nullptr ? batch.target->height() : m_height };
@@ -1740,7 +1745,10 @@ void ax::Window::draw_pending_batch(const PendingDrawBatch& batch, const wgpu::T
 	const auto runAfter = [&batch, this]
 	{
 		if (batch.after)
+		{
+			ZoneScopedN("Pending batch: after");
 			batch.after(m_device, m_queue);
+		}
 	};
 	if (batch.shapes.empty() && sprites.empty())
 	{
@@ -1748,23 +1756,29 @@ void ax::Window::draw_pending_batch(const PendingDrawBatch& batch, const wgpu::T
 		return;
 	}
 
-	std::optional<std::pair<bool, bool>> checked{};
-	for (const auto* sprite : sprites)
 	{
-		const std::pair variant{ sprite->tex->distance_field(), sprite->gpuData.screenSpace != 0 };
-		if (checked == variant)
-			continue;
-		if (setup_pending_pipeline(format, variant.first, variant.second).Get() == nullptr)
-			return;
-		checked = variant;
+		ZoneScopedN("Pending batch: sprite pipelines");
+		std::optional<std::pair<bool, bool>> checked{};
+		for (const auto* sprite : sprites)
+		{
+			const std::pair variant{ sprite->tex->distance_field(), sprite->gpuData.screenSpace != 0 };
+			if (checked == variant)
+				continue;
+			if (setup_pending_pipeline(format, variant.first, variant.second).Get() == nullptr)
+				return;
+			checked = variant;
+		}
 	}
 
-	if (!ShapeRenderer::init(m_device, {
-		.colourFormat = format,
-		.depthFormat = wgpu::TextureFormat::Undefined,
-		.sampleCount = 1,
-	}))
-		return;
+	{
+		ZoneScopedN("Pending batch: shape renderer init");
+		if (!ShapeRenderer::init(m_device, {
+			.colourFormat = format,
+			.depthFormat = wgpu::TextureFormat::Undefined,
+			.sampleCount = 1,
+		}))
+			return;
+	}
 
 	const ShapeView shapeView
 	{
@@ -1782,16 +1796,21 @@ void ax::Window::draw_pending_batch(const PendingDrawBatch& batch, const wgpu::T
 
 	wgpu::CommandEncoderDescriptor encoderDesc{};
 	encoderDesc.label = "pending draw encoder";
-	auto encoder{ m_device.CreateCommandEncoder(&encoderDesc) };
-	wgpu::RenderPassColorAttachment colorAttachment{};
-	colorAttachment.view = targetView;
-	colorAttachment.depthSlice = wgpu::kDepthSliceUndefined;
-	colorAttachment.loadOp = wgpu::LoadOp::Load;
-	colorAttachment.storeOp = wgpu::StoreOp::Store;
-	wgpu::RenderPassDescriptor passDesc{};
-	passDesc.colorAttachmentCount = 1;
-	passDesc.colorAttachments = &colorAttachment;
-	auto pass{ encoder.BeginRenderPass(&passDesc) };
+	wgpu::CommandEncoder encoder{};
+	wgpu::RenderPassEncoder pass{};
+	{
+		ZoneScopedN("Pending batch: begin pass");
+		encoder = m_device.CreateCommandEncoder(&encoderDesc);
+		wgpu::RenderPassColorAttachment colorAttachment{};
+		colorAttachment.view = targetView;
+		colorAttachment.depthSlice = wgpu::kDepthSliceUndefined;
+		colorAttachment.loadOp = wgpu::LoadOp::Load;
+		colorAttachment.storeOp = wgpu::StoreOp::Store;
+		wgpu::RenderPassDescriptor passDesc{};
+		passDesc.colorAttachmentCount = 1;
+		passDesc.colorAttachments = &colorAttachment;
+		pass = encoder.BeginRenderPass(&passDesc);
+	}
 
 	if (!sprites.empty())
 	{
@@ -1851,11 +1870,14 @@ void ax::Window::draw_pending_batch(const PendingDrawBatch& batch, const wgpu::T
 			ShapeRenderer::draw(pass, batch.shapes);
 	}
 
-	pass.End();
-	wgpu::CommandBufferDescriptor commandDesc{};
-	commandDesc.label = "pending draw command buffer";
-	auto command{ encoder.Finish(&commandDesc) };
-	m_queue.Submit(1, &command);
+	{
+		ZoneScopedN("Pending batch: finish and submit");
+		pass.End();
+		wgpu::CommandBufferDescriptor commandDesc{};
+		commandDesc.label = "pending draw command buffer";
+		auto command{ encoder.Finish(&commandDesc) };
+		m_queue.Submit(1, &command);
+	}
 	if (batch.target != nullptr)
 		batch.target->m_gpuModified = true;
 	runAfter();
@@ -2795,6 +2817,7 @@ bool ax::Window::run_wgpu_render_pass(double delta, std::future<wgpu::SurfaceTex
 		ZoneScopedN("Window::encoder-setup");
 		encoder = m_device.CreateCommandEncoder(&encoderDesc);
 
+		ZoneNamedN(encoderShapesZone, "Window::encoder-setup shapes", true);
 		float vp[8] = {
 			static_cast<float>(m_width), static_cast<float>(m_height), 0.f, 0.f,
 			m_camera.position().x, m_camera.position().y, m_camera.zoom(), 0.f,
@@ -3478,7 +3501,10 @@ bool ax::Window::run_wgpu_render_pass(double delta, std::future<wgpu::SurfaceTex
 			}
 
 			// Every submit of the frame is in: what was released during it can be destroyed now.
-			gpu::destroy_released();
+			{
+				ZoneScopedN("Window::destroy-released");
+				gpu::destroy_released();
+			}
 
 			{
 				ZoneScopedN("Window::present");
