@@ -194,3 +194,47 @@ TEST(EventHandlerTests, InterleavedSubscribesAndUnsubscribes_IDsRemainValid)
 	EXPECT_EQ(c, 7);
 	EXPECT_EQ(d, 4);
 }
+
+TEST(EventHandlerTests, HandlerCanUnsubscribeItselfWhileFiring)
+{
+	ax::EventHandler<int> ev;
+	int calls = 0;
+	ax::EventID id{};
+	id = ev.subscribe([&](const int&) { ++calls; ev.unsubscribe(id); });
+
+	ev.fire(1);
+	ev.fire(1);
+	EXPECT_EQ(calls, 1);
+	EXPECT_FALSE(ev.has_subscribers());
+}
+
+TEST(EventHandlerTests, HandlerUnsubscribedByAnotherDuringFireIsNotCalled)
+{
+	ax::EventHandler<int> ev;
+	int later = 0;
+	ax::EventID laterId{};
+	ev.subscribe([&](const int&) { ev.unsubscribe(laterId); });
+	laterId = ev.subscribe([&](const int&) { ++later; });
+
+	ev.fire(1);
+	EXPECT_EQ(later, 0);
+}
+
+TEST(EventHandlerTests, HandlerSubscribedDuringFireIsCalledFromTheNextFire)
+{
+	ax::EventHandler<int> ev;
+	int added = 0;
+	bool subscribed = false;
+	ev.subscribe([&](const int&)
+	{
+		if (subscribed)
+			return;
+		subscribed = true;
+		ev.subscribe([&](const int&) { ++added; });
+	});
+
+	ev.fire(1);
+	EXPECT_EQ(added, 0);
+	ev.fire(1);
+	EXPECT_EQ(added, 1);
+}

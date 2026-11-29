@@ -484,6 +484,11 @@ void ax::Application::cleanup()
 		m_shared.clear();
 	}
 
+	// Pending deferred calls can hold Lua functions, so they go while the main Lua state is still open.
+	m_deferredClosed.store(true);
+	if (m_window)
+		m_window->discard_deferred();
+
 	m_scripts.cleanup({});
 
 	// Everything holding GPU objects goes before the window, which owns the device: the native module (its renderers
@@ -554,6 +559,14 @@ void ax::Application::cleanup_native_module()
 void ax::Application::call_deferred(std::function<void()> func)
 {
 	m_window->call_deferred(std::move(func));
+}
+
+bool ax::Application::try_call_deferred(std::function<void()> func)
+{
+	if (!m_window || m_deferredClosed.load())
+		return false;
+	m_window->call_deferred(std::move(func));
+	return true;
 }
 
 void ax::Application::register_conditional_binding

@@ -5,56 +5,62 @@ void ax::lua::bindings::setup_shared_bindings(ax::Application& app, sol::state& 
 {
 	auto app_table{ state["app"].get<sol::table>() };
 	app_table["get_or_create_shared"] =
-		[&app](const std::string& name) -> ax::lua::SharedObject*
+		[&app](const std::string& name) -> ax::lua::SharedHandle
 		{
 			std::lock_guard lock{ app.m_shared_mutex };
-			if (auto it = app.m_shared.find(name); it != app.m_shared.end())
-			{
-				it->second.increment_ref_count();
-				return &it->second;
-			}
-			auto it{ app.m_shared.try_emplace(name).first };
-			it->second.increment_ref_count();
-			return &it->second;
+			auto& object{ app.m_shared[name] };
+			if (!object)
+				object = std::make_shared<ax::lua::SharedObject>();
+			object->increment_ref_count();
+			return ax::lua::SharedHandle{ object };
 		};
 
 	app_table["release_shared"] =
-		[&app](ax::lua::SharedObject* so)
+		[&app](ax::lua::SharedHandle& handle)
 		{
+			// Releasing empties the handle, so every copy of it in the script stops working and a second release does nothing.
 			std::lock_guard lock{ app.m_shared_mutex };
-			const auto count{ so->decrement_ref_count() };
-			if (count == 0)
+			const auto object{ handle.object.lock() };
+			handle.object.reset();
+			if (!object || object->decrement_ref_count() != 0)
+				return;
+			for (auto it{ app.m_shared.begin() }; it != app.m_shared.end(); ++it)
 			{
-				for (auto it{ app.m_shared.begin() }; it != app.m_shared.end(); ++it)
+				if (it->second == object)
 				{
-					if (&it->second == so)
-					{
-						app.m_shared.erase(it);
-						break;
-					}
+					app.m_shared.erase(it);
+					break;
 				}
 			}
 		};
 
 	app_table["signal"] =
-		[](ax::lua::SharedObject& object, const std::string& signalName)
+		[](const ax::lua::SharedHandle& handle, const std::string& signalName)
 		{
-			object.signal(signalName);
+			handle.lock()->signal(signalName);
 		};
 
+	// Callbacks go back to the thread of the script that subscribed: the main loop, or the background worker.
+	ax::lua::PostToOwner post{ mainThread
+		? ax::lua::PostToOwner{ [&app](std::function<void()> work) { return app.try_call_deferred(std::move(work)); } }
+		: ax::lua::PostToOwner{ [&app](std::function<void()> work) { return app.m_backgroundWorker.try_post(std::move(work)); } } };
 	app_table["on_signal"] =
-		[&app, mainThread](ax::lua::SharedObject& object, const std::string& signalName, sol::protected_function function)
+		[post](const ax::lua::SharedHandle& handle, const std::string& signalName, sol::protected_function function)
 		{
-			object.on_signal(mainThread ? &app : nullptr, signalName, function);
+			handle.lock()->on_signal(post, signalName, std::move(function));
 		};
 
-	state.new_usertype<ax::lua::SharedObject>
+	state.new_usertype<ax::lua::SharedHandle>
 	(
 		"shared",
-		"set", &ax::lua::SharedObject::set,
-		"get", [&state](ax::lua::SharedObject& object, const std::string& key)
+		sol::no_constructor,
+		"set", [](const ax::lua::SharedHandle& handle, const std::string& key, sol::object value)
 		{
-			return object.get(state, key);
+			handle.lock()->set(key, std::move(value));
+		},
+		"get", [&state](const ax::lua::SharedHandle& handle, const std::string& key)
+		{
+			return handle.lock()->get(state, key);
 		}
 	);
 }

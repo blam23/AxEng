@@ -148,6 +148,12 @@ ax::ZipResourceLoader::ZipResourceLoader(ZipResourceLoader&& in) noexcept
 
 ax::ZipResourceLoader& ax::ZipResourceLoader::operator=(ZipResourceLoader&& in) noexcept
 {
+	if (this == &in)
+		return *this;
+
+	if (owns_handles())
+		cleanup();
+
 	m_bufferStream = in.m_bufferStream;
 	m_fileStream = in.m_fileStream;
 	m_handle = in.m_handle;
@@ -164,6 +170,12 @@ ax::ZipResourceLoader& ax::ZipResourceLoader::operator=(ZipResourceLoader&& in) 
 ax::ZipResourceLoader::ZipResourceLoader(std::filesystem::path path)
 	: m_zipFile{ path }
 {
+}
+
+ax::ZipResourceLoader::~ZipResourceLoader()
+{
+	if (owns_handles())
+		cleanup();
 }
 
 std::optional<ax::ResourceLoadError> ax::ZipResourceLoader::setup()
@@ -184,7 +196,7 @@ std::optional<ax::ResourceLoadError> ax::ZipResourceLoader::setup()
 	}
 
 	m_bufferStream = mz_stream_buffered_create();
-	if (!m_fileStream)
+	if (!m_bufferStream)
 	{
 		spdlog::error("Failed to open buffer stream");
 		return ax::ResourceLoadError::CantOpen;
@@ -221,34 +233,37 @@ std::optional<ax::ResourceLoadError> ax::ZipResourceLoader::cleanup()
 {
 	spdlog::debug("<Res> loader cleanup");
 
-	int err{ MZ_OK };
+	// Everything is freed even when a close fails, so the loader never keeps a half-released handle.
+	std::optional<ax::ResourceLoadError> result{};
 
 	if (m_handle)
 	{
-		err = mz_zip_close(m_handle);
+		const auto err{ mz_zip_close(m_handle) };
 		if (err != MZ_OK)
 		{
 			spdlog::error("Failed to close zip file, err: {}", err);
-			return ax::ResourceLoadError::CantOpen;
+			result = ax::ResourceLoadError::CantOpen;
 		}
+		mz_zip_delete(&m_handle);
 	}
 
 	if (m_bufferStream)
 	{
-		err = mz_stream_close(m_bufferStream);
+		const auto err{ mz_stream_close(m_bufferStream) };
 		if (err != MZ_OK)
 		{
 			spdlog::error("Failed to close buffer, err: {}", err);
-			return ax::ResourceLoadError::CantOpen;
+			result = ax::ResourceLoadError::CantOpen;
 		}
 	}
 
 	mz_stream_delete(&m_bufferStream);
 	mz_stream_delete(&m_fileStream);
 
-	spdlog::debug("<Res> Zip loader cleanup complete!");
+	if (!result)
+		spdlog::debug("<Res> Zip loader cleanup complete!");
 
-	return {};
+	return result;
 }
 
 bool ax::ZipResourceLoader::contains(ResourceID path) const

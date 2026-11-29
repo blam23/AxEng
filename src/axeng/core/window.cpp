@@ -2010,6 +2010,20 @@ void ax::Window::call_deferred(std::function<void()> func)
 	m_deferred.push_back(std::move(func));
 }
 
+void ax::Window::discard_deferred()
+{
+	for (;;)
+	{
+		std::vector<std::function<void()>> deferred;
+		{
+			std::lock_guard lock{ m_deferredMutex };
+			if (m_deferred.empty())
+				return;
+			deferred.swap(m_deferred);
+		}
+	}
+}
+
 #ifdef _WIN32
 #include "glfw/glfw3native.h"
 bool ax::Window::try_embed_child(ProcessId procid)

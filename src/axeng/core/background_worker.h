@@ -57,6 +57,9 @@ namespace ax
 		void enqueue(BackgroundTask*);
 
 		BackgroundTask* create_script_task(lua::Script*);
+		// Queues a function to run on the worker thread. Returns false if the worker has stopped, and the function is then
+		// released on the calling thread.
+		bool try_post(std::function<void()> work);
 
 		lua::Manager& lua() { return m_lua; }
 		void set_thread_hooks(std::function<void()> start, std::function<void()> stop);

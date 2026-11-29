@@ -15,6 +15,13 @@ namespace
 		if (!std::isfinite(value))
 			throw sol::error("Task numbers must be finite");
 	}
+
+	// Whole numbers that fit travel as integers, everything else as doubles. LuaJIT stores every number as a double,
+	// so this is decided from the value rather than asked of sol, which reports any number as an integer here.
+	bool is_integer(double value)
+	{
+		return std::trunc(value) == value && value >= -9223372036854775808.0 && value < 9223372036854775808.0;
+	}
 }
 
 std::string ax::NativeTask::status() const
@@ -60,12 +67,15 @@ ax::TaskRecord ax::task_record_from_lua(const sol::table& table, bool publishing
 		{
 			case sol::type::boolean: record.emplace(name, value.as<bool>()); break;
 			case sol::type::number:
-				check_finite(value.as<double>());
-				if (value.is<std::int64_t>())
-					record.emplace(name, value.as<std::int64_t>());
+			{
+				const auto number{ value.as<double>() };
+				check_finite(number);
+				if (is_integer(number))
+					record.emplace(name, static_cast<std::int64_t>(number));
 				else
-					record.emplace(name, value.as<double>());
+					record.emplace(name, number);
 				break;
+			}
 			case sol::type::string:
 			{
 				auto text{ value.as<std::string>() };

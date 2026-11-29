@@ -149,7 +149,7 @@ TEST(LuaResourceBindings, UserFilesCanBeWrittenToZip)
 	const auto app_name{ make_app_name("axeng_test_user_zip_") };
 	const auto user_directory{ get_user_directory(app_name) };
 	ASSERT_FALSE(user_directory.empty());
-	const auto archive_path{ user_directory / "factory_save.zip" };
+	const auto archive_path{ user_directory / "app_save.zip" };
 	ScopedTestFiles cleanup{ { archive_path, user_directory / "replacement.txt" }, user_directory };
 	const std::string manifest{
 		"manifest = { name = '" + app_name +
@@ -169,25 +169,25 @@ TEST(LuaResourceBindings, UserFilesCanBeWrittenToZip)
 	app.set_user_directory(user_directory);
 	ASSERT_TRUE(app.try_load({}, wgpu::BackendType::Undefined));
 
-	auto* save_file{ app.user_files().open_file("factory_save.lua", "w") };
+	auto save_file{ app.user_files().open_file("app_save.lua", "w") };
 	ASSERT_NE(save_file, nullptr);
 	ASSERT_TRUE(save_file->write("return { seed = 123 }"));
 	save_file->close();
-	auto* screenshot{ app.user_files().open_file("factory_save.png", "w") };
+	auto screenshot{ app.user_files().open_file("app_save.png", "w") };
 	ASSERT_NE(screenshot, nullptr);
 	ASSERT_TRUE(screenshot->write("png image bytes"));
 	screenshot->close();
 
 	const auto zip_result{ app.user_files().create_zip(
-		{ "factory_save.lua", "factory_save.png" },
-		"factory_save.zip",
+		{ "app_save.lua", "app_save.png" },
+		"app_save.zip",
 		true) };
 	ASSERT_TRUE(zip_result.has_value()) << zip_result.error();
-	EXPECT_FALSE(std::filesystem::exists(user_directory / "factory_save.lua"));
-	EXPECT_FALSE(std::filesystem::exists(user_directory / "factory_save.png"));
-	EXPECT_EQ(app.user_files().read_zip_entry("factory_save.zip", "factory_save.lua"),
+	EXPECT_FALSE(std::filesystem::exists(user_directory / "app_save.lua"));
+	EXPECT_FALSE(std::filesystem::exists(user_directory / "app_save.png"));
+	EXPECT_EQ(app.user_files().read_zip_entry("app_save.zip", "app_save.lua"),
 		std::optional<std::string>{ "return { seed = 123 }" });
-	EXPECT_EQ(app.user_files().read_zip_entry("factory_save.zip", "factory_save.png"),
+	EXPECT_EQ(app.user_files().read_zip_entry("app_save.zip", "app_save.png"),
 		std::optional<std::string>{ "png image bytes" });
 
 	sol::state lua;
@@ -195,7 +195,7 @@ TEST(LuaResourceBindings, UserFilesCanBeWrittenToZip)
 	lua["app"] = lua.create_table();
 	ax::lua::bindings::setup_user_io_bindings(app, lua, true);
 	const auto read_result{ lua.safe_script(
-		"assert(app.user_io.read_zip_entry('factory_save.zip', 'factory_save.lua') == 'return { seed = 123 }')",
+		"assert(app.user_io.read_zip_entry('app_save.zip', 'app_save.lua') == 'return { seed = 123 }')",
 		sol::script_pass_on_error) };
 	ASSERT_TRUE(read_result.valid());
 
@@ -216,17 +216,17 @@ TEST(LuaResourceBindings, UserFilesCanBeWrittenToZip)
 			break;
 		ASSERT_EQ(result, MZ_OK);
 	}
-	EXPECT_EQ(entry_names, (std::vector<std::string>{ "factory_save.lua", "factory_save.png" }));
+	EXPECT_EQ(entry_names, (std::vector<std::string>{ "app_save.lua", "app_save.png" }));
 	EXPECT_EQ(mz_zip_reader_close(reader), MZ_OK);
 	mz_zip_reader_delete(&reader);
 
-	auto* replacement{ app.user_files().open_file("replacement.txt", "w") };
+	auto replacement{ app.user_files().open_file("replacement.txt", "w") };
 	ASSERT_NE(replacement, nullptr);
 	ASSERT_TRUE(replacement->write("replacement save"));
 	replacement->close();
-	const auto replacement_result{ app.user_files().create_zip({ "replacement.txt" }, "factory_save.zip", true) };
+	const auto replacement_result{ app.user_files().create_zip({ "replacement.txt" }, "app_save.zip", true) };
 	ASSERT_TRUE(replacement_result.has_value()) << replacement_result.error();
-	EXPECT_EQ(app.user_files().read_zip_entry("factory_save.zip", "replacement.txt"),
+	EXPECT_EQ(app.user_files().read_zip_entry("app_save.zip", "replacement.txt"),
 		std::optional<std::string>{ "replacement save" });
 	EXPECT_FALSE(std::filesystem::exists(user_directory / "replacement.txt"));
 }

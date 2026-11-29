@@ -352,6 +352,9 @@ namespace ax
 		void render_ui_texture(Texture* tex, glm::vec2 position, rectf region, float z, std::shared_ptr<Texture> keepAlive = {}, glm::vec4 clipRect = { 0.0f, 0.0f, -1.0f, -1.0f });
 
 		void call_deferred(std::function<void()> func);
+		// Drops every function still waiting to be called, releasing them on this thread (including any that releasing
+		// them queues).
+		void discard_deferred();
 
 		// Embedding another process's window is only supported on Windows; elsewhere these do nothing.
 		using ProcessId = std::uint32_t;

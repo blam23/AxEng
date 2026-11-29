@@ -184,6 +184,24 @@ void ax::BackgroundWorker::enqueue(BackgroundTask* task)
 	m_condition.notify_one();
 }
 
+bool ax::BackgroundWorker::try_post(std::function<void()> work)
+{
+	auto task{ std::make_shared<BackgroundTask>() };
+	{
+		std::lock_guard lock{ m_mutex };
+		if (!m_running)
+			return false;
+		task->set_task([work = std::move(work)]()
+		{
+			work();
+			return ax::Error::Success;
+		});
+		m_queue.push(std::move(task));
+	}
+	m_condition.notify_one();
+	return true;
+}
+
 void ax::BackgroundWorker::set_thread_hooks(std::function<void()> start, std::function<void()> stop)
 {
 	if (m_thread.joinable())

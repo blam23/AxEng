@@ -4,7 +4,7 @@
 
 Files live in `%AppData%\AxEng\app_user\<project name>` by default. Pass `--user-directory <path>` to the AxEng executable to use the specified directory for that application's user files. Paths outside the selected directory are rejected and log an error.
 
-- `app.user_io.open(name, mode)` returns a handle with `read_all()`, `write(text)` (returns whether it succeeded) and `close()`, or nil if the file can't be opened.
+- `app.user_io.open(name, mode)` returns a handle with `read_all()`, `write(text)` (returns whether it succeeded) and `close()`, or nil if the file can't be opened. After `close()`, `read_all()` returns an empty string, `write` returns false and a second `close()` does nothing. A handle that is never closed closes when it is garbage collected.
 - `app.user_io.remove(name)` deletes a file and returns true, or false if it doesn't exist or couldn't be removed.
 - `app.user_io.zip_async(files, output, callback[, remove_sources])` writes the listed user files into a ZIP archive on the background worker. Set `remove_sources` to true to delete the inputs after the archive has been fully written. It returns false if the task can't be queued. The callback runs on the main thread with `(success, message)`; on success, `message` is the output filename, and on failure it describes the error. This API is available to the main Lua thread when the app has a window.
 - `app.user_io.read_zip_entry(archive, entry)` returns an archive member as a binary string, or nil if the archive/member can't be read.

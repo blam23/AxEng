@@ -1,7 +1,9 @@
 #pragma once
 
+#include <cstdint>
 #include <map>
 #include <functional>
+#include <memory>
 #include <mutex>
 
 #include "axeng/core/helpers.h"
@@ -22,39 +24,60 @@ namespace ax
 
 		EventID subscribe(T_FUNC&& handler)
 		{
-			std::unique_lock<std::mutex> lock{ m_subscriptionMutex };
-			m_subscriptions.emplace(m_nextIdx, handler);
+			std::lock_guard lock{ m_subscriptionMutex };
+			m_subscriptions.emplace(m_nextIdx, std::make_shared<Subscription>(std::move(handler), ++m_generation));
 			return m_nextIdx++;
 		}
-		
+
 		void unsubscribe(EventID id)
 		{
-			std::unique_lock<std::mutex> lock{ m_subscriptionMutex };
+			std::lock_guard lock{ m_subscriptionMutex };
 			m_subscriptions.erase(id);
 		}
 
 		void unsubscribe_all()
 		{
-			std::unique_lock<std::mutex> lock{ m_subscriptionMutex };
+			std::lock_guard lock{ m_subscriptionMutex };
 			m_subscriptions.clear();
 		}
-		
+
 		bool has_subscribers() const
 		{
-			std::unique_lock<std::mutex> lock{ m_subscriptionMutex };
+			std::lock_guard lock{ m_subscriptionMutex };
 			return !m_subscriptions.empty();
 		}
 
+		// Handlers may subscribe and unsubscribe (themselves included) while they are called: one removed during a fire is
+		// not called after that, and one added during a fire is first called by the next. Other threads wait for the fire.
 		void fire(T_EVENT&& eventData) const
 		{
-			std::unique_lock<std::mutex> lock{ m_subscriptionMutex };
-			for (auto& handler : m_subscriptions)
-				handler.second(eventData);
+			std::lock_guard lock{ m_subscriptionMutex };
+			const auto generation{ m_generation };
+			for (auto it{ m_subscriptions.begin() }; it != m_subscriptions.end();)
+			{
+				const auto id{ it->first };
+				if (it->second->generation <= generation)
+				{
+					// Held for the call, so a handler that unsubscribes itself is not destroyed while it runs.
+					const auto subscription{ it->second };
+					subscription->handler(eventData);
+				}
+				it = m_subscriptions.upper_bound(id);
+			}
 		}
 
 	private:
-		std::map<EventID, T_FUNC> m_subscriptions{};
-		mutable std::mutex m_subscriptionMutex{};
+		struct Subscription
+		{
+			Subscription(T_FUNC&& f, std::uint64_t g) : handler{ std::move(f) }, generation{ g } {}
+			T_FUNC handler;
+			std::uint64_t generation;
+		};
+
+		std::map<EventID, std::shared_ptr<Subscription>> m_subscriptions{};
+		// Recursive so that handlers can change the subscriptions from inside a fire.
+		mutable std::recursive_mutex m_subscriptionMutex{};
 		EventID m_nextIdx{ 0 };
+		std::uint64_t m_generation{ 0 };
 	};
 };

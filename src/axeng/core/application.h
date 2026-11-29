@@ -1,6 +1,7 @@
 #pragma once
 
 // stdlib
+#include <atomic>
 #include <filesystem>
 #include <memory>
 #include <queue>
@@ -118,6 +119,8 @@ namespace ax
 		void set_audio_config(audio::AudioSystem::Config config) noexcept { m_audioConfig = config; }
 
 		void call_deferred(std::function<void()>);
+		// Like call_deferred, but returns false (and runs nothing) when there is no window or the app is shutting down.
+		bool try_call_deferred(std::function<void()>);
 
 		std::string safe_directory_name() const noexcept { return m_directory_name; }
 
@@ -192,8 +195,10 @@ namespace ax
 		void cleanup_native_module();
 		BackgroundWorker m_backgroundWorker;
 		std::unique_ptr<NativeTaskService> m_nativeTasks;
+		// Set once shutdown has dropped the pending deferred calls: nothing may be queued for the main thread after that.
+		std::atomic_bool m_deferredClosed{ false };
 		std::mutex m_shared_mutex{};
-		std::map<std::string, ax::lua::SharedObject> m_shared{};
+		std::map<std::string, std::shared_ptr<ax::lua::SharedObject>> m_shared{};
 		
 		UserFileManager m_userFileManager;
 

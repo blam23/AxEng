@@ -7,15 +7,15 @@
 #include <expected>
 #include <filesystem>
 #include <fstream>
-#include <list>
+#include <memory>
 #include "spdlog/spdlog.h"
 #include <string>
 #include <vector>
 
 namespace ax
 {
-    class UserFileManager;
-
+    // An open user file. Whoever holds the handle owns it; the file closes on close() or when the last owner lets go.
+    // Once closed, reads return nothing and writes fail.
     struct UserFileHandle
     {
         DISABLE_COPY_AND_MOVE(UserFileHandle);
@@ -25,13 +25,15 @@ namespace ax
         std::string read_line() noexcept
         {
             std::string line;
-            if (std::getline(file, line))
+            if (file.is_open() && std::getline(file, line))
                 return line;
             return {};
         }
 
         std::string read_all() noexcept
         {
+            if (!file.is_open())
+                return {};
             std::string content;
             file.seekg(0, std::ios::beg);
             content.assign((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
@@ -40,15 +42,19 @@ namespace ax
 
         bool write(const std::string& content) noexcept
         {
+            if (!file.is_open())
+                return false;
             file << content;
             file.flush();
             return file.good();
         }
 
-        void close() noexcept;
+        void close() noexcept
+        {
+            file.close();
+        }
 
         std::fstream file;
-        UserFileManager* manager = nullptr;
     };
 
     class UserFileManager
@@ -60,8 +66,7 @@ namespace ax
 
         ax::Error set_application(const Application& app, const std::filesystem::path& user_directory = {}) noexcept;
 
-        UserFileHandle* open_file(const std::string& filename, const char* mode) noexcept;
-        ax::Error close_file(UserFileHandle* handle) noexcept;
+        std::shared_ptr<UserFileHandle> open_file(const std::string& filename, const char* mode) noexcept;
         // Deletes a file in the user directory. Returns false if it doesn't exist or can't be removed.
         bool remove_file(const std::string& filename) const noexcept;
 
@@ -82,7 +87,5 @@ namespace ax
         ax::Error setup_directory() noexcept;
 
         std::filesystem::path m_directory;
-        // Handles exposed to Lua must keep their addresses until closed.
-        std::list<UserFileHandle> m_open_files;
     };
 }

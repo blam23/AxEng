@@ -49,48 +49,28 @@ sol::object copy_object(const sol::object& in, sol::state& state)
 	}
 }
 
-void ax::lua::SharedObject::on_signal(Application* app, const std::string& key, sol::protected_function func)
+void ax::lua::SharedObject::signal(const std::string& key)
 {
-	std::lock_guard lock{ m_sharedStateMutex };
+	EventHandler<int>* handler{ nullptr };
+	{
+		std::lock_guard lock{ m_signalsMutex };
+		if (auto it = m_signals.find(key); it != m_signals.end())
+			handler = &it->second;
+	}
+	// Signals are never removed, so the handler outlives the lock; firing only queues work, so no lock is held then.
+	if (handler)
+		handler->fire(0);
+}
 
+void ax::lua::SharedObject::on_signal(PostToOwner post, const std::string& key, sol::protected_function func)
+{
+	std::lock_guard lock{ m_signalsMutex };
 	auto it = m_signals.try_emplace(key).first;
-
-	if (app == nullptr) // can run on this thread, call func directly
+	// The callback runs on the subscriber's own thread, whichever thread signals.
+	it->second.subscribe([callback = ThreadBoundFunction{ std::move(func), std::move(post) }](int)
 	{
-		it->second.subscribe
-		(
-			[func](int)
-			{
-				sol::protected_function_result result{ func() };
-				if (!result.valid())
-				{
-					const sol::error err = result;
-					spdlog::error("Error in signal callback: {}", err.what());
-				}
-			}
-		);
-	}
-	else // can't run on this thread, schedule func call
-	{
-		it->second.subscribe
-		(
-			[func, app](int)
-			{
-				app->call_deferred
-				(
-					[func]
-					{
-						sol::protected_function_result result{ func() };
-						if (!result.valid())
-						{
-							const sol::error err = result;
-							spdlog::error("Error in signal callback: {}", err.what());
-						}
-					}
-				);
-			}
-		);
-	}
+		callback.post_call("Error in signal callback");
+	});
 }
 
 sol::object ax::lua::SharedObject::copy_object_to_shared(const sol::object& in)

@@ -89,12 +89,14 @@ namespace ax
 		ZipResourceLoader& operator=(ZipResourceLoader&&) noexcept;
 
 		ZipResourceLoader(std::filesystem::path zipFile);
+		~ZipResourceLoader();
 		bool contains(ResourceID id) const;
 		std::expected<std::vector<uint8_t>, ResourceLoadError> load(ResourceID id) const;
 		std::optional<ResourceLoadError> setup();
 		std::optional<ResourceLoadError>  cleanup();
 
 	private:
+		bool owns_handles() const { return m_handle || m_bufferStream || m_fileStream; }
 
 		std::filesystem::path m_zipFile;
 		void* m_fileStream{ nullptr };

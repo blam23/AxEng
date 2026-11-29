@@ -63,7 +63,7 @@ TEST_F(NativeTaskTests, TransfersNativeAllocationWithoutLuaGraphCopies)
 			local output = bg.number_buffer(2)
 			output:set(1, r.input:get(1))
 			output:set(2, 1.25)
-			return { input = r.input, output = output, flag = true, number = 1.25 }
+			return { input = r.input, output = output, flag = true, number = 1.25, whole = 3 }
 		end
 	)" } });
 	auto input{ std::make_shared<ax::NumberBuffer>(1, m_service->budget()) };
@@ -79,6 +79,7 @@ TEST_F(NativeTaskTests, TransfersNativeAllocationWithoutLuaGraphCopies)
 	EXPECT_EQ(output->get(1), 42);
 	EXPECT_EQ(output->get(2), 1.25);
 	EXPECT_DOUBLE_EQ(std::get<double>(result.at("number")), 1.25);
+	EXPECT_EQ(std::get<std::int64_t>(result.at("whole")), 3);
 	EXPECT_THROW(output->set(1, 0), sol::error);
 	EXPECT_THROW(task->take_result(), sol::error);
 	m_service->stop();

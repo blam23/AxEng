@@ -9,6 +9,13 @@
 
 #include <filesystem>
 #include <fstream>
+#include <optional>
+
+#ifdef _WIN32
+#include "axeng/core/windows_include.h"
+#elif defined(__GLIBC__)
+#include <malloc.h>
+#endif
 
 using namespace ax;
 namespace fs = std::filesystem;
@@ -299,4 +306,85 @@ TEST(ZipResourceLoaderTest, SetupLoadAndCleanupSucceeds)
     fs::remove(baseDir, ec);
     EXPECT_EQ(0, ec.value()) << "Failed to cleanup test!";
 
+}
+
+namespace
+{
+    // Bytes the C heap currently has handed out, or nothing where the platform can't say.
+    std::optional<std::size_t> heap_in_use()
+    {
+#ifdef _WIN32
+        // The UCRT allocates from the process heap: add up the blocks in use.
+        const auto heap{ GetProcessHeap() };
+        if (!HeapLock(heap))
+            return std::nullopt;
+        std::size_t total{};
+        PROCESS_HEAP_ENTRY entry{};
+        while (HeapWalk(heap, &entry))
+        {
+            if (entry.wFlags & PROCESS_HEAP_ENTRY_BUSY)
+                total += entry.cbData;
+        }
+        HeapUnlock(heap);
+        return total;
+#elif defined(__GLIBC__)
+        return mallinfo2().uordblks;
+#else
+        return std::nullopt;
+#endif
+    }
+}
+
+TEST(ZipResourceLoaderTest, SetupThenCleanupReleasesEverything)
+{
+    const fs::path baseDir = fs::temp_directory_path() / "AxEng_ZipLeakTests";
+    const fs::path filePath = baseDir / "hello.txt";
+    const fs::path zipPath = baseDir / "archive.zip";
+
+    std::error_code ec;
+    fs::create_directories(baseDir, ec);
+    ASSERT_FALSE(ec) << "Failed to create temp dir: " << ec.message();
+    std::ofstream{ filePath, std::ios::binary } << "hello";
+
+    void* writer{ mz_zip_writer_create() };
+    ASSERT_NE(writer, nullptr);
+    ASSERT_EQ(mz_zip_writer_open_file(writer, zipPath.string().c_str(), 0, 0), MZ_OK);
+    ASSERT_EQ(mz_zip_writer_add_file(writer, filePath.string().c_str(), "hello.txt"), MZ_OK);
+    ASSERT_EQ(mz_zip_writer_close(writer), MZ_OK);
+    mz_zip_writer_delete(&writer);
+
+    const auto loadOnce = [&zipPath]()
+    {
+        ZipResourceLoader loader{ zipPath };
+        ASSERT_FALSE(loader.setup().has_value());
+        const auto bytes{ loader.load("hello.txt") };
+        ASSERT_TRUE(bytes.has_value());
+        EXPECT_EQ(std::string(bytes->begin(), bytes->end()), "hello");
+        ASSERT_FALSE(loader.cleanup().has_value());
+    };
+
+    // The test log keeps every message, so quiet the debug lines while measuring.
+    const auto logLevel{ spdlog::get_level() };
+    spdlog::set_level(spdlog::level::warn);
+    // Warm up first: anything allocated once, and the allocator's own size-class pools, grow during the first rounds.
+    for (int round{}; round < 6000; ++round)
+        loadOnce();
+    const auto before{ heap_in_use() };
+    constexpr int rounds{ 2000 };
+    if (before)
+    {
+        for (int round{}; round < rounds; ++round)
+            loadOnce();
+    }
+    const auto after{ heap_in_use() };
+    spdlog::set_level(logLevel);
+    if (!before)
+        GTEST_SKIP() << "this platform can't report heap usage";
+    ASSERT_TRUE(after.has_value());
+    const auto grown{ *after > *before ? *after - *before : 0 };
+    // A loader that frees what it allocates leaves the heap where it was, give or take allocator noise.
+    EXPECT_LT(grown, std::size_t{ 16 * 1024 }) << "the heap grew by " << grown << " bytes over " << rounds
+        << " setup/cleanup rounds (" << grown / rounds << " bytes a round)";
+
+    fs::remove_all(baseDir, ec);
 }

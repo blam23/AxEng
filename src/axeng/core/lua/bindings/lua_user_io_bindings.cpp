@@ -1,5 +1,6 @@
 #include "axeng/core/lua/bindings/lua_user_io_bindings.h"
 #include "axeng/core/application.h"
+#include "axeng/core/lua/thread_bound_function.h"
 
 #include <memory>
 
@@ -8,7 +9,7 @@ void ax::lua::bindings::setup_user_io_bindings(ax::Application& app, sol::state&
 	auto app_table{ state["app"].get<sol::table>() };
 	auto user_io_table{ state.create_table() };
 	user_io_table["open"] =
-		[&app](const std::string& filename, const char* mode) -> UserFileHandle*
+		[&app](const std::string& filename, const char* mode) -> std::shared_ptr<UserFileHandle>
 		{
 			return app.m_userFileManager.open_file(filename, mode);
 		};
@@ -49,7 +50,9 @@ void ax::lua::bindings::setup_user_io_bindings(ax::Application& app, sol::state&
 				}
 
 				auto failure_message{ std::make_shared<std::string>() };
-				auto callback_handle{ std::make_shared<sol::protected_function>(std::move(callback)) };
+				// The worker holds the callback too, but it is only called and released on the main thread.
+				const ax::lua::ThreadBoundFunction callback_handle{ std::move(callback),
+					[&app](std::function<void()> work) { return app.try_call_deferred(std::move(work)); } };
 				auto* task{ app.m_backgroundWorker.create() };
 				task->set_task
 				(
@@ -66,20 +69,9 @@ void ax::lua::bindings::setup_user_io_bindings(ax::Application& app, sol::state&
 					}
 				);
 
-				auto dispatch{ [&app, callback_handle](bool success, std::string message)
+				auto dispatch{ [callback_handle](bool success, std::string message)
 				{
-					app.call_deferred
-					(
-						[callback_handle, success, message = std::move(message)]()
-						{
-							const auto result{ (*callback_handle)(success, message) };
-							if (!result.valid())
-							{
-								const sol::error error = result;
-								spdlog::error("Failed to run ZIP completion callback: {}", error.what());
-							}
-						}
-					);
+					callback_handle.post_call("Failed to run ZIP completion callback", success, std::move(message));
 				} };
 				task->set_success
 				(

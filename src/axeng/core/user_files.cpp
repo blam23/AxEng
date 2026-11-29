@@ -81,12 +81,8 @@ bool is_file_inside_directory(const std::filesystem::path& file, const std::file
     return std::mismatch(full_directory_path.begin(), full_directory_path.end(), full_file_path.begin()).first == full_directory_path.end();
 }
 
-ax::UserFileHandle* ax::UserFileManager::open_file(const std::string &filename, const char *mode) noexcept
+std::shared_ptr<ax::UserFileHandle> ax::UserFileManager::open_file(const std::string &filename, const char *mode) noexcept
 {
-    m_open_files.emplace_back();
-    UserFileHandle& handle = m_open_files.back();
-    handle.manager = this;
-
     const auto filePath = m_directory / filename;
     if (!is_file_inside_directory(filePath, m_directory))
     {
@@ -94,33 +90,18 @@ ax::UserFileHandle* ax::UserFileManager::open_file(const std::string &filename, 
         return nullptr;
     }
 
+    auto handle{ std::make_shared<UserFileHandle>() };
     const std::string openMode{ mode };
     const bool readMode{ openMode.find('r') != std::string::npos };
     const std::ios::openmode none{};
-    handle.file.open(filePath, std::ios::binary | (readMode ? std::ios::in : none) | (openMode.find('w') != std::string::npos ? std::ios::out : none));
-    if (!handle.file.is_open())
+    handle->file.open(filePath, std::ios::binary | (readMode ? std::ios::in : none) | (openMode.find('w') != std::string::npos ? std::ios::out : none));
+    if (!handle->file.is_open())
     {
         if (!readMode || std::filesystem::exists(filePath))
             spdlog::error("Failed to open user file '{}'.", filePath.string());
-        m_open_files.pop_back();
         return nullptr;
     }
-    return &handle;
-}
-
-ax::Error ax::UserFileManager::close_file(UserFileHandle *handle) noexcept
-{
-    if (!handle)
-        return ax::Error::Success;
-
-    m_open_files.remove_if([handle](const UserFileHandle& file) { return &file == handle; });
-    return ax::Error::Success;
-}
-
-void ax::UserFileHandle::close() noexcept
-{
-    if (manager)
-        manager->close_file(this);
+    return handle;
 }
 
 std::optional<std::filesystem::path> ax::UserFileManager::get_user_file_path(const std::string& filename) const noexcept

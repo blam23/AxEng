@@ -4,6 +4,7 @@
 #include "axeng/core/forward.h"
 #include "axeng/core/helpers.h"
 #include "axeng/core/lua/lua_engine.h"
+#include "axeng/core/lua/thread_bound_function.h"
 
 #include <map>
 #include <string>
@@ -46,15 +47,11 @@ namespace ax::lua
 			return 0;
 		}
 
-		void signal(const std::string& key)
-		{
-			std::lock_guard lock{ m_sharedStateMutex };
+		// Queues every callback subscribed to the signal on its subscriber's thread.
+		void signal(const std::string& key);
 
-			if (auto it = m_signals.find(key); it != m_signals.end())
-				it->second.fire(0);
-		}
-
-		void on_signal(Application* app, const std::string& key, sol::protected_function func);
+		// Subscribes a callback, which is only ever called and released on the thread `post` queues work on.
+		void on_signal(PostToOwner post, const std::string& key, sol::protected_function func);
 
 	private:
 		sol::state m_sharedState{};
@@ -67,6 +64,23 @@ namespace ax::lua
 		sol::object copy_object_to_shared(const sol::object& in);
 		sol::object copy_object_from_shared(sol::state& copy_to, const sol::object& in);
 
+		std::mutex m_signalsMutex{};
 		std::map <std::string, EventHandler<int>>m_signals{};
+	};
+
+	// What a script holds for a shared object: one reference, given back by release_shared. The application owns the
+	// object, so a handle only watches it; once released (or once the object is gone) the handle refuses to be used.
+	struct SharedHandle
+	{
+		std::weak_ptr<SharedObject> object;
+
+		// The object, kept alive for the caller's use; raises a Lua error if this handle can no longer reach it.
+		std::shared_ptr<SharedObject> lock() const
+		{
+			auto shared{ object.lock() };
+			if (!shared)
+				throw sol::error("shared object used after release_shared");
+			return shared;
+		}
 	};
 }
