@@ -538,7 +538,7 @@ ax::Shape ax::lua::bindings::shape_from_table(const sol::table& description)
 {
 	const auto typeObject{ description.get<sol::object>("type") };
 	if (typeObject.get_type() != sol::type::string)
-		throw sol::error("invalid shape: 'type' must be one of \"circle\", \"ellipse\", \"rectangle\", \"triangle\", \"line\" or \"polygon\"");
+		throw sol::error("invalid shape: 'type' must be one of \"circle\", \"ellipse\", \"disk\", \"rectangle\", \"triangle\", \"line\" or \"polygon\"");
 
 	const auto type{ typeObject.as<std::string>() };
 	const ShapeParser p{ description, type };
@@ -559,6 +559,23 @@ ax::Shape ax::lua::bindings::shape_from_table(const sol::table& description)
 		ellipse.radii = p.vec2_or("radii", "rx", "ry");
 		p.common(ellipse);
 		return ellipse;
+	}
+
+	// A ring or a slice of one: outer_radius (or radius), inner_radius (0, a solid disk), and start_angle and
+	// end_angle in radians (0 and a full turn).
+	if (type == "disk")
+	{
+		ax::Disk disk{};
+		disk.position = p.vec2_or("position", "x", "y");
+		if (const auto outer{ p.opt_number("outer_radius") })
+			disk.outerRadius = *outer;
+		else
+			disk.outerRadius = p.number("radius");
+		disk.innerRadius = p.opt_number("inner_radius").value_or(0.0f);
+		disk.startAngle = p.opt_number("start_angle").value_or(0.0f);
+		disk.endAngle = p.opt_number("end_angle").value_or(disk.startAngle + 6.28318530718f);
+		p.common(disk);
+		return disk;
 	}
 
 	if (type == "rectangle" || type == "rect")

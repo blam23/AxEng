@@ -773,6 +773,69 @@ TEST_F(ShapeRendererTest, EllipseUsesBothRadiiAndRotation)
 }
 
 //
+// Disks
+//
+
+TEST_F(ShapeRendererTest, DiskFillsBetweenItsRadiiAndAngles)
+{
+	// A ring: filled between the radii, empty in its hole and outside.
+	const auto ring{ render({ ax::Disk{ .position = { 64, 64 }, .innerRadius = 20, .outerRadius = 40, .fill = s_red,
+		.screenSpace = true } }) };
+	EXPECT_PIXEL(ring, 64, 64, s_black);
+	EXPECT_PIXEL(ring, 64 + 15, 64, s_black);
+	EXPECT_PIXEL(ring, 64 + 30, 64, s_red);
+	EXPECT_PIXEL(ring, 64, 64 - 30, s_red);
+	EXPECT_PIXEL(ring, 64 - 30, 64, s_red);
+	EXPECT_PIXEL(ring, 64 + 45, 64, s_black);
+
+	// A quarter of it, from +x round to +y (clockwise on screen).
+	const auto quarter{ render({ ax::Disk{ .position = { 64, 64 }, .innerRadius = 20, .outerRadius = 40, .startAngle = 0.0f,
+		.endAngle = s_half_pi, .fill = s_red, .screenSpace = true } }) };
+	EXPECT_PIXEL(quarter, 64 + 21, 64 + 21, s_red);
+	EXPECT_PIXEL(quarter, 64 + 21, 64 - 21, s_black);
+	EXPECT_PIXEL(quarter, 64 - 21, 64 + 21, s_black);
+	EXPECT_PIXEL(quarter, 64 + 8, 64 + 8, s_black);
+
+	// Turned a quarter: now from +y round to -x.
+	const auto turned{ render({ ax::Disk{ .position = { 64, 64 }, .innerRadius = 20, .outerRadius = 40, .startAngle = 0.0f,
+		.endAngle = s_half_pi, .fill = s_red, .rotation = s_half_pi, .screenSpace = true } }) };
+	EXPECT_PIXEL(turned, 64 - 21, 64 + 21, s_red);
+	EXPECT_PIXEL(turned, 64 + 21, 64 + 21, s_black);
+
+	// No hole: a wedge from the centre, here three quarters (concave).
+	const auto wedge{ render({ ax::Disk{ .position = { 64, 64 }, .outerRadius = 40, .startAngle = s_half_pi,
+		.endAngle = 4.0f * s_half_pi, .fill = s_red, .screenSpace = true } }) };
+	EXPECT_PIXEL(wedge, 64 - 20, 64 + 20, s_red);
+	EXPECT_PIXEL(wedge, 64 - 20, 64 - 20, s_red);
+	EXPECT_PIXEL(wedge, 64 + 20, 64 - 20, s_red);
+	EXPECT_PIXEL(wedge, 64 + 20, 64 + 20, s_black);
+}
+
+TEST_F(ShapeRendererTest, DiskOutlineRunsRoundEveryEdge)
+{
+	// A ring's outline goes round its outside and its hole, with the fill between.
+	const auto ring{ render({ ax::Disk{ .position = { 64, 64 }, .innerRadius = 20, .outerRadius = 44, .fill = s_red,
+		.outline = { .colour = s_blue, .thickness = 4 }, .screenSpace = true } }) };
+	EXPECT_PIXEL(ring, 64 + 42, 64, s_blue);
+	EXPECT_PIXEL(ring, 64 + 22, 64, s_blue);
+	EXPECT_PIXEL(ring, 64 + 32, 64, s_red);
+	EXPECT_PIXEL(ring, 64 + 10, 64, s_black);
+
+	// A slice's outline also runs along its straight sides.
+	const auto slice{ render({ ax::Disk{ .position = { 64, 64 }, .innerRadius = 20, .outerRadius = 44, .startAngle = 0.0f,
+		.endAngle = s_half_pi, .fill = s_red, .outline = { .colour = s_blue, .thickness = 4 }, .screenSpace = true } }) };
+	EXPECT_PIXEL(slice, 64 + 32, 64 + 1.5f, s_blue);
+	EXPECT_PIXEL(slice, 64 + 1.5f, 64 + 32, s_blue);
+	EXPECT_PIXEL(slice, 64 + 22, 64 + 22, s_red);
+
+	// An outline thicker than the ring covers it all.
+	const auto covered{ render({ ax::Disk{ .position = { 64, 64 }, .innerRadius = 30, .outerRadius = 36, .fill = s_red,
+		.outline = { .colour = s_blue, .thickness = 10 }, .screenSpace = true } }) };
+	EXPECT_PIXEL(covered, 64 + 33, 64, s_blue);
+	EXPECT_PIXEL(covered, 64 + 25, 64, s_black);
+}
+
+//
 // Triangles and polygons
 //
 
@@ -1292,6 +1355,8 @@ TEST_F(ShapeRendererTest, LuaShapeListMatchesNativeShapes)
 			.fill = { 1, 0, 1, 1 }, .z = 5, .screenSpace = true },
 		ax::Line{ .start = { 10, 120 }, .end = { 118, 70 }, .thickness = 6, .cap = ax::LineCap::Round,
 			.fill = { 0, 1, 1, 1 }, .z = 6, .screenSpace = true },
+		ax::Disk{ .position = { 100, 100 }, .innerRadius = 6, .outerRadius = 14, .startAngle = 0.5f, .endAngle = 4.0f,
+			.fill = { 1, 0.5f, 0, 1 }, .outline = { .colour = s_blue, .thickness = 2 }, .z = 7, .screenSpace = true },
 	};
 
 	auto state{ make_lua_state() };
@@ -1307,7 +1372,9 @@ TEST_F(ShapeRendererTest, LuaShapeListMatchesNativeShapes)
 			fill = { 1, 0, 1 }, z = 5, screen_space = true })
 		list:add({ type = "line", start = { 10, 120 }, finish = { 118, 70 }, thickness = 6, cap = shapes.cap.round,
 			fill = { 0, 1, 1 }, z = 6, screen_space = true })
-		assert(#list == 6)
+		list:add({ type = "disk", x = 100, y = 100, inner_radius = 6, outer_radius = 14, start_angle = 0.5, end_angle = 4,
+			fill = { 1, 0.5, 0 }, outline = { colour = { 0, 0, 1 }, thickness = 2 }, z = 7, screen_space = true })
+		assert(#list == 7)
 		return function(pass) shapes.draw(pass, list) end
 	)") };
 	ASSERT_TRUE(draw.valid());

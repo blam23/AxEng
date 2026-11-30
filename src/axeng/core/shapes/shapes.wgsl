@@ -380,7 +380,8 @@ fn segment_distance(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
 
 // Distance from p (shape coordinates) in to the shape's edge. Geometry kinds: 0 none (far inside), 1 rounded box
 // (geometry: half size xy, corner radius), 2 ellipse (geometry: radii xy), 3 segment (geometry: ends, extra.w half
-// thickness), 4 polygon (extra.y first point, extra.z count).
+// thickness), 4 polygon (extra.y first point, extra.z count), 5 disk (geometry: inner and outer radius, start angle,
+// sweep).
 fn edge_distance(index: u32, p: vec2<f32>) -> f32 {
 	let kind = surfaces[index].kinds.w;
 	let g = surfaces[index].geometry;
@@ -409,6 +410,20 @@ fn edge_distance(index: u32, p: vec2<f32>) -> f32 {
 			best = min(best, segment_distance(p, a, b));
 		}
 		return best;
+	}
+	if (kind == 5u) {
+		let r = length(p);
+		var d = g.y - r;
+		if (g.x > 0.0) {
+			d = min(d, r - g.x);
+		}
+		// A slice also has its two straight sides.
+		if (g.w < 6.2831) {
+			let e0 = vec2<f32>(cos(g.z), sin(g.z));
+			let e1 = vec2<f32>(cos(g.z + g.w), sin(g.z + g.w));
+			d = min(d, min(segment_distance(p, e0 * g.x, e0 * g.y), segment_distance(p, e1 * g.x, e1 * g.y)));
+		}
+		return max(d, 0.0);
 	}
 	return 1e9;
 }

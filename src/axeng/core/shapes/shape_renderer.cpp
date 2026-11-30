@@ -519,6 +519,25 @@ namespace
 			loop.push_back(glm::vec2{} + circle[i] * radii);
 	}
 
+	// A disk's inner and outer radius, whichever way round it was given.
+	std::pair<float, float> disk_radii(const ax::Disk& disk)
+	{
+		const float a{ std::abs(disk.innerRadius) }, b{ std::abs(disk.outerRadius) };
+		return { std::min(a, b), std::max(a, b) };
+	}
+
+	// A circle of `segments` points (no repeated end) at `radius` about the disk's centre, turned and placed with it.
+	void disk_circle(Loop& loop, const ax::Disk& disk, float radius, std::uint32_t segments)
+	{
+		loop.clear();
+		for (std::uint32_t i = 0; i < segments; ++i)
+		{
+			const float a{ 2.0f * s_pi * static_cast<float>(i) / static_cast<float>(segments) };
+			loop.push_back(glm::vec2{ std::cos(a), std::sin(a) } * radius);
+		}
+		transform_loop(loop, disk.position, disk.rotation);
+	}
+
 	// Builds the boundary of a shape in final (rotated, positioned) pixel coordinates.
 	struct LoopBuilder
 	{
@@ -538,6 +557,30 @@ namespace
 			const float radius{ std::max(std::abs(s.radii.x), std::abs(s.radii.y)) };
 			const auto segments{ s.segments > 0 ? std::max(3u, s.segments) : full_circle_segments(radius * pixelScale) };
 			append_ellipse(state, loop, s.radii, segments);
+			transform_loop(loop, s.position, s.rotation);
+		}
+
+		// A slice: along the outer edge, back along the inner one (or to the centre); a whole disk: its circle. A ring
+		// (disk_is_ring) gives its outer circle here and is drawn by emit_disk_ring.
+		void operator()(const ax::Disk& s) const
+		{
+			const auto [inner, outer] = disk_radii(s);
+			const float sweep{ ax::disk_sweep(s) };
+			const float start{ ax::disk_start(s) };
+			const auto full{ s.segments > 0 ? std::max(3u, s.segments) : full_circle_segments(outer * pixelScale) };
+			if (sweep >= 2.0f * s_pi)
+			{
+				append_ellipse(state, loop, glm::vec2{ outer }, full);
+			}
+			else
+			{
+				const auto segments{ std::max(1u, static_cast<std::uint32_t>(std::ceil(static_cast<float>(full) * sweep / (2.0f * s_pi)))) };
+				append_arc(loop, {}, glm::vec2{ outer }, start, sweep, segments);
+				if (inner > 0.0f)
+					append_arc(loop, {}, glm::vec2{ inner }, start + sweep, -sweep, segments);
+				else
+					loop.push_back({});
+			}
 			transform_loop(loop, s.position, s.rotation);
 		}
 
@@ -681,14 +724,15 @@ namespace
 		end_element(mesh);
 	}
 
+	// The band between two loops of as many points (an outline, unless `outline` is false: a ring's fill).
 	void emit_ring(Mesh& mesh, const Loop& outer, const Loop& inner, const ShapeParams& p, std::uint32_t colour,
-		const VertexSurface& surface = {})
+		const VertexSurface& surface = {}, bool outline = true)
 	{
 		begin_element(mesh);
 		const auto base{ static_cast<std::uint32_t>(mesh.vertices.size()) };
 		const auto count{ static_cast<std::uint32_t>(outer.size()) };
 		auto ring{ surface };
-		if (ring.index != s_no_surface)
+		if (outline && ring.index != s_no_surface)
 			ring.index |= s_outline_flag;
 		append_vertices(mesh, outer, p, colour, ring);
 		append_vertices(mesh, inner, p, colour, ring);
@@ -785,6 +829,12 @@ namespace
 				gpu.geometryKind = 2;
 				gpu.geometry = { glm::abs(s.radii), 0.0f, 0.0f };
 			}
+			else if constexpr (std::is_same_v<T, ax::Disk>)
+			{
+				const auto [inner, outer] = disk_radii(s);
+				gpu.geometryKind = 5;
+				gpu.geometry = { inner, outer, ax::disk_start(s), ax::disk_sweep(s) };
+			}
 			else if constexpr (std::is_same_v<T, ax::Line>)
 			{
 				const auto mid{ (s.start + s.end) * 0.5f };
@@ -855,6 +905,27 @@ namespace
 		// A painted fill is drawn even where its own fill colour is clear (the paint gives the colour), and so is any
 		// raised shape's when drawing height (its geometry gives the coverage).
 		const bool fillVisible{ alpha_of(fillColour) > 0 || painted || height };
+
+		// A ring has two edges, so it is drawn as bands: its fill between the outline's band round the outside and the
+		// one round its hole.
+		if (const auto* disk{ std::get_if<ax::Disk>(&shape) }; disk && ax::disk_is_ring(*disk))
+		{
+			const auto [inner, outer] = disk_radii(*disk);
+			const auto segments{ disk->segments > 0 ? std::max(3u, disk->segments) : full_circle_segments(outer * pixelScale) };
+			const float thickness{ hasOutline ? std::min(params.outline.thickness, (outer - inner) * 0.5f) : 0.0f };
+			disk_circle(state.outer, *disk, outer - thickness, segments);
+			disk_circle(state.inner, *disk, inner + thickness, segments);
+			if (fillVisible && outer - inner > 2.0f * thickness)
+				emit_ring(meshFor(fillColour, true), state.outer, state.inner, params, fillColour, vertexSurface, false);
+			if (thickness > 0.0f)
+			{
+				disk_circle(state.innerFill, *disk, outer, segments);
+				emit_ring(meshFor(outlineColour, false), state.innerFill, state.outer, params, outlineColour, vertexSurface);
+				disk_circle(state.innerFill, *disk, inner, segments);
+				emit_ring(meshFor(outlineColour, false), state.inner, state.innerFill, params, outlineColour, vertexSurface);
+			}
+			return;
+		}
 
 		if (!hasOutline)
 		{

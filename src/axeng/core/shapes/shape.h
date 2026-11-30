@@ -3,6 +3,7 @@
 #include "glm/glm.hpp"
 
 #include <array>
+#include <cmath>
 #include <memory>
 #include <span>
 #include <cstdint>
@@ -122,6 +123,27 @@ namespace ax
         ShapeSurfaceRef surface{};
     };
 
+    // A ring, or a slice of one: everything between innerRadius and outerRadius (an innerRadius of 0 is a solid disk)
+    // from startAngle to endAngle, in radians from +x towards +y (clockwise on screen), turned by rotation about the
+    // centre. A sweep of a full turn or more is the whole ring; the outline runs round every edge, the hole's too.
+    struct Disk
+    {
+        glm::vec2 position{ 0.0f }; // centre
+        float innerRadius{ 0.0f };
+        float outerRadius{ 1.0f };
+        float startAngle{ 0.0f };
+        float endAngle{ 6.28318530718f };
+        glm::vec4 fill{ 1.0f };
+        ShapeOutline outline{};
+        float rotation{ 0.0f };
+        float z{ 0.0f };
+        bool screenSpace{ false };
+        bool unlit{ false };
+        std::uint32_t segments{ 0 }; // per full turn
+        glm::vec4 clipRect{ 0.0f, 0.0f, -1.0f, -1.0f };
+        ShapeSurfaceRef surface{};
+    };
+
     // Position is the top-left corner (like sprites); rotation is around the centre. cornerColours (top left, top
     // right, bottom left, bottom right) blends the fill between four colours instead; it is ignored with an outline or
     // rounded corners.
@@ -194,7 +216,27 @@ namespace ax
         ShapeSurfaceRef surface{};
     };
 
-    using Shape = std::variant<Circle, Rectangle, Triangle, Line, Polygon, Ellipse>;
+    using Shape = std::variant<Circle, Rectangle, Triangle, Line, Polygon, Ellipse, Disk>;
+
+    // A disk's sweep, clamped to one full turn (negative sweeps run from endAngle to startAngle).
+    inline float disk_sweep(const Disk& disk) noexcept
+    {
+        constexpr float turn{ 6.28318530718f };
+        const float sweep{ disk.endAngle - disk.startAngle };
+        return sweep >= turn || sweep <= -turn ? turn : sweep < 0.0f ? -sweep : sweep;
+    }
+
+    // Where a disk's sweep starts, so that it runs up to disk_sweep from there.
+    inline float disk_start(const Disk& disk) noexcept
+    {
+        return disk.endAngle < disk.startAngle ? disk.endAngle : disk.startAngle;
+    }
+
+    // A disk with a hole that goes all the way round: a ring, which has two edges rather than one.
+    inline bool disk_is_ring(const Disk& disk) noexcept
+    {
+        return disk_sweep(disk) >= 6.28318530718f && std::abs(disk.innerRadius) > 0.0f;
+    }
     using ShapeList = std::vector<Shape>;
 
     // Unlit shapes held back by ShapeRenderer::draw, one list per draw call, so replaying the lists in order
