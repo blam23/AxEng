@@ -450,10 +450,29 @@ TEST_F(LightRendererTest, ConeOnlyLightsFacingDirection)
 		.colour = { 1.0f, 1.0f, 1.0f }, .falloff = 1.0f, .direction = { 1.0f, 0.0f }, .coneInner = inner,
 		.coneOuter = outer } };
 	const auto image{ render({ 1.0f, 1.0f, 1.0f, 1.0f }, settings({ 0.0f, 0.0f, 0.0f }), lights) };
+	// Off its axis it is dark, beyond the apex round its position (32 pixels) where it lights every direction.
 	EXPECT_GT(image.at(64 + 20, 64)[0], 180);
-	EXPECT_EQ(image.at(64 - 20, 64)[0], 0);
-	EXPECT_EQ(image.at(64, 64 + 20)[0], 0);
-	EXPECT_EQ(image.at(64 + 20, 64 + 20)[0], 0);
+	EXPECT_EQ(image.at(64 - 45, 64)[0], 0);
+	EXPECT_EQ(image.at(64, 64 + 45)[0], 0);
+	EXPECT_EQ(image.at(64 + 32, 64 + 32)[0], 0);
+}
+
+TEST_F(LightRendererTest, ConeApexIsAFixedSizeWhateverTheRadius)
+{
+	// Within 32 world pixels of its position a cone lights every direction, however far it reaches; beyond, only
+	// within its cone.
+	const auto inner{ std::cos(std::numbers::pi_v<float> / 9.0f) };
+	const auto outer{ std::cos(std::numbers::pi_v<float> / 6.0f) };
+	for (const auto radius : { 60.0f, 600.0f })
+	{
+		const std::array lights{ ax::Light2D{ .position = { 0.0f, 0.0f }, .radius = radius, .intensity = 1.0f,
+			.colour = { 1.0f, 1.0f, 1.0f }, .falloff = 1.0f, .direction = { 1.0f, 0.0f }, .coneInner = inner,
+			.coneOuter = outer } };
+		const auto image{ render({ 1.0f, 1.0f, 1.0f, 1.0f }, settings({ 0.0f, 0.0f, 0.0f }), lights) };
+		EXPECT_GT(image.at(64 - 8, 64)[0], 20) << "lit just behind it, radius " << radius;
+		EXPECT_EQ(image.at(64 - 40, 64)[0], 0) << "dark behind it past the apex, radius " << radius;
+		EXPECT_GT(image.at(64 + 40, 64)[0], 20) << "lit ahead, radius " << radius;
+	}
 }
 
 TEST_F(LightRendererTest, BeamLightsAlongItsLineAndFadesAcrossIt)

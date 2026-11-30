@@ -37,7 +37,13 @@ struct InstanceOut {
 	@location(4) @interpolate(flat) near: vec2<f32>,
 	// A light with marched shadows: its position and radius (world pixels) and source radius + 1; all 0 otherwise.
 	@location(5) @interpolate(flat) marched: vec4<f32>,
+	// CONE_APEX in radii.
+	@location(6) @interpolate(flat) apex: f32,
 };
+
+// Right at a cone light's apex the angle is meaningless and the cone's edges sweep across whatever the light sits on,
+// so within this many world pixels of its position a cone light lights every direction. Matches radiance.wgsl.
+const CONE_APEX: f32 = 32.0;
 
 struct FullscreenOut {
 	@builtin(position) pos: vec4<f32>,
@@ -69,6 +75,7 @@ fn vs_light(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instanc
 	var out: InstanceOut;
 	out.colour = vec4<f32>(b.rgb * a.w, b.w);
 	out.cone = c;
+	out.apex = CONE_APEX / max(a.z, 0.0001);
 	if (e.x > 0.0) {
 		// A beam: the octagon stretched over the capsule round the line, half its length plus the radius each way
 		// along it and the radius across. Grown by sqrt(2), the stretched octagon covers the capsule's ends too.
@@ -104,10 +111,8 @@ fn fs_light(in_: InstanceOut) -> @location(0) vec4<f32> {
 	if (in_.cone.w > -1.0) {
 		let len = sqrt(d2);
 		let facing = select(1.0, dot(in_.local / max(len, 0.0001), in_.cone.xy), len > 0.0001);
-		// Right at the apex the angle is meaningless and the cone's edges sweep across whatever the light sits on, so
-		// a cone light is a plain light there and only becomes a cone further out.
-		let cone = smoothstep(in_.cone.w, in_.cone.z, facing);
-		attenuation *= mix(1.0, cone, smoothstep(0.0, 0.12, len));
+		// A plain light within CONE_APEX, a cone beyond.
+		attenuation *= mix(1.0, smoothstep(in_.cone.w, in_.cone.z, facing), smoothstep(0.0, in_.apex, len));
 	}
 	if (in_.near.y > 0.0) {
 		// The near part of a traced light, the cascades taking over beyond (near_weight in radiance.wgsl).

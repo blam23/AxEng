@@ -50,6 +50,8 @@ const NEAR_SPACINGS: f32 = 4.0;
 const INTERIOR_FALLOFF: f32 = 2.0;
 // Lights sharing one emitter disc that are added together, besides the one drawn last.
 const MAX_COINCIDENT: u32 = 3u;
+// Within this many world pixels of its position a cone light lights every direction (CONE_APEX in lighting.wgsl).
+const CONE_APEX: f32 = 32.0;
 
 const BODY_VALUES: u32 = 5u;
 // A body texel's far edge along one way from its light (texels, negative when the texel lies the other way), as stored.
@@ -307,7 +309,7 @@ fn light_radiance(light: u32, origin: vec2<f32>, dir: vec2<f32>) -> vec3<f32> {
 		// directions as the light moves (and far out are finely spaced), while the probes far out are coarse, so the
 		// cone's edge, taken at them, would wobble.
 		let facing = select(1.0, dot(-dir, c.xy), d > 0.0001);
-		attenuation *= mix(1.0, smoothstep(c.w, c.z, facing), smoothstep(0.0, 0.12, r));
+		attenuation *= mix(1.0, smoothstep(c.w, c.z, facing), smoothstep(0.0, CONE_APEX * k, d));
 	}
 	// The share of directions that see the source disc is asin(source / d) / pi. Scaling by its inverse, a probe
 	// that sees the whole disc gets the light's analytic value and a partly hidden one gets that share of it.
