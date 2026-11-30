@@ -497,7 +497,7 @@ void ax::Application::cleanup()
 	{
 		std::lock_guard lock{ m_tempTexturesMutex };
 		for (const auto& entry : m_tempTextures)
-			entry.second->active.store(false, std::memory_order_relaxed);
+			entry.second->release();
 		m_tempTextures.clear();
 	}
 	m_textures.unload_all({});
@@ -524,7 +524,7 @@ ax::Application::~Application()
 		m_window.reset();
 		std::lock_guard lock{ m_tempTexturesMutex };
 		for (const auto& entry : m_tempTextures)
-			entry.second->active.store(false, std::memory_order_relaxed);
+			entry.second->release();
 		m_tempTextures.clear();
 	}
 

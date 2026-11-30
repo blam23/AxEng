@@ -258,7 +258,7 @@ void ax::lua::bindings::setup_resource_bindings(ax::Application& app, sol::state
 				{
 					if (app.window())
 						app.window()->invalidate_texture_bind_group(it->second->texture.get());
-					it->second->active.store(false, std::memory_order_relaxed);
+					it->second->release();
 					app.m_tempTextures.erase(it);
 					return true;
 				}

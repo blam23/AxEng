@@ -15,6 +15,14 @@ namespace ax::lua::bindings
 		{
 		}
 
+		// Lua tables can keep a lease long after the texture is released (until they are collected, or the Lua state
+		// closes), so a released lease drops its texture. Draws already queued hold their own reference.
+		void release()
+		{
+			active.store(false, std::memory_order_relaxed);
+			texture.reset();
+		}
+
 		std::shared_ptr<Texture> texture;
 		std::atomic<bool> active{ true };
 	};
