@@ -443,6 +443,43 @@ TEST_F(ShapeRendererTest, RectangleFillsExactPixelArea)
 	EXPECT_PIXEL(image, 64, 64, s_black);
 }
 
+// Shapes that take a while to tessellate go into a cache on their third draw and are copied from it after; a cached
+// shape must draw as it first did, and wherever, however turned and at whatever z it is drawn next.
+TEST_F(ShapeRendererTest, RepeatedShapesDrawTheSameFromTheCache)
+{
+	const ax::ShapeList shapes{
+		ax::Circle{ .position = { 30, 30 }, .radius = 18, .fill = s_red, .outline = { .colour = s_blue, .thickness = 3 }, .screenSpace = true },
+		ax::Rectangle{ .position = { 60, 12 }, .size = { 50, 30 }, .cornerRadius = 8, .fill = s_green, .rotation = 0.3f, .screenSpace = true },
+		ax::Polygon{ .position = { 30, 90 }, .points = { { -20, -20 }, { 20, -20 }, { 0, 0 }, { 20, 20 }, { -20, 20 } }, .fill = s_blue,
+			.outline = { .colour = s_red, .thickness = 2 }, .screenSpace = true },
+		ax::Line{ .start = { 70, 70 }, .end = { 115, 110 }, .thickness = 10, .cap = ax::LineCap::Round, .fill = s_red, .screenSpace = true },
+	};
+	const auto first{ render(shapes) };
+	const auto second{ render(shapes) };
+	const auto third{ render(shapes) };
+	const auto fourth{ render(shapes) };
+	EXPECT_EQ(first.rgba, second.rgba);
+	EXPECT_EQ(first.rgba, third.rgba);
+	EXPECT_EQ(first.rgba, fourth.rgba);
+
+	// The rectangle again, cached now: moved, turned a quarter and drawn over a red square.
+	const ax::Rectangle rect{ .position = { 44, 24 }, .size = { 40, 80 }, .cornerRadius = 2, .fill = s_green, .z = 0.5f,
+		.screenSpace = true };
+	for (int draw{}; draw < 3; ++draw)
+		render({ rect });
+	auto moved{ rect };
+	moved.position = { 34, 24 };
+	moved.rotation = s_half_pi;
+	moved.z = 1.0f;
+	const auto image{ render({ ax::Rectangle{ .position = { 0, 0 }, .size = { 128, 128 }, .fill = s_red, .z = 0.9f, .screenSpace = true },
+		moved }) };
+	EXPECT_PIXEL(image, 54, 64, s_green);
+	EXPECT_PIXEL(image, 20, 64, s_green);
+	EXPECT_PIXEL(image, 88, 64, s_green);
+	EXPECT_PIXEL(image, 54, 30, s_red);
+	EXPECT_PIXEL(image, 54, 98, s_red);
+}
+
 TEST_F(ShapeRendererTest, AZRangeDrawsOnlyTheShapesInIt)
 {
 	const ax::ShapeList shapes{

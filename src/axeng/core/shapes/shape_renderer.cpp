@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <limits>
@@ -14,6 +15,7 @@
 #include <string>
 #include <type_traits>
 #include <numeric>
+#include <unordered_map>
 #include <utility>
 
 namespace
@@ -87,6 +89,32 @@ namespace
 
 	using Loop = std::vector<glm::vec2>;
 
+	// A plain shape's tessellation in its own frame (about its pivot, unturned), kept between frames: the next time
+	// the same shape is drawn anywhere, at any turn, its vertices are only moved into place.
+	struct CachedShape
+	{
+		std::vector<std::uint32_t> key;
+		Mesh opaque;
+		Mesh translucent;
+		std::uint64_t lastUsed{};
+		// Draws from the cache since it went in: one that is never drawn from leaves soon.
+		std::uint64_t hits{};
+	};
+
+	// The hashes of plain shapes seen lately, one per slot: a shape enters the cache only on its third sighting, so
+	// shapes that change every frame cost no more than a lookup here.
+	constexpr std::size_t s_seen_slots{ 1 << 16 };
+	// A seen slot's low bits: how often its shape has been seen (once, twice), or that it is in the cache.
+	constexpr std::uint64_t s_seen_mask{ 3 };
+	constexpr std::uint64_t s_seen_once{ 1 };
+	constexpr std::uint64_t s_seen_twice{ 2 };
+	constexpr std::uint64_t s_cached_bit{ 3 };
+	// At most this many shapes go into the cache a frame, so a scene that changes all the time copies few for nothing.
+	constexpr std::uint32_t s_promotions_per_frame{ 64 };
+	// Plain curves with fewer segments, and polygons with fewer points, are tessellated every time (see worth_caching).
+	constexpr std::uint32_t s_cache_min_segments{ 48 };
+	constexpr std::size_t s_cache_min_points{ 12 };
+
 	constexpr std::uint64_t s_initial_arena_size{ 64 * 1024 };
 	constexpr std::uint64_t s_max_chunk_size{ 16 * 1024 * 1024 };
 	constexpr std::uint32_t s_min_circle_segments{ 12 };
@@ -151,8 +179,22 @@ namespace
 		// Unit circles by segment count, the points append_arc would compute for a full turn from angle 0.
 		std::array<std::vector<glm::vec2>, s_max_circle_segments + 1> unitCircles;
 
+		// Tessellations by their key's hash (see CachedShape), the frame count they are aged by, how many went in this
+	// frame, and the key being built.
+		std::unordered_map<std::uint64_t, CachedShape> cache;
+		std::vector<std::uint64_t> seen = std::vector<std::uint64_t>(s_seen_slots);
+		std::uint64_t frame{};
+		std::uint32_t promotions{};
+		std::vector<std::uint32_t> key;
+
 		ax::ShapeDrawStats stats{};
 	};
+
+	// Shapes unused for this many frames leave the cache (those never drawn from it after the first few), and past
+	// this many it stops taking new ones until they do.
+	constexpr std::uint64_t s_cache_frames{ 240 };
+	constexpr std::uint64_t s_unused_cache_frames{ 8 };
+	constexpr std::size_t s_cache_limit{ 16384 };
 
 	std::unique_ptr<State> s_state{};
 	std::string s_pattern_source{ s_default_pattern_source };
@@ -866,7 +908,7 @@ namespace
 		return false;
 	}
 
-	void tessellate(State& state, const ax::Shape& shape)
+	void tessellate_shape(State& state, const ax::Shape& shape)
 	{
 		const auto params{ params_of(shape) };
 		const float pixelScale{ params.screenSpace ? 1.0f : std::max(state.view.zoom, 1e-3f) };
@@ -967,6 +1009,264 @@ namespace
 			emit_fill(meshFor(fillColour, true), *fillLoop, state.triangulation, params, fillColour, vertexSurface);
 		}
 		emit_ring(meshFor(outlineColour, false), state.outer, state.inner, params, outlineColour, vertexSurface);
+	}
+
+	// Builds a plain shape's cache key into state.key: everything its tessellation depends on but where it is, how it
+	// is turned, its z and its clip. Curves keep the segment count they are drawn with, so they still match at another
+	// zoom when that comes out the same.
+	void build_cache_key(State& state, const ax::Shape& shape, const ShapeParams& params, float pixelScale)
+	{
+		auto& key{ state.key };
+		key.clear();
+		const auto put = [&key](float value) { key.push_back(std::bit_cast<std::uint32_t>(value)); };
+		const auto put2 = [&put](glm::vec2 value) { put(value.x); put(value.y); };
+		key.push_back(static_cast<std::uint32_t>(shape.index()));
+		key.push_back(pack_colour(params.fill));
+		key.push_back(pack_colour(params.outline.colour));
+		put(params.outline.thickness);
+		std::visit([&](const auto& s)
+		{
+			using T = std::decay_t<decltype(s)>;
+			if constexpr (std::is_same_v<T, ax::Circle>)
+			{
+				put(s.radius);
+				key.push_back(s.segments > 0 ? std::max(3u, s.segments) : full_circle_segments(s.radius * pixelScale));
+			}
+			else if constexpr (std::is_same_v<T, ax::Ellipse>)
+			{
+				put2(s.radii);
+				const float radius{ std::max(std::abs(s.radii.x), std::abs(s.radii.y)) };
+				key.push_back(s.segments > 0 ? std::max(3u, s.segments) : full_circle_segments(radius * pixelScale));
+			}
+			else if constexpr (std::is_same_v<T, ax::Disk>)
+			{
+				put(s.innerRadius); put(s.outerRadius); put(s.startAngle); put(s.endAngle);
+				const auto outer{ disk_radii(s).second };
+				key.push_back(s.segments > 0 ? std::max(3u, s.segments) : full_circle_segments(outer * pixelScale));
+			}
+			else if constexpr (std::is_same_v<T, ax::Rectangle>)
+			{
+				put2(s.size); put(s.cornerRadius);
+				const glm::vec2 half{ glm::abs(s.size) * 0.5f };
+				const float r{ std::clamp(s.cornerRadius, 0.0f, std::min(half.x, half.y)) };
+				key.push_back(r > 0.0f ? arc_segments(s.segments, r, pixelScale, 0.25f) : 0u);
+			}
+			else if constexpr (std::is_same_v<T, ax::Triangle>)
+			{
+				put2(s.scale);
+				for (const auto& point : s.points) put2(point);
+			}
+			else if constexpr (std::is_same_v<T, ax::Line>)
+			{
+				put2(s.end - s.start); put(s.thickness);
+				key.push_back(static_cast<std::uint32_t>(s.cap));
+				key.push_back(s.cap == ax::LineCap::Round ? arc_segments(s.segments, std::abs(s.thickness) * 0.5f, pixelScale, 0.5f) : 0u);
+			}
+			else if constexpr (std::is_same_v<T, ax::Polygon>)
+			{
+				put2(s.scale);
+				key.push_back(static_cast<std::uint32_t>(s.points.size()));
+				for (const auto& point : s.points) put2(point);
+			}
+		}, shape);
+	}
+
+	std::uint64_t hash_key(const std::vector<std::uint32_t>& key)
+	{
+		std::uint64_t hash{ 14695981039346656037ull };
+		for (const auto word : key)
+			hash = (hash ^ word) * 1099511628211ull;
+		return hash ^ (hash >> 29);
+	}
+
+	// Where a shape's own frame sits (its pivot and turn), and the same shape moved there from the origin, unturned.
+	std::pair<glm::vec2, float> placement(const ax::Shape& shape)
+	{
+		return std::visit([](const auto& s) -> std::pair<glm::vec2, float>
+		{
+			using T = std::decay_t<decltype(s)>;
+			if constexpr (std::is_same_v<T, ax::Rectangle>)
+				return { s.position + s.size * 0.5f, s.rotation };
+			else if constexpr (std::is_same_v<T, ax::Line>)
+				return { (s.start + s.end) * 0.5f, s.rotation };
+			else
+				return { s.position, s.rotation };
+		}, shape);
+	}
+
+	ax::Shape unplaced(const ax::Shape& shape, glm::vec2 pivot)
+	{
+		auto local{ shape };
+		std::visit([pivot](auto& s)
+		{
+			using T = std::decay_t<decltype(s)>;
+			if constexpr (std::is_same_v<T, ax::Line>)
+			{
+				s.start -= pivot;
+				s.end -= pivot;
+			}
+			else
+				s.position -= pivot;
+			s.rotation = 0.0f;
+		}, local);
+		return local;
+	}
+
+	struct MeshMark
+	{
+		std::size_t vertices, indices, elements;
+	};
+
+	MeshMark mark(const Mesh& mesh) { return { mesh.vertices.size(), mesh.indices.size(), mesh.elements.size() }; }
+
+	// Copies what was added to `mesh` since `from` into `cached`, relative to its own start.
+	void keep_tail(const Mesh& mesh, const MeshMark& from, Mesh& cached)
+	{
+		cached.clear();
+		const auto baseVertex{ static_cast<std::uint32_t>(from.vertices) };
+		const auto baseIndex{ static_cast<std::uint32_t>(from.indices) };
+		cached.vertices.assign(mesh.vertices.begin() + static_cast<std::ptrdiff_t>(from.vertices), mesh.vertices.end());
+		cached.indices.reserve(mesh.indices.size() - from.indices);
+		for (std::size_t i{ from.indices }; i < mesh.indices.size(); ++i)
+			cached.indices.push_back(mesh.indices[i] - baseVertex);
+		for (std::size_t i{ from.elements }; i < mesh.elements.size(); ++i)
+		{
+			auto element{ mesh.elements[i] };
+			element.firstVertex -= baseVertex;
+			element.firstIndex -= baseIndex;
+			cached.elements.push_back(element);
+		}
+	}
+
+	struct Placer
+	{
+		glm::vec2 pivot;
+		float rotation;
+		float c{ std::cos(rotation) }, s{ std::sin(rotation) };
+		// As transform_loop moves a loop.
+		glm::vec2 operator()(glm::vec2 p) const { return rotation == 0.0f ? p + pivot : pivot + rotate(p, c, s); }
+	};
+
+	// Moves the vertices added to `mesh` since `from` into place.
+	void place_tail(Mesh& mesh, const MeshMark& from, const Placer& placer)
+	{
+		for (std::size_t i{ from.vertices }; i < mesh.vertices.size(); ++i)
+			mesh.vertices[i].pos = placer(mesh.vertices[i].pos);
+	}
+
+	// Appends a cached tessellation, moved into place with this shape's z and clip.
+	void append_cached(Mesh& mesh, const Mesh& cached, const ShapeParams& params, const Placer& placer)
+	{
+		if (cached.elements.empty())
+			return;
+		const auto baseVertex{ static_cast<std::uint32_t>(mesh.vertices.size()) };
+		const auto baseIndex{ static_cast<std::uint32_t>(mesh.indices.size()) };
+		for (auto element : cached.elements)
+		{
+			element.firstVertex += baseVertex;
+			element.firstIndex += baseIndex;
+			mesh.elements.push_back(element);
+		}
+		const auto screenSpace{ params.screenSpace ? 1u : 0u };
+		for (const auto& vertex : cached.vertices)
+			mesh.vertices.push_back({ placer(vertex.pos), params.z, screenSpace, vertex.colour, params.clipRect, glm::vec2{},
+				s_no_surface });
+		for (const auto index : cached.indices)
+			mesh.indices.push_back(index + baseVertex);
+	}
+
+	// Whether a shape takes long enough to tessellate that copying it from the cache is quicker: an outline (its band is
+	// inset from the edge), many points to triangulate or a finely divided curve. Small plain shapes are quicker made
+	// again than looked up.
+	bool worth_caching(const ax::Shape& shape, float pixelScale)
+	{
+		return std::visit([pixelScale](const auto& s)
+		{
+			using T = std::decay_t<decltype(s)>;
+			if (s.outline.thickness > 0.0f && s.outline.colour.a > 0.0f)
+				return true;
+			if constexpr (std::is_same_v<T, ax::Circle>)
+				return (s.segments > 0 ? s.segments : full_circle_segments(s.radius * pixelScale)) >= s_cache_min_segments;
+			else if constexpr (std::is_same_v<T, ax::Ellipse>)
+				return (s.segments > 0 ? s.segments
+					: full_circle_segments(std::max(std::abs(s.radii.x), std::abs(s.radii.y)) * pixelScale)) >= s_cache_min_segments;
+			else if constexpr (std::is_same_v<T, ax::Disk>)
+				return ax::disk_is_ring(s)
+					|| (s.segments > 0 ? s.segments : full_circle_segments(disk_radii(s).second * pixelScale)) >= s_cache_min_segments;
+			else if constexpr (std::is_same_v<T, ax::Rectangle>)
+				return s.cornerRadius > 0.0f;
+			else if constexpr (std::is_same_v<T, ax::Line>)
+				return s.cap == ax::LineCap::Round;
+			else if constexpr (std::is_same_v<T, ax::Polygon>)
+				return s.points.size() >= s_cache_min_points;
+			else
+				return false;
+		}, shape);
+	}
+
+	// Tessellates a shape, through the cache when it is a plain one (no surface, no corner colours, drawing colour):
+	// the first sightings tessellate it as usual, the third into the cache, and later ones copy it from there. Only a
+	// shape its seen slot marks as cached is looked up in the cache, so shapes that change every frame stay cheap.
+	void tessellate(State& state, const ax::Shape& shape)
+	{
+		const auto* rectangle{ std::get_if<ax::Rectangle>(&shape) };
+		if (state.output != Output::Colour || (state.keepSurfaces && ax::shape_surface(shape))
+			|| (rectangle && rectangle->cornerColours))
+		{
+			tessellate_shape(state, shape);
+			return;
+		}
+		const auto params{ params_of(shape) };
+		const float pixelScale{ params.screenSpace ? 1.0f : std::max(state.view.zoom, 1e-3f) };
+		if (!worth_caching(shape, pixelScale))
+		{
+			tessellate_shape(state, shape);
+			return;
+		}
+		build_cache_key(state, shape, params, pixelScale);
+		const auto hash{ hash_key(state.key) };
+		const auto tag{ hash & ~s_seen_mask };
+		auto& slot{ state.seen[hash & (s_seen_slots - 1)] };
+		if (slot == (tag | s_cached_bit))
+		{
+			const auto found{ state.cache.find(hash) };
+			if (found != state.cache.end() && found->second.key == state.key)
+			{
+				auto& cached{ found->second };
+				cached.lastUsed = state.frame;
+				++cached.hits;
+				const auto [pivot, rotation] = placement(shape);
+				const Placer placer{ pivot, rotation };
+				append_cached(state.opaque, cached.opaque, params, placer);
+				append_cached(state.translucent, cached.translucent, params, placer);
+				return;
+			}
+			tessellate_shape(state, shape);
+			return;
+		}
+		if ((slot & ~s_seen_mask) != tag || (slot & s_seen_mask) != s_seen_twice
+			|| state.cache.size() >= s_cache_limit || state.promotions >= s_promotions_per_frame)
+		{
+			slot = (slot & ~s_seen_mask) == tag && (slot & s_seen_mask) == s_seen_once ? tag | s_seen_twice
+				: (slot & ~s_seen_mask) == tag ? slot : tag | s_seen_once;
+			tessellate_shape(state, shape);
+			return;
+		}
+		// Seen twice before: tessellated about its pivot into the cache, then moved into place.
+		++state.promotions;
+		slot = tag | s_cached_bit;
+		const auto [pivot, rotation] = placement(shape);
+		const Placer placer{ pivot, rotation };
+		auto& cached{ state.cache[hash] };
+		cached.key = state.key;
+		cached.lastUsed = state.frame;
+		cached.hits = 0;
+		const auto opaqueFrom{ mark(state.opaque) }, translucentFrom{ mark(state.translucent) };
+		tessellate_shape(state, unplaced(shape, pivot));
+		keep_tail(state.opaque, opaqueFrom, cached.opaque);
+		keep_tail(state.translucent, translucentFrom, cached.translucent);
+		place_tail(state.opaque, opaqueFrom, placer);
+		place_tail(state.translucent, translucentFrom, placer);
 	}
 
 	// Returns the offset in the arena that has room for size bytes.
@@ -1327,7 +1627,24 @@ void ax::ShapeRenderer::begin_frame(const ShapeView& view)
 
 	s_state->view = view;
 	s_state->hasView = true;
+	s_state->promotions = 0;
 	s_state->arenaOffset = 0;
+	// Shapes not drawn for a while leave the tessellation cache, and their seen slots forget them.
+	if ((++s_state->frame % 8) == 0)
+	{
+		auto& state{ *s_state };
+		const auto frame{ state.frame };
+		std::erase_if(state.cache, [&state, frame](const auto& entry)
+			{
+				const auto& cached{ entry.second };
+				if (cached.lastUsed + (cached.hits == 0 ? s_unused_cache_frames : s_cache_frames) >= frame)
+					return false;
+				auto& slot{ state.seen[entry.first & (s_seen_slots - 1)] };
+				if (slot == ((entry.first & ~s_seen_mask) | s_cached_bit))
+					slot = 0;
+				return true;
+			});
+	}
 
 	const float data[12]{
 		view.viewport.x, view.viewport.y, 0.0f, 0.0f,
