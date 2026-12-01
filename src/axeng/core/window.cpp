@@ -8,6 +8,7 @@
 #include "axeng/core/input/mouse.h"
 #include "axeng/core/shapes/debug_shapes.h"
 #include "axeng/core/shapes/shape_renderer.h"
+#include "axeng/core/meshes/mesh_renderer.h"
 #include "axeng/core/materials/texture_filter.h"
 
 #include "spdlog/spdlog.h"
@@ -204,6 +205,7 @@ ax::Window::~Window()
 				DebugShapes::clear();
 				TextureFilter::shutdown();
 				ShapeRenderer::shutdown();
+				MeshRenderer::shutdown();
 				MaterialRenderer::shutdown();
 				gpu::destroy_released();
 				if (s_imgui_initialized)
@@ -2833,6 +2835,16 @@ bool ax::Window::run_wgpu_render_pass(double delta, std::future<wgpu::SurfaceTex
 			.cameraPosition = m_camera.position(),
 			.zoom = m_camera.zoom(),
 		});
+		MeshRenderer::init(m_device, {
+			.colourFormat = m_surfaceFormat,
+			.depthFormat = m_depthTextureFormat,
+			.sampleCount = m_sampleCount,
+		});
+		MeshRenderer::begin_frame({
+			.viewport = { static_cast<float>(m_width), static_cast<float>(m_height) },
+			.cameraPosition = m_camera.position(),
+			.zoom = m_camera.zoom(),
+		});
 		MaterialRenderer::init(m_device, {
 			.colourFormat = m_surfaceFormat,
 			.depthFormat = m_depthTextureFormat,
@@ -3297,10 +3309,20 @@ bool ax::Window::run_wgpu_render_pass(double delta, std::future<wgpu::SurfaceTex
 						pass.Draw(6, batch->count);
 					}
 				}, frameMist ? &*frameMist : nullptr,
-				[this](wgpu::RenderPassEncoder& pass)
+				[this, &cameraPosition, zoom](wgpu::RenderPassEncoder& pass)
 				{
+					const auto fireSurfaceDraw{ [&]
+					{
+						m_surfaceDrawEventHandler.fire({ .pass = pass, .viewportX = static_cast<float>(m_width),
+							.viewportY = static_cast<float>(m_height), .cameraX = cameraPosition.x,
+							.cameraY = cameraPosition.y, .zoom = zoom, .slot = 0 });
+					} };
 					// The lit sprites with surfaces, as the scene pass drew them.
-					if (!m_surfacePipeline) return;
+					if (!m_surfacePipeline)
+					{
+						fireSurfaceDraw();
+						return;
+					}
 					bool bound{};
 					for (const auto& range : m_spriteGroupRanges)
 					{
@@ -3317,6 +3339,7 @@ bool ax::Window::run_wgpu_render_pass(double delta, std::future<wgpu::SurfaceTex
 						pass.SetBindGroup(2, group);
 						pass.Draw(6, range.count, 0, range.start);
 					}
+					fireSurfaceDraw();
 				});
 
 			{

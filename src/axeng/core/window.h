@@ -179,6 +179,9 @@ namespace ax
 		// Into the ambient occlusion masks (ao_mask_format, 1 sample, no depth): write coverage in red. Fires for slot 0
 		// (casters, drawn with the shadow offset in the view) and slot 1 (silhouettes). Only while occlusion runs.
 		LightingDrawEventHandler& get_ao_caster_draw_event_handler() { return m_aoCasterDrawEventHandler; }
+		// Into the surface lighting pass (LightRenderer::SurfaceDraw: normal and emissive targets, 1 sample, their own
+		// depth), after the lit sprites with surfaces. Fires only while LightingSettings::surfaces is enabled.
+		LightingDrawEventHandler& get_surface_draw_event_handler() { return m_surfaceDrawEventHandler; }
 
 		using UIEventHandler = EventHandler<WindowUIEvent>;
 		UIEventHandler& get_ui_event_handler()
@@ -438,6 +441,7 @@ namespace ax
 		LightingDrawEventHandler m_lightMapDrawEventHandler;
 		LightingDrawEventHandler m_radianceOccluderDrawEventHandler;
 		LightingDrawEventHandler m_aoCasterDrawEventHandler;
+		LightingDrawEventHandler m_surfaceDrawEventHandler;
 		UIEventHandler m_uiEventHandler;
 		RequestCloseEventHandler m_requestCloseEventHandler;
 		ResizeEventHandler m_resizeEventHandler;
