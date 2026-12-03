@@ -36,6 +36,8 @@ namespace ax
 			m_restartTiming = true;
 			m_requested = m_ticks.load();
 			m_failure = nullptr;
+			m_idle = false;
+			++m_generation;
 		}
 		m_mode.store(mode, std::memory_order_release);
 		m_thread = std::thread{ [this] { run(); } };
@@ -62,6 +64,7 @@ namespace ax
 			m_mode.store(mode, std::memory_order_release);
 			m_restartTiming = true;
 			m_requested = m_ticks.load();
+			++m_generation;
 		}
 		m_changed.notify_all();
 	}
@@ -73,6 +76,7 @@ namespace ax
 			if (m_paused == paused) return;
 			m_paused = paused;
 			m_restartTiming = true;
+			++m_generation;
 		}
 		m_changed.notify_all();
 	}
@@ -82,6 +86,7 @@ namespace ax
 		{
 			std::lock_guard lock{ m_mutex };
 			m_requested += ticks;
+			++m_generation;
 		}
 		m_changed.notify_all();
 	}
@@ -103,8 +108,18 @@ namespace ax
 	{
 		{
 			std::lock_guard lock{ m_mutex };
+			++m_generation;
 		}
 		m_changed.notify_all();
+	}
+
+	void FixedRateThread::wait_idle()
+	{
+		std::unique_lock lock{ m_mutex };
+		m_changed.wait(lock, [this]
+		{
+			return m_stopping || m_failure || !m_thread.joinable() || (m_idle && m_seen == m_generation);
+		});
 	}
 
 	double FixedRateThread::discarded_seconds() const
@@ -129,14 +144,23 @@ namespace ax
 		tracy::SetThreadName("Fixed rate thread");
 #endif
 		std::unique_lock lock{ m_mutex };
+		// Runs `wait`, marked idle meanwhile (wait_idle). Each wait also ends on a new call, so the thread marks it seen.
+		const auto idle = [&](auto&& wait)
+		{
+			m_idle = true;
+			m_changed.notify_all();
+			wait();
+			m_idle = false;
+		};
 		while (!m_stopping)
 		{
+			m_seen = m_generation;
 			std::uint32_t due{};
 			if (m_mode.load() == Mode::Requested)
 			{
 				if (m_ticks.load() >= m_requested)
 				{
-					m_changed.wait(lock, [this] { return m_stopping || m_ticks.load() < m_requested || m_mode.load() != Mode::Requested; });
+					idle([&] { m_changed.wait(lock, [this] { return m_stopping || m_ticks.load() < m_requested || m_mode.load() != Mode::Requested || m_seen != m_generation; }); });
 					continue;
 				}
 				due = 1;
@@ -152,7 +176,7 @@ namespace ax
 				}
 				if (m_paused)
 				{
-					m_changed.wait(lock, [this] { return m_stopping || !m_paused || m_mode.load() != Mode::Free; });
+					idle([&] { m_changed.wait(lock, [this] { return m_stopping || !m_paused || m_mode.load() != Mode::Free || m_seen != m_generation; }); });
 					continue;
 				}
 				due = m_scheduler.advance(current - m_previous);
@@ -160,7 +184,7 @@ namespace ax
 				if (due == 0)
 				{
 					const auto wait{ m_scheduler.wait_seconds() };
-					m_changed.wait_for(lock, std::chrono::duration<double>(wait));
+					idle([&] { m_changed.wait_for(lock, std::chrono::duration<double>(wait)); });
 					continue;
 				}
 			}

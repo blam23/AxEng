@@ -43,6 +43,9 @@ namespace ax
 		void wait_requested();
 		// Wakes the thread to check its clock again (after the clock a test controls has moved).
 		void poke();
+		// Blocks until the thread has acted on every call made so far (start, mode, pause, request, poke) and is waiting
+		// again, so a test can move its clock knowing the thread has read it first. Returns at once if it is not running.
+		void wait_idle();
 
 		std::uint64_t ticks() const noexcept { return m_ticks.load(std::memory_order_acquire); }
 		double discarded_seconds() const;
@@ -62,6 +65,10 @@ namespace ax
 		std::atomic<Mode> m_mode{ Mode::Free };
 		std::atomic<std::uint64_t> m_ticks{};
 		std::uint64_t m_requested{};
+		// Bumped by each call that changes what the thread should do; `m_seen` is the last the thread acted on, and
+		// `m_idle` whether it is waiting.
+		std::uint64_t m_generation{}, m_seen{};
+		bool m_idle{};
 		double m_previous{};
 		bool m_paused{}, m_stopping{}, m_restartTiming{};
 		std::exception_ptr m_failure{};
