@@ -55,6 +55,20 @@ void ax::lua::bindings::setup_key_bindings(sol::state& state)
 			);
 		};
 
+	key_table["subscribe_char"] =
+		[](const std::function<void(unsigned int codepoint)>& callback)
+		{
+			std::lock_guard lock{ s_keyHandlerMutex };
+
+			ax::input::KeyEventHandler::charEventHandler.subscribe
+			(
+				[callback](const auto& e)
+				{
+					callback(e.codepoint);
+				}
+			);
+		};
+
 	key_table["is_pressed"] =
 		[](ax::input::Key key) -> bool
 		{

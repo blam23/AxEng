@@ -29,6 +29,12 @@ namespace ax::input
 	};
 	using AnyKeyEventHandler = ax::EventHandler<AnyKeyEvent>;
 
+	struct CharEvent
+	{
+		unsigned int codepoint;
+	};
+	using CharEventHandler = ax::EventHandler<CharEvent>;
+
 	class KeyEventHandler final 
 		: public ax::EventHandler<KeyEvent>
 	{
@@ -37,13 +43,16 @@ namespace ax::input
 		static void cleanup_events(GLFWwindow* window);
 		static bool is_key_pressed(Key key);
 		static void dispatch_external_key(Key key, bool pressed, int mods = 0);
+		static void dispatch_external_char(unsigned int codepoint);
 		inline static AnyKeyEventHandler globalEventHandler{};
+		inline static CharEventHandler charEventHandler{};
 
 		KeyEventHandler(Key key);
 		~KeyEventHandler();
 
 	private:
 		static void glfw_callback(GLFWwindow* window, int key, int scancode, int action, int mods);
+		static void glfw_char_callback(GLFWwindow* window, unsigned int codepoint);
 		inline static std::vector<KeyEventHandler*> s_eventHandlers{};
 		inline static std::mutex s_handlerMutex{};
 		inline static std::vector<bool> s_keyMap{};

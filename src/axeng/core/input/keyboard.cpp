@@ -6,12 +6,15 @@ void ax::input::KeyEventHandler::register_events(GLFWwindow* window)
 {
 	s_keyMap.resize(GLFW_KEY_LAST + 1);
 	glfwSetKeyCallback(window, glfw_callback);
+	glfwSetCharCallback(window, glfw_char_callback);
 }
 
 void ax::input::KeyEventHandler::cleanup_events(GLFWwindow* window)
 {
 	globalEventHandler.unsubscribe_all();
+	charEventHandler.unsubscribe_all();
 	glfwSetKeyCallback(window, nullptr);
+	glfwSetCharCallback(window, nullptr);
 }
 
 bool ax::input::KeyEventHandler::is_key_pressed(Key key)
@@ -24,6 +27,11 @@ bool ax::input::KeyEventHandler::is_key_pressed(Key key)
 void ax::input::KeyEventHandler::dispatch_external_key(Key key, bool pressed, int mods)
 {
 	globalEventHandler.fire({ .key = key, .pressed = pressed, .mods = mods });
+}
+
+void ax::input::KeyEventHandler::dispatch_external_char(unsigned int codepoint)
+{
+	charEventHandler.fire({ .codepoint = codepoint });
 }
 
 
@@ -69,4 +77,10 @@ void ax::input::KeyEventHandler::glfw_callback(GLFWwindow*, int key, [[maybe_unu
 		if (handler->m_key == key)
 			handler->fire({ .pressed = action == GLFW_PRESS, .mods = mods });
 	}
+}
+
+void ax::input::KeyEventHandler::glfw_char_callback(GLFWwindow*, unsigned int codepoint)
+{
+	SPDLOG_TRACE("KeyEventHandler char: {}", codepoint);
+	charEventHandler.fire({ .codepoint = codepoint });
 }

@@ -22,3 +22,18 @@ TEST(Keyboard, ExternalMediaKeysReachGlobalSubscribers)
 
 	EXPECT_TRUE(received);
 }
+
+TEST(Keyboard, ExternalCharReachesCharSubscribers)
+{
+	unsigned int received{};
+	const auto subscription{ ax::input::KeyEventHandler::charEventHandler.subscribe(
+		[&received](const ax::input::CharEvent& event)
+		{
+			received = event.codepoint;
+		}) };
+
+	ax::input::KeyEventHandler::dispatch_external_char('"');
+	ax::input::KeyEventHandler::charEventHandler.unsubscribe(subscription);
+
+	EXPECT_EQ(received, static_cast<unsigned int>('"'));
+}
