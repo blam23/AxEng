@@ -443,6 +443,36 @@ TEST_F(ShapeRendererTest, RectangleFillsExactPixelArea)
 	EXPECT_PIXEL(image, 64, 64, s_black);
 }
 
+// Edge smoothing adds a band outside each edge that fades out over half a pixel: a pixel-aligned edge stays crisp,
+// one partway into a pixel lends it some of its colour, and cached shapes keep their bands.
+TEST_F(ShapeRendererTest, EdgeSmoothingSoftensEdgesButKeepsPixelAlignedOnesCrisp)
+{
+	struct Restore { ~Restore() { ax::ShapeRenderer::set_edge_smoothing(false); } } restore{};
+	const ax::Shape aligned{ ax::Rectangle{ .position = { 32, 32 }, .size = { 64, 32 }, .fill = s_red, .screenSpace = true } };
+	const ax::Shape offset{ ax::Rectangle{ .position = { 32, 72 }, .size = { 64.25f, 32 }, .fill = s_red, .screenSpace = true } };
+	const auto plain{ render({ aligned, offset }) };
+	ax::ShapeRenderer::set_edge_smoothing(true);
+	EXPECT_TRUE(ax::ShapeRenderer::edge_smoothing());
+	const auto smooth{ render({ aligned, offset }) };
+
+	EXPECT_PIXEL(smooth, 64, 48, s_red);
+	EXPECT_PIXEL(smooth, 95, 48, s_red);
+	EXPECT_PIXEL(smooth, 96, 48, s_black);
+	EXPECT_PIXEL(smooth, 64, 31, s_black);
+	EXPECT_GT(smooth.at(96, 88)[0], plain.at(96, 88)[0] + 20);
+	EXPECT_PIXEL(smooth, 97, 88, s_black);
+
+	// Drawn often enough to go through the cache, the band stays.
+	const ax::Shape rounded{ ax::Rectangle{ .position = { 20, 20 }, .size = { 80.3f, 70.7f }, .cornerRadius = 12.0f, .fill = s_red,
+		.outline = { .colour = s_blue, .thickness = 3.0f }, .screenSpace = true } };
+	const auto first{ render({ rounded }) };
+	render({ rounded });
+	render({ rounded });
+	EXPECT_EQ(render({ rounded }), first);
+	ax::ShapeRenderer::set_edge_smoothing(false);
+	EXPECT_NE(render({ rounded }), first);
+}
+
 // Shapes that take a while to tessellate go into a cache on their third draw and are copied from it after; a cached
 // shape must draw as it first did, and wherever, however turned and at whatever z it is drawn next.
 TEST_F(ShapeRendererTest, RepeatedShapesDrawTheSameFromTheCache)

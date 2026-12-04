@@ -3,6 +3,7 @@
 #include "axeng/core/application.h"
 #include "axeng/core/lua/bindings/lua_shape_bindings.h"
 #include "axeng/core/lua/bindings/lua_texture_bindings.h"
+#include "axeng/core/shapes/shape_renderer.h"
 #include "axeng/core/texture.h"
 #include "axeng/core/window.h"
 
@@ -595,6 +596,9 @@ void ax::lua::bindings::setup_window_bindings(Application& app, sol::state& stat
 		{
 			return app.window()->msaa_enabled();
 		};
+	// Shape edge smoothing without multisampling (ShapeRenderer::set_edge_smoothing).
+	window_table["set_edge_smoothing"] = [](bool enabled) { ax::ShapeRenderer::set_edge_smoothing(enabled); };
+	window_table["get_edge_smoothing"] = []() -> bool { return ax::ShapeRenderer::edge_smoothing(); };
 
 	// What the lighting passes drew in the most recent frame.
 	window_table["lighting_stats"] =

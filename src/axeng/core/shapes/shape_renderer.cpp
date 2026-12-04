@@ -29,6 +29,8 @@ namespace
 	constexpr std::uint32_t s_no_surface{ 0xFFFFFFFFu };
 	// Set on an outline's surface index: it keeps its colour but stands up with the shape (shapes.wgsl).
 	constexpr std::uint32_t s_outline_flag{ 0x40000000u };
+	// Set on a painted fill's edge band (set_edge_smoothing): its paint fades out by the vertex alpha.
+	constexpr std::uint32_t s_fringe_flag{ 0x20000000u };
 
 	struct ShapeVertex
 	{
@@ -175,6 +177,8 @@ namespace
 		Loop inner;
 		// The region an outline leaves inside a convex shape when inset_loop cannot follow it (see clamp_inset).
 		Loop innerFill;
+		// The far side of an edge band (see emit_fringe).
+		Loop fringe;
 		std::vector<std::uint32_t> triangulation;
 		// Unit circles by segment count, the points append_arc would compute for a full turn from angle 0.
 		std::array<std::vector<glm::vec2>, s_max_circle_segments + 1> unitCircles;
@@ -199,6 +203,15 @@ namespace
 	std::unique_ptr<State> s_state{};
 	std::string s_pattern_source{ s_default_pattern_source };
 	glm::vec4 s_relief_light{ 0.0f };
+	bool s_edge_smoothing{ false };
+	// The edge band (set_edge_smoothing): how far out it reaches in pixels, and the share of the edge's alpha it starts
+	// at. Half a pixel from half the alpha is what a pixel-wide box filter gives outside a straight edge, and leaves an
+	// edge on a pixel boundary as crisp as it was.
+	constexpr float s_fringe_pixels{ 0.5f };
+	constexpr float s_fringe_alpha{ 0.5f };
+	// The zoom a band's width is worked out at goes in steps of an eighth of a doubling, so cached shapes keep matching
+	// while it changes a little.
+	constexpr float s_fringe_zoom_steps{ 8.0f };
 	ax::UnlitShapeCapture* s_unlit_capture{};
 	ax::UnlitShapeCapture* s_screen_capture{};
 
@@ -792,6 +805,60 @@ namespace
 		return alpha_of(colour) == 255 ? state.opaque : state.translucent;
 	}
 
+	// The step of the zoom an edge band's width is worked out at (see s_fringe_zoom_steps).
+	std::int32_t fringe_step(float pixelScale)
+	{
+		return static_cast<std::int32_t>(std::lround(std::log2(pixelScale) * s_fringe_zoom_steps));
+	}
+
+	// An edge band's width in shape units at this many pixels per unit.
+	float fringe_width(float pixelScale)
+	{
+		return s_fringe_pixels / std::exp2(static_cast<float>(fringe_step(pixelScale)) / s_fringe_zoom_steps);
+	}
+
+	// The edge band along `loop` (positive winding): `width` wide outside it, or inside it when `inwards` (round a hole),
+	// fading from s_fringe_alpha of the colour's alpha at the edge to clear.
+	void emit_fringe(Mesh& mesh, Loop& outside, const Loop& loop, float width, bool inwards, const ShapeParams& p, std::uint32_t colour,
+		const VertexSurface& surface)
+	{
+		const auto edgeAlpha{ static_cast<std::uint32_t>(static_cast<float>(alpha_of(colour)) * s_fringe_alpha + 0.5f) };
+		const auto count{ loop.size() };
+		if (edgeAlpha == 0 || count < 3)
+			return;
+		const float distance{ inwards ? width : -width };
+		outside.resize(count);
+		for (std::size_t i = 0; i < count; ++i)
+		{
+			const auto& prev{ loop[(i + count - 1) % count] };
+			const auto& cur{ loop[i] };
+			const auto& next{ loop[(i + 1) % count] };
+			const auto d0{ glm::normalize(cur - prev) };
+			const auto d1{ glm::normalize(next - cur) };
+			const glm::vec2 n0{ -d0.y, d0.x };
+			const glm::vec2 n1{ -d1.y, d1.x };
+			auto miter{ n0 + n1 };
+			const float len{ glm::length(miter) };
+			miter = len > 1e-4f ? miter / len : n0;
+			// Sharp corners reach at most twice as far, rather than spiking out.
+			const float denom{ std::max(glm::dot(miter, n0), 0.5f) };
+			outside[i] = cur + miter * (distance / denom);
+		}
+		begin_element(mesh);
+		const auto base{ static_cast<std::uint32_t>(mesh.vertices.size()) };
+		const auto rgb{ colour & 0x00FFFFFFu };
+		append_vertices(mesh, loop, p, rgb | (edgeAlpha << 24), surface);
+		append_vertices(mesh, outside, p, rgb, surface);
+		const auto n{ static_cast<std::uint32_t>(count) };
+		for (std::uint32_t i = 0; i < n; ++i)
+		{
+			const auto j{ (i + 1) % n };
+			const auto e0{ base + i }, e1{ base + j }, f0{ base + n + i }, f1{ base + n + j };
+			mesh.indices.insert(mesh.indices.end(), { e0, e1, f1, e0, f1, f0 });
+		}
+		end_element(mesh);
+	}
+
 	// A rectangle whose fill blends between its four corner colours: the vertices carry them and the rasteriser
 	// interpolates.
 	void emit_gradient(State& state, const ax::Rectangle& rectangle, const ShapeParams& params)
@@ -947,6 +1014,26 @@ namespace
 		// A painted fill is drawn even where its own fill colour is clear (the paint gives the colour), and so is any
 		// raised shape's when drawing height (its geometry gives the coverage).
 		const bool fillVisible{ alpha_of(fillColour) > 0 || painted || height };
+		// The edge band along a loop (set_edge_smoothing), always blended: a painted fill's fades its paint out, an
+		// outline's keeps the outline colour.
+		const float fringe{ s_edge_smoothing && !height ? fringe_width(pixelScale) : 0.0f };
+		const auto edge = [&](const Loop& loop, bool inwards, std::uint32_t colour, bool fill)
+		{
+			if (fringe <= 0.0f)
+				return;
+			auto band{ vertexSurface };
+			if (band.index != s_no_surface)
+			{
+				if (fill && painted)
+				{
+					band.index |= s_fringe_flag;
+					colour = 0xFFFFFFFFu;
+				}
+				else
+					band.index |= s_outline_flag;
+			}
+			emit_fringe(state.translucent, state.fringe, loop, fringe, inwards, params, colour, band);
+		};
 
 		// A ring has two edges, so it is drawn as bands: its fill between the outline's band round the outside and the
 		// one round its hole.
@@ -963,8 +1050,15 @@ namespace
 			{
 				disk_circle(state.innerFill, *disk, outer, segments);
 				emit_ring(meshFor(outlineColour, false), state.innerFill, state.outer, params, outlineColour, vertexSurface);
+				edge(state.innerFill, false, outlineColour, false);
 				disk_circle(state.innerFill, *disk, inner, segments);
 				emit_ring(meshFor(outlineColour, false), state.inner, state.innerFill, params, outlineColour, vertexSurface);
+				edge(state.innerFill, true, outlineColour, false);
+			}
+			else if (fillVisible)
+			{
+				edge(state.outer, false, fillColour, true);
+				edge(state.inner, true, fillColour, true);
 			}
 			return;
 		}
@@ -981,6 +1075,7 @@ namespace
 				return;
 			triangulate(state.outer, convex, state.triangulation);
 			emit_fill(meshFor(fillColour, true), state.outer, state.triangulation, params, fillColour, vertexSurface);
+			edge(state.outer, false, fillColour, true);
 			return;
 		}
 
@@ -998,6 +1093,7 @@ namespace
 					covering.index |= s_outline_flag;
 				triangulate(state.outer, convex, state.triangulation);
 				emit_fill(meshFor(outlineColour, false), state.outer, state.triangulation, params, outlineColour, covering);
+				edge(state.outer, false, outlineColour, false);
 				return;
 			}
 			fillLoop = &state.innerFill;
@@ -1009,6 +1105,7 @@ namespace
 			emit_fill(meshFor(fillColour, true), *fillLoop, state.triangulation, params, fillColour, vertexSurface);
 		}
 		emit_ring(meshFor(outlineColour, false), state.outer, state.inner, params, outlineColour, vertexSurface);
+		edge(state.outer, false, outlineColour, false);
 	}
 
 	// Builds a plain shape's cache key into state.key: everything its tessellation depends on but where it is, how it
@@ -1024,6 +1121,8 @@ namespace
 		key.push_back(pack_colour(params.fill));
 		key.push_back(pack_colour(params.outline.colour));
 		put(params.outline.thickness);
+		// The edge band's width depends on the zoom.
+		key.push_back(s_edge_smoothing ? 0x80000000u ^ static_cast<std::uint32_t>(fringe_step(pixelScale)) : 0u);
 		std::visit([&](const auto& s)
 		{
 			using T = std::decay_t<decltype(s)>;
@@ -1797,6 +1896,16 @@ const std::string& ax::ShapeRenderer::pattern_source()
 void ax::ShapeRenderer::set_relief_light(glm::vec3 direction, float strength)
 {
 	s_relief_light = { direction, std::max(strength, 0.0f) };
+}
+
+void ax::ShapeRenderer::set_edge_smoothing(bool enabled)
+{
+	s_edge_smoothing = enabled;
+}
+
+bool ax::ShapeRenderer::edge_smoothing()
+{
+	return s_edge_smoothing;
 }
 
 ax::ShapeList& ax::UnlitShapeCapture::next_call()

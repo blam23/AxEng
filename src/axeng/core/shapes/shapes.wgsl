@@ -29,7 +29,9 @@ struct Surface {
 const NO_SURFACE : u32 = 0xFFFFFFFFu;
 // Set on an outline's vertices: it keeps its colour, but stands up with the shape.
 const OUTLINE_FLAG : u32 = 0x40000000u;
-const INDEX_MASK : u32 = 0x3FFFFFFFu;
+// Set on a painted fill's edge band: its paint fades out by the vertex alpha.
+const FRINGE_FLAG : u32 = 0x20000000u;
+const INDEX_MASK : u32 = 0x1FFFFFFFu;
 
 const PAINT_LINEAR : u32 = 1u;
 const PAINT_RADIAL : u32 = 2u;
@@ -358,7 +360,8 @@ fn fs_main(in_: VSOut) -> @location(0) vec4<f32> {
 		return vec4<f32>(in_.colour.rgb * shade, in_.colour.a);
 	}
 	let colour = surface_colour(index, in_.local, in_.colour, footprint);
-	return vec4<f32>(colour.rgb * shade, colour.a);
+	let fade = select(1.0, in_.colour.a, (in_.surface & FRINGE_FLAG) != 0u);
+	return vec4<f32>(colour.rgb * shade, colour.a * fade);
 }
 
 // How bright a surface of this slope (height per pixel) is under the light, 1 for a flat one.

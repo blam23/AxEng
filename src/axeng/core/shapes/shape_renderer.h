@@ -81,6 +81,12 @@ namespace ax
         // it off; 1 is full shading. It applies from the next begin_frame.
         static void set_relief_light(glm::vec3 direction, float strength);
 
+        // Smooths shape edges without multisampling: each shape's outer edge (and a ring's inner one) gets a band
+        // half a pixel wide outside it that fades from half its colour's alpha to clear, so slanted and curved edges
+        // step less. Off by default. Static meshes built while it is on keep their bands at the zoom they were built for.
+        static void set_edge_smoothing(bool enabled);
+        static bool edge_smoothing();
+
         // While set, draw() holds unlit shapes (see shape_unlit) back in capture instead of drawing them, so they
         // can be drawn after lighting. Pass nullptr to draw everything again.
         static void set_unlit_capture(UnlitShapeCapture* capture) noexcept;
