@@ -183,8 +183,15 @@ namespace ax
 		const auto byte = [](float value) { return static_cast<std::uint32_t>(std::clamp(std::lround(value * 255.0f), 0l, 255l)); };
 		const auto& wear{ data.wear };
 		if (wear.jitter > 0.0f || wear.grime > 0.0f || wear.coat > 0.0f || wear.bakedLight > 0.0f)
-			result.wear = { byte(wear.seed) | byte(wear.jitter) << 8 | byte(wear.grime) << 16 | byte(wear.coat) << 24,
-				byte(wear.coatColour.r) | byte(wear.coatColour.g) << 8 | byte(wear.coatColour.b) << 16 | byte(wear.bakedLight) << 24 };
+		{
+			// With no coat its colour shows nowhere, so it is left out: the same look packs to the same bytes, and
+			// anything hashing sprites (the shadow occluders' signature) sees no change.
+			const auto coat{ byte(wear.coat) };
+			const auto coatColour{ coat == 0 ? 0u
+				: byte(wear.coatColour.r) | byte(wear.coatColour.g) << 8 | byte(wear.coatColour.b) << 16 };
+			result.wear = { byte(wear.seed) | byte(wear.jitter) << 8 | byte(wear.grime) << 16 | coat << 24,
+				coatColour | byte(wear.bakedLight) << 24 };
+		}
 		return result;
 	}
 
