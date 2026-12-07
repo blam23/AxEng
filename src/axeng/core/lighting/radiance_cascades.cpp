@@ -453,13 +453,13 @@ void ax::RadianceCascades::encode(const wgpu::Device& device, const wgpu::Queue&
 	const auto step{ radiance_still_step(grid) };
 	for (auto circle : circles)
 	{
-		circle.centre = glm::round(circle.centre / step);
+		circle.centre = radiance_still(circle.centre, step);
 		mix(&circle, sizeof(circle));
 	}
 	mix(&occluderSignature, sizeof(occluderSignature));
 	for (std::size_t light{}; light < m_lightScratch.size(); light += 12)
 	{
-		const glm::vec2 position{ glm::round(glm::vec2{ m_lightScratch[light], m_lightScratch[light + 1] } / step) };
+		const glm::vec2 position{ radiance_still(glm::vec2{ m_lightScratch[light], m_lightScratch[light + 1] }, step) };
 		mix(&position, sizeof(position));
 		mix(&m_lightScratch[light + 2], 2 * sizeof(float));
 		mix(&m_lightScratch[light + 7], 5 * sizeof(float));

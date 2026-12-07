@@ -7,6 +7,7 @@
 
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -107,6 +108,10 @@ namespace ax
 	// How far (in world pixels) an occluder or light may lie from where it was traced and still count as being there: half
 	// a texel, the finest the grid shows. Things swaying less than that are not traced again.
 	inline float radiance_still_step(const RadianceGrid& grid) noexcept { return 0.5f / std::max(grid.texelsPerPixel, 0.001f); }
+
+	// Which of those steps a position or turn lies on. Never -0, which hashes apart from 0: what sways about 0 stays put.
+	inline float radiance_still(float value, float step) noexcept { return std::round(value / step) + 0.0f; }
+	inline glm::vec2 radiance_still(glm::vec2 value, float step) noexcept { return { radiance_still(value.x, step), radiance_still(value.y, step) }; }
 
 	// The most texels (width * height) a grid may have before radiance_grid coarsens it. Starts at a per-platform cap
 	// (lower on the web) and is lowered for the rest of the run when the GPU runs out of memory for the targets.

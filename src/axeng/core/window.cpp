@@ -3752,8 +3752,8 @@ void ax::Window::handle_render_pass(wgpu::RenderPassEncoder& pass, double delta,
 					const glm::vec2 size{ still.region.y != 0
 						? glm::vec2{ static_cast<float>(still.region.y & 0xFFFFu), static_cast<float>(still.region.y >> 16) }
 						: glm::vec2{ static_cast<float>(tex->width()), static_cast<float>(tex->height()) } };
-					still.pos = glm::round(still.pos / m_occluderStep);
-					still.rotation = std::round(still.rotation * std::max(glm::length(size * still.scale), 1.0f) / m_occluderStep);
+					still.pos = radiance_still(still.pos, m_occluderStep);
+					still.rotation = radiance_still(still.rotation * std::max(glm::length(size * still.scale), 1.0f), m_occluderStep);
 					const auto words{ std::bit_cast<std::array<std::uint64_t, sizeof(SpriteGpuData) / sizeof(std::uint64_t)>>(still) };
 					for (const auto word : words)
 						m_occluderSignature = (m_occluderSignature ^ word) * 1099511628211ull;
