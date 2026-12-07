@@ -3070,6 +3070,9 @@ bool ax::Window::run_wgpu_render_pass(double delta, std::future<wgpu::SurfaceTex
 			m_queuedTextures.clear();
 		}
 		m_collectOccluders = lightingActive && lightingSettings.radiance.enabled;
+		if (m_collectOccluders)
+			m_occluderStep = radiance_still_step(radiance_grid({ .viewport = { static_cast<float>(m_width), static_cast<float>(m_height) },
+				.cameraPosition = cameraPosition, .zoom = zoom }, lightingSettings.radiance, 1.0f));
 		{
 			std::lock_guard lock{ m_lightingMutex };
 			m_collectAoCasters = lightingActive && ((m_queuedAmbientOcclusion && m_queuedAmbientOcclusion->darkness > 0.0f)
@@ -3742,13 +3745,18 @@ void ax::Window::handle_render_pass(wgpu::RenderPassEncoder& pass, double delta,
 			if (!m_occluderUploadScratch.empty())
 			{
 				static_assert(sizeof(SpriteGpuData) % sizeof(std::uint64_t) == 0);
-				const auto* bytes{ reinterpret_cast<const unsigned char*>(m_spriteUploadData.data() + occluderStart) };
-				const auto byteCount{ m_occluderUploadScratch.size() * sizeof(SpriteGpuData) };
-				for (std::size_t offset{}; offset < byteCount; offset += sizeof(std::uint64_t))
+				for (std::size_t index{ occluderStart }; index < occluderStart + m_occluderUploadScratch.size(); ++index)
 				{
-					std::uint64_t word{};
-					std::memcpy(&word, bytes + offset, sizeof(word));
-					m_occluderSignature = (m_occluderSignature ^ word) * 1099511628211ull;
+					// Where it lies, to a step the grid cannot show: one swaying in place is not traced again every frame.
+					auto still{ m_spriteUploadData[index] };
+					const glm::vec2 size{ still.region.y != 0
+						? glm::vec2{ static_cast<float>(still.region.y & 0xFFFFu), static_cast<float>(still.region.y >> 16) }
+						: glm::vec2{ static_cast<float>(tex->width()), static_cast<float>(tex->height()) } };
+					still.pos = glm::round(still.pos / m_occluderStep);
+					still.rotation = std::round(still.rotation * std::max(glm::length(size * still.scale), 1.0f) / m_occluderStep);
+					const auto words{ std::bit_cast<std::array<std::uint64_t, sizeof(SpriteGpuData) / sizeof(std::uint64_t)>>(still) };
+					for (const auto word : words)
+						m_occluderSignature = (m_occluderSignature ^ word) * 1099511628211ull;
 				}
 			}
 		};

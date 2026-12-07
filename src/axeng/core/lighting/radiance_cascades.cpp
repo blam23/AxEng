@@ -436,6 +436,7 @@ void ax::RadianceCascades::encode(const wgpu::Device& device, const wgpu::Queue&
 	}
 	// Everything the cascade passes read (not what only the resolve does: the view, ambient, sky occlusion's strength,
 	// the debug view; nor last frame's light map, so bounce light holds while nothing else changes).
+	// The lights' colours go in last: what comes before them is the shape of the scene.
 	std::uint64_t signature{ 14695981039346656037ull };
 	const auto mix{ [&signature](const void* data, std::size_t bytes)
 	{
@@ -449,9 +450,23 @@ void ax::RadianceCascades::encode(const wgpu::Device& device, const wgpu::Queue&
 	const std::uint32_t gridSizes[]{ grid.width, grid.height, grid.cascades, grid.probeSpacing };
 	mix(gridValues, sizeof(gridValues));
 	mix(gridSizes, sizeof(gridSizes));
-	mix(m_lightScratch.data(), m_lightScratch.size() * sizeof(float));
-	mix(circles.data(), circles.size_bytes());
+	const auto step{ radiance_still_step(grid) };
+	for (auto circle : circles)
+	{
+		circle.centre = glm::round(circle.centre / step);
+		mix(&circle, sizeof(circle));
+	}
 	mix(&occluderSignature, sizeof(occluderSignature));
+	for (std::size_t light{}; light < m_lightScratch.size(); light += 12)
+	{
+		const glm::vec2 position{ glm::round(glm::vec2{ m_lightScratch[light], m_lightScratch[light + 1] } / step) };
+		mix(&position, sizeof(position));
+		mix(&m_lightScratch[light + 2], 2 * sizeof(float));
+		mix(&m_lightScratch[light + 7], 5 * sizeof(float));
+	}
+	const auto shapeSignature{ signature };
+	for (std::size_t light{}; light < m_lightScratch.size(); light += 12)
+		mix(&m_lightScratch[light + 4], 3 * sizeof(float));
 	// Sprite occluders drawn without a signature could be anything: never reused.
 	// The targets did not fit: drop them and coarsen every later grid. Skipped this frame (lit analytically).
 	if (m_outOfMemory->exchange(false))
@@ -473,10 +488,9 @@ void ax::RadianceCascades::encode(const wgpu::Device& device, const wgpu::Queue&
 		m_reused = true;
 		return;
 	}
-	// Something changed, but the last trace is recent enough: it still lies where it was in the world, so it is
-	// resolved for this view and traced again on a later frame.
-	const bool sameShape{ m_ready && m_width == grid.width && m_height == grid.height && m_probeSpacing == grid.probeSpacing
-		&& m_grid.texelsPerPixel == grid.texelsPerPixel && m_grid.cascades == grid.cascades };
+	// Only the lights' colours changed, and the last trace is recent enough: it is resolved again, and traced on a later
+	// frame.
+	const bool sameShape{ knowable && m_ready && shapeSignature == m_shapeSignature };
 	if (sameShape && ++m_sinceTrace < std::max(settings.traceInterval, 1u))
 	{
 		refresh_resolve(queue, view, lightMapDivisor, ambient, &settings);
@@ -485,6 +499,7 @@ void ax::RadianceCascades::encode(const wgpu::Device& device, const wgpu::Queue&
 	}
 	m_sinceTrace = 0;
 	m_signature = knowable ? signature : 0;
+	m_shapeSignature = knowable ? shapeSignature : 0;
 	m_ready = false;
 	m_stats = {};
 	if (!m_cascadePipeline || grid.width == 0 || grid.height == 0

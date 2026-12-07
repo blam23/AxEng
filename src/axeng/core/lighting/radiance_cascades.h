@@ -61,9 +61,10 @@ namespace ax
 		float minLightTexels{ 6.0f };
 		// 0 off, 1 scene (occluders and emitters), 2 distance field, 3 traced light only, 4 sky visibility.
 		std::uint32_t debugView{ 0 };
-		// Traces at most once every this many frames while the grid keeps its size and density: in between, the last
-		// trace (fixed in the world) is resolved again for the new view, so changes to lights and occluders show up to
-		// traceInterval - 1 frames late. 1 traces every frame anything changed.
+		// Traces at most once every this many frames while nothing but the lights' colours and intensities changes (fires
+		// flickering): in between, the last trace is resolved again, so those changes show up to traceInterval - 1 frames
+		// late. Anything moving (by radiance_still_step), coming or going (the grid, a light, an occluder) is traced the
+		// same frame, so no shadow trails behind what casts it. 1 traces every frame anything changed.
 		std::uint32_t traceInterval{ 1 };
 
 		bool operator==(const RadianceSettings&) const = default;
@@ -102,6 +103,10 @@ namespace ax
 	// world while the camera moves, sized so the cascades reach reach world pixels.
 	// texelsPerPixel above 0 uses that density instead of the one the view's zoom picks (still coarsened if too many).
 	RadianceGrid radiance_grid(const LightView&, const RadianceSettings&, float reach, float texelsPerPixel = 0.0f) noexcept;
+
+	// How far (in world pixels) an occluder or light may lie from where it was traced and still count as being there: half
+	// a texel, the finest the grid shows. Things swaying less than that are not traced again.
+	inline float radiance_still_step(const RadianceGrid& grid) noexcept { return 0.5f / std::max(grid.texelsPerPixel, 0.001f); }
 
 	// The most texels (width * height) a grid may have before radiance_grid coarsens it. Starts at a per-platform cap
 	// (lower on the web) and is lowered for the rest of the run when the GPU runs out of memory for the targets.
@@ -218,6 +223,8 @@ namespace ax
 		bool m_ready{};
 		GpuPassTimer* m_timer{};
 		std::uint64_t m_signature{};
+		// The last trace's signature without the lights' colours and intensities (0: unknown).
+		std::uint64_t m_shapeSignature{};
 		// Frames since the last trace (for RadianceSettings::traceInterval).
 		std::uint32_t m_sinceTrace{};
 		bool m_reused{};

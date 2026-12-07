@@ -580,6 +580,8 @@ namespace ax
 		std::vector<const SpriteDefinition*> m_occluderUploadScratch;
 		// A hash of this frame's shadow occluder sprites (LightRenderer::encode's radianceOccluderSignature).
 		std::uint64_t m_occluderSignature{};
+		// How far (in world pixels) an occluder moves before the signature changes (radiance_still_step).
+		float m_occluderStep{ 1.0f };
 		std::uint32_t m_occluderSprites{};
 		bool m_collectOccluders{};
 		// Lit sprites with sprite_flag_ao_caster, again, when the frame has ambient occlusion: those drawn as themselves,

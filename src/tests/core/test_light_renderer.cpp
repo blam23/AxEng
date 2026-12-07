@@ -1797,10 +1797,11 @@ TEST_F(LightRendererTest, RadianceReusesUnchangedCascades)
 	std::array lights{ ax::Light2D{ .position = { -20.0f, 0.0f }, .radius = 80.0f, .sourceRadius = 4.0f } };
 	std::vector<ax::RadianceCircle> circles{ { .centre = { 10.0f, 0.0f }, .radius = 6.0f } };
 	ax::LightView view{ centred_view() };
+	auto settings{ radiance_settings() };
 	const auto frame{ [&]
 	{
 		auto encoder{ s_device.CreateCommandEncoder() };
-		renderer.encode(s_device, s_device.GetQueue(), encoder, targetView, size, size, view, radiance_settings(), lights,
+		renderer.encode(s_device, s_device.GetQueue(), encoder, targetView, size, size, view, settings, lights,
 			{}, {}, nullptr, {}, circles);
 		const auto commands{ encoder.Finish() };
 		s_device.GetQueue().Submit(1, &commands);
@@ -1814,6 +1815,39 @@ TEST_F(LightRendererTest, RadianceReusesUnchangedCascades)
 	EXPECT_FALSE(frame());
 	EXPECT_TRUE(frame());
 	circles.push_back({ .centre = { 10.0f, 20.0f }, .radius = 4.0f });
+	EXPECT_FALSE(frame());
+	EXPECT_TRUE(frame());
+	// Swaying by less than the grid shows reuses it, however many frames it goes on; drifting further does not.
+	const auto step{ ax::radiance_still_step(ax::radiance_grid(view, settings.radiance, 1.0f)) };
+	const auto circle{ circles[0].centre }, lamp{ lights[0].position };
+	circles[0].centre = glm::round(circle / step) * step;
+	lights[0].position = glm::round(lamp / step) * step;
+	frame();
+	for (int index{}; index < 8; ++index)
+	{
+		const auto sway{ step * (index % 2 == 0 ? 0.4f : -0.4f) };
+		circles[0].centre.x = std::round(circle.x / step) * step + sway;
+		lights[0].position.y = std::round(lamp.y / step) * step + sway;
+		EXPECT_TRUE(frame()) << index;
+	}
+	int traced{};
+	for (int index{}; index < 10; ++index)
+	{
+		circles[0].centre.x += step * 0.4f;
+		traced += frame() ? 0 : 1;
+	}
+	EXPECT_GE(traced, 4);
+	// With an interval, a lamp's flicker waits for it, but a moving occluder is traced at once.
+	frame();
+	settings.radiance.traceInterval = 3;
+	lights[0].intensity = 0.9f;
+	EXPECT_TRUE(frame());
+	EXPECT_TRUE(frame());
+	EXPECT_FALSE(frame());
+	EXPECT_TRUE(frame());
+	lights[0].intensity = 0.8f;
+	EXPECT_TRUE(frame());
+	circles[0].centre.x += 4.0f;
 	EXPECT_FALSE(frame());
 	EXPECT_TRUE(frame());
 	view.cameraPosition.x += 200.0f;
