@@ -68,13 +68,17 @@ namespace ax
 		};
 
 		void push(Task task);
-		// Runs one queued task; false when the queue is empty.
-		bool run_one();
+		// Runs one queued task, one of the group's own if any is queued; false when the queue is empty.
+		bool run_one(const Group& group);
 		void execute(Task& task) noexcept;
 		void worker(std::size_t index);
 
 		std::mutex m_mutex{};
-		std::condition_variable m_changed{};
+		// Workers sleep on one until there is work, threads waiting for a group on the other: queueing a task wakes one
+		// sleeping worker rather than every thread.
+		std::condition_variable m_work{};
+		std::condition_variable m_finished{};
+		std::size_t m_idleWorkers{};
 		std::deque<Task> m_queue{};
 		std::vector<std::thread> m_threads{};
 		std::atomic<std::size_t> m_tasksRun{};

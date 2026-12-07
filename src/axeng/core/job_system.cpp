@@ -20,7 +20,7 @@ namespace ax
 			std::lock_guard lock{ m_mutex };
 			m_stopping = true;
 		}
-		m_changed.notify_all();
+		m_work.notify_all();
 		for (auto& thread : m_threads) thread.join();
 	}
 
@@ -65,9 +65,9 @@ namespace ax
 	{
 		while (m_pending.load(std::memory_order_acquire) != 0)
 		{
-			if (m_jobs.run_one()) continue;
+			if (m_jobs.run_one(*this)) continue;
 			std::unique_lock lock{ m_jobs.m_mutex };
-			m_jobs.m_changed.wait(lock, [this]
+			m_jobs.m_finished.wait(lock, [this]
 			{
 				return m_pending.load(std::memory_order_acquire) == 0 || !m_jobs.m_queue.empty();
 			});
@@ -134,21 +134,28 @@ namespace ax
 
 	void JobSystem::push(Task task)
 	{
+		bool idle{};
 		{
 			std::lock_guard lock{ m_mutex };
 			m_queue.push_back(std::move(task));
+			idle = m_idleWorkers > 0;
 		}
-		m_changed.notify_all();
+		// With every worker busy, a thread waiting for a group may run it.
+		if (idle) m_work.notify_one();
+		else m_finished.notify_one();
 	}
 
-	bool JobSystem::run_one()
+	bool JobSystem::run_one(const Group& group)
 	{
 		Task task{};
 		{
 			std::lock_guard lock{ m_mutex };
 			if (m_queue.empty()) return false;
-			task = std::move(m_queue.front());
-			m_queue.pop_front();
+			// Its own tasks first: another group's may take far longer than what the thread is waiting for.
+			auto found{ std::ranges::find(m_queue, &group, &Task::group) };
+			if (found == m_queue.end()) found = m_queue.begin();
+			task = std::move(*found);
+			m_queue.erase(found);
 		}
 		execute(task);
 		return true;
@@ -172,7 +179,7 @@ namespace ax
 			{
 				std::lock_guard lock{ m_mutex };
 			}
-			m_changed.notify_all();
+			m_finished.notify_all();
 		}
 	}
 
@@ -189,7 +196,9 @@ namespace ax
 			Task task{};
 			{
 				std::unique_lock lock{ m_mutex };
-				m_changed.wait(lock, [this] { return m_stopping || !m_queue.empty(); });
+				++m_idleWorkers;
+				m_work.wait(lock, [this] { return m_stopping || !m_queue.empty(); });
+				--m_idleWorkers;
 				if (m_queue.empty()) return;
 				task = std::move(m_queue.front());
 				m_queue.pop_front();
