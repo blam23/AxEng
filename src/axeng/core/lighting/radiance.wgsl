@@ -515,6 +515,9 @@ fn fs_cascade(in_: FullscreenOut) -> @location(0) vec4<f32> {
 		}
 	}
 	let total = weights.x + weights.y + weights.z + weights.w;
+	// With no surface as near as the farthest any of its rays goes (the bilinear fix's end up to one and a half spacings to
+	// the side on each axis), they all pass: one look at the distance field stands for sixteen.
+	let clear = distance_at(vec2<i32>(origin)) > end + select(0.0, 2.2 * spacing, bilinearFix) + 3.0;
 	var sum = vec4<f32>(0.0);
 	for (var j = 0u; j < 4u; j++) {
 		let index = stored * 4u + j;
@@ -533,7 +536,10 @@ fn fs_cascade(in_: FullscreenOut) -> @location(0) vec4<f32> {
 				let upperOrigin = (vec2<f32>(q) + 0.5) * spacing * 2.0;
 				let segment = upperOrigin + dir * end - begin;
 				let span = max(length(segment), 0.0001);
-				var near = trace(origin, begin, segment / span, span);
+				var near = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+				if (!clear) {
+					near = trace(origin, begin, segment / span, span);
+				}
 				if (near.a > 0.0) {
 					near = merge(near, upper_at(q, index, c));
 				}
@@ -541,7 +547,10 @@ fn fs_cascade(in_: FullscreenOut) -> @location(0) vec4<f32> {
 			}
 			sum += ray / total;
 		} else {
-			var ray = trace(origin, begin, dir, end - start);
+			var ray = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+			if (!clear) {
+				ray = trace(origin, begin, dir, end - start);
+			}
 			if (ray.a > 0.0 && !top) {
 				ray = merge(ray, upper(probe, index, c));
 			}
