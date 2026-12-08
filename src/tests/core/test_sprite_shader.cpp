@@ -135,14 +135,14 @@ protected:
 		std::uint32_t height, const std::vector<ax::SpriteData>& input, const char* entry = "fs_main",
 		wgpu::Buffer retained = nullptr, std::uint32_t outputWidth = s_size,
 		std::uint32_t outputHeight = s_size, std::array<double, 4> clearColour = { 0.0, 0.0, 0.0, 0.0 },
-		bool blend = false)
+		bool blend = false, bool worldSpace = false)
 	{
 		std::vector<ax::SpriteGpuData> sprites{};
 		for (const auto& sprite : input)
 			sprites.push_back(ax::pack_sprite(sprite));
 		return render_records({ reinterpret_cast<const char*>(s_shader), sizeof(s_shader) }, pixels, width, height,
 			sprites.data(), sprites.size(), sizeof(ax::SpriteGpuData), entry, retained, outputWidth, outputHeight,
-			clearColour, blend);
+			clearColour, blend, worldSpace);
 	}
 
 	// Distance-field sprites use their own shader and record layout.
@@ -159,7 +159,7 @@ protected:
 	static std::vector<Pixel> render_records(wgpu::StringView shaderCode, const std::vector<Pixel>& pixels,
 		std::uint32_t width, std::uint32_t height, const void* records, std::size_t recordCount,
 		std::size_t recordSize, const char* entry, wgpu::Buffer retained, std::uint32_t outputWidth,
-		std::uint32_t outputHeight, std::array<double, 4> clearColour, bool blend)
+		std::uint32_t outputHeight, std::array<double, 4> clearColour, bool blend, bool worldSpace = false)
 	{
 		wgpu::ShaderSourceWGSL source{};
 		source.code = shaderCode;
@@ -213,10 +213,10 @@ protected:
 		pipelineDesc.layout = s_device.CreatePipelineLayout(&pipelineLayoutDesc);
 		pipelineDesc.vertex.module = shader;
 		pipelineDesc.vertex.entryPoint = "vs_main";
-		// The tests position sprites in screen pixels.
+		// The tests position sprites in screen pixels; a world sprite's are the same, the camera on the target's middle.
 		wgpu::ConstantEntry screenSpace{};
 		screenSpace.key = "screen_space";
-		screenSpace.value = 1.0;
+		screenSpace.value = worldSpace ? 0.0 : 1.0;
 		pipelineDesc.vertex.constantCount = 1;
 		pipelineDesc.vertex.constants = &screenSpace;
 		pipelineDesc.fragment = &fragment;
@@ -249,7 +249,7 @@ protected:
 		if (!retained)
 			s_device.GetQueue().WriteBuffer(spriteBuffer, 0, records, bufferDesc.size);
 		const std::array<float, 8> camera{ static_cast<float>(outputWidth), static_cast<float>(outputHeight),
-			0, 0, 0, 0, 1, 0 };
+			0, 0, worldSpace ? outputWidth * 0.5f : 0.0f, worldSpace ? outputHeight * 0.5f : 0.0f, 1, 0 };
 		bufferDesc.size = sizeof(camera);
 		bufferDesc.usage = wgpu::BufferUsage::Uniform | wgpu::BufferUsage::CopyDst;
 		const auto cameraBuffer{ s_device.CreateBuffer(&bufferDesc) };
@@ -831,6 +831,39 @@ TEST(SpritePacking, DistanceFieldEffectRoundTrips)
 	EXPECT_EQ(packed.flags, 1u | 2u << 1);
 	EXPECT_EQ(glm::unpackHalf2x16(packed.effect), glm::vec2(1.5f, 0.5f));
 	EXPECT_EQ(glm::unpackHalf2x16(packed.effectOffset), glm::vec2(-2.0f, 3.0f));
+}
+
+TEST_F(SpriteShaderTest, ShrunkWorldSpritesAverageTheirTexelsAndInterfaceOnesStaySharp)
+{
+	// One white column in eight, drawn eight times smaller: every pixel is an eighth white wherever the sprite lies.
+	constexpr std::uint32_t side{ 256 };
+	std::vector<Pixel> stripes(side * side, Pixel{ 0, 0, 0, 255 });
+	for (std::uint32_t y{}; y < side; ++y)
+		for (std::uint32_t x{}; x < side; x += 8) stripes[y * side + x] = { 255, 255, 255, 255 };
+	ax::SpriteData sprite{};
+	sprite.scale = { 0.125f, 0.125f };
+	const auto spread{ [&](bool world)
+	{
+		int low{ 255 }, high{};
+		for (const auto offset : { 0.0f, 0.25f, 0.5f, 0.75f })
+		{
+			sprite.pos = { 8.0f + offset, 8.0f };
+			const auto image{ render(stripes, side, side, { sprite }, "fs_main", nullptr, s_size, s_size, {}, false, world) };
+			for (std::uint32_t x{ 12 }; x < 36; ++x)
+			{
+				const auto& pixel{ image[20 * s_size + x] };
+				EXPECT_EQ(pixel[3], 255);
+				low = std::min<int>(low, pixel[0]);
+				high = std::max<int>(high, pixel[0]);
+			}
+		}
+		return std::pair{ low, high };
+	} };
+	const auto [low, high]{ spread(true) };
+	EXPECT_GE(low, 10);
+	EXPECT_LE(high, 64);
+	const auto [sharpLow, sharpHigh]{ spread(false) };
+	EXPECT_GT(sharpHigh - sharpLow, 2 * (high - low));
 }
 
 TEST_F(SpriteShaderTest, RadianceOccluderWritesOpaqueSilhouetteWithAlbedo)

@@ -1,6 +1,10 @@
 // Set per pipeline: screen space sprites are positioned in pixels, others in the world.
 override screen_space: bool = false;
 
+// Texels to a screen pixel at which a shrunk world sprite starts to be filtered, and is fully.
+const shrink_start: f32 = 2.5;
+const shrink_full: f32 = 4.0;
+
 struct Uniforms {
 	pos: vec2<f32>,
 	scale: vec2<f32>,
@@ -39,6 +43,8 @@ struct VSOut {
 	@location(7) wearAt : vec2<f32>,
 	// How far down the sprite (0 top, 1 bottom) a point is in the sprite and on the screen: for turning a baked light.
 	@location(8) downs : vec2<f32>,
+	// Whether it is filtered when shrunk: 1 for world sprites. (`screen_space` is only set for the vertex stage.)
+	@location(9) @interpolate(flat) shrinks : u32,
 };
 
 // Ambient occlusion cuts (AmbientOcclusionCut2D): areas hiding the casters beneath them. Only the ambient occlusion
@@ -139,6 +145,7 @@ fn vs_main(@builtin(vertex_index) in_idx: u32, @builtin(instance_index) instance
 	out.uv = uv;
 	out.world = worldPos;
 	out.rotation = u.rotation;
+	out.shrinks = select(1u, 0u, screen_space);
 	out.wear = u.wear;
 	out.wearAt = offset;
 	let reach = abs(size.x * s) + abs(size.y * c);
@@ -217,7 +224,29 @@ fn worn(col: vec4<f32>, wear: vec2<u32>, world: vec2<f32>, downs: vec2<f32>) -> 
 	return vec4<f32>(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)), col.a);
 }
 
-fn sprite_color(in_: VSOut) -> vec4<f32> {
+// A sprite drawn much smaller than its texture: the average of the texels a screen pixel covers, rather than the few
+// at its middle, which would flicker as the sprite moves. `sharp` is the single tap it fades in from.
+fn shrunk_texture(uv: vec2<f32>, sharp: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, texels: f32, bounds: vec4<f32>) -> vec4<f32> {
+	let amount = smoothstep(shrink_start, shrink_full, texels);
+	let middle = mix(sharp, uv, amount);
+	// Each tap blends two texels a side.
+	let taps = clamp(i32(ceil(texels / 1.5)), 2, 6);
+	var sum = vec4<f32>(0.0);
+	for (var y = 0; y < taps; y = y + 1) {
+		for (var x = 0; x < taps; x = x + 1) {
+			let at = ((vec2<f32>(f32(x), f32(y)) + vec2<f32>(0.5)) / f32(taps) - vec2<f32>(0.5)) * amount;
+			sum = sum + sample_texture(middle + dx * at.x + dy * at.y, bounds);
+		}
+	}
+	let pixel = sum / f32(taps * taps);
+	// Fully covered stays exactly opaque through the rounding.
+	return select(pixel, vec4<f32>(pixel.rgb, 1.0), pixel.a > 0.9995);
+}
+
+// `smooth_shrunk`: whether a world sprite drawn much smaller than its texture is filtered (the masks don't need it).
+fn sprite_color(in_: VSOut, smooth_shrunk: bool) -> vec4<f32> {
+	let dx = dpdx(in_.uv);
+	let dy = dpdy(in_.uv);
 	let texturePixelSize = vec2<f32>(1.0) / vec2<f32>(textureDimensions(tex, 0));
 	let spriteScreenResolution = vec2<f32>(1.0) / fwidth(in_.uv);
 	let uvPixelSrc = floor(in_.uv / texturePixelSize + vec2<f32>(0.499));
@@ -226,7 +255,14 @@ fn sprite_color(in_: VSOut) -> vec4<f32> {
 	let uvFactor = clamp(uvPixel - edge + vec2<f32>(0.5), vec2<f32>(0.0), vec2<f32>(1.0));
 	// Pixel art keeps texels sharp. Clamp each tap to the sprite region, not just the full atlas.
 	let uv = (mix(uvPixelSrc - vec2<f32>(1.0), uvPixelSrc, uvFactor) + vec2<f32>(0.5)) * texturePixelSize;
-	let pixel = sample_texture(uv, in_.texelBounds);
+	// Texels to a screen pixel.
+	let texels = max(length(dx / texturePixelSize), length(dy / texturePixelSize));
+	var pixel: vec4<f32>;
+	if (smooth_shrunk && in_.shrinks == 1u && texels > shrink_start) {
+		pixel = shrunk_texture(in_.uv, uv, dx, dy, texels, in_.texelBounds);
+	} else {
+		pixel = sample_texture(uv, in_.texelBounds);
+	}
 	// The render passes expect straight alpha; unpremultiply only after filtering.
 	var rgb = vec3<f32>(0.0);
 	if (pixel.a > 0.0) {
@@ -241,7 +277,7 @@ fn fs_main(in_: VSOut) -> @location(0) vec4<f32> {
 		|| in_.pos.x >= in_.clip_rect.z || in_.pos.y >= in_.clip_rect.w) {
 		discard;
 	}
-	let col = sprite_color(in_);
+	let col = sprite_color(in_, true);
 	if (col.a <= 0.0) {
 		discard;
 	}
@@ -252,7 +288,7 @@ fn fs_main(in_: VSOut) -> @location(0) vec4<f32> {
 // half opaque, and not hidden beneath a cut (something standing over it).
 @fragment
 fn fs_radiance_occluder(in_: VSOut) -> @location(0) vec4<f32> {
-	let col = sprite_color(in_);
+	let col = sprite_color(in_, false);
 	if (col.a < 0.5 || ao_cut(in_.world, in_.pos.z)) {
 		discard;
 	}
@@ -263,7 +299,7 @@ fn fs_radiance_occluder(in_: VSOut) -> @location(0) vec4<f32> {
 // channel mask), and none where a cut hides it.
 @fragment
 fn fs_ao_silhouette(in_: VSOut) -> @location(0) vec4<f32> {
-	if (sprite_color(in_).a < 0.5 || ao_cut(in_.world, in_.pos.z)) {
+	if (sprite_color(in_, false).a < 0.5 || ao_cut(in_.world, in_.pos.z)) {
 		discard;
 	}
 	return vec4<f32>(1.0);
@@ -283,7 +319,7 @@ struct SurfaceOut {
 // is beneath.
 @fragment
 fn fs_surface(in_: VSOut) -> SurfaceOut {
-	let col = sprite_color(in_);
+	let col = sprite_color(in_, false);
 	let size = vec2<f32>(textureDimensions(surfaceTex, 0));
 	let texel = clamp(vec2<i32>(floor(in_.uv * size)), vec2<i32>(in_.texelBounds.xy), vec2<i32>(in_.texelBounds.zw));
 	let surface = textureLoad(surfaceTex, texel, 0);
@@ -307,7 +343,7 @@ fn fs_opaque(in_: VSOut) -> @location(0) vec4<f32> {
 		|| in_.pos.x >= in_.clip_rect.z || in_.pos.y >= in_.clip_rect.w) {
 		discard;
 	}
-	let col = sprite_color(in_);
+	let col = sprite_color(in_, true);
 	if (col.a < 1.0) {
 		discard;
 	}
@@ -325,7 +361,7 @@ fn fs_oit(in_: VSOut) -> OitOutput {
 		|| in_.pos.x >= in_.clip_rect.z || in_.pos.y >= in_.clip_rect.w) {
 		discard;
 	}
-	let col = sprite_color(in_);
+	let col = sprite_color(in_, true);
 	let alpha = clamp(col.a, 0.0, 1.0);
 	if (alpha <= 0.0 || alpha >= 1.0) {
 		discard;
