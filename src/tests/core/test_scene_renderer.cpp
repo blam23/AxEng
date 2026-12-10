@@ -8,7 +8,9 @@
 #include <glm/gtc/matrix_transform.hpp>
 
 #include <array>
+#include <cstdlib>
 #include <cstring>
+#include <span>
 #include <memory>
 #include <string>
 #include <vector>
@@ -65,6 +67,14 @@ protected:
 		limits.maxBufferSize = std::min<std::uint64_t>(supported.maxBufferSize, 1ull << 30);
 		wgpu::DeviceDescriptor deviceDesc{};
 		deviceDesc.requiredLimits = &limits;
+		// The optional features the window asks for, where the adapter has them (GPU culling needs the indirect ones).
+		static std::vector<wgpu::FeatureName> s_features{};
+		s_features.clear();
+		for (const auto feature : { wgpu::FeatureName::IndirectFirstInstance, wgpu::FeatureName::MultiDrawIndirect,
+			wgpu::FeatureName::Float32Filterable })
+			if (adapter.HasFeature(feature)) s_features.push_back(feature);
+		deviceDesc.requiredFeatureCount = s_features.size();
+		deviceDesc.requiredFeatures = s_features.data();
 		deviceDesc.SetUncapturedErrorCallback([](const wgpu::Device&, wgpu::ErrorType, wgpu::StringView message)
 			{
 				ADD_FAILURE() << "WebGPU error: " << std::string_view(message.data, message.length);
@@ -99,15 +109,16 @@ protected:
 		m_scene.shutdown();
 	}
 
-	Image render(wgpu::TextureFormat format = wgpu::TextureFormat::RGBA8Unorm)
+	Image render(double time = 0.0)
 	{
+		const auto format{ wgpu::TextureFormat::RGBA8Unorm };
 		wgpu::TextureDescriptor desc{};
 		desc.size = { s_size, s_size };
 		desc.format = format;
 		desc.usage = wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::CopySrc;
 		const auto target{ s_device.CreateTexture(&desc) };
 		auto encoder{ s_device.CreateCommandEncoder() };
-		m_scene.encode(encoder, target.CreateView(), format, 1, s_size, s_size, 0.0);
+		m_scene.encode(encoder, target.CreateView(), format, 1, s_size, s_size, time);
 
 		constexpr std::uint32_t bytesPerRow{ s_size * 4 };
 		wgpu::BufferDescriptor readbackDesc{};
@@ -156,6 +167,61 @@ protected:
 		return m_voxels.upload(mesh);
 	}
 
+	// Test blocks: 1 red, 2 a mirror (smooth metal), 3 clear glass, 4 glowing white, 5 water.
+	void material_blocks()
+	{
+		const std::array<std::uint8_t, 24> colours{ 255, 255, 255, 255, 220, 30, 30, 255, 200, 200, 200, 255, 245, 250, 245, 0,
+			255, 255, 255, 255, 40, 90, 140, 255 };
+		// Flat normals; roughness rough, rough, mirror, glass, rough, water; the glowing block's emission mask.
+		const std::array<std::uint8_t, 24> detail{ 128, 128, 217, 0, 128, 128, 217, 0, 128, 128, 0, 0, 128, 128, 5, 0, 128, 128, 217, 255,
+			128, 128, 8, 0 };
+		ASSERT_TRUE(m_voxels.set_textures(1, 1, 6, colours, detail));
+		std::vector<ax::VoxelMaterial> materials(6);
+		materials[2].metalness = 1.0f;
+		materials[3].ior = 1.5f;
+		materials[4].emissive = 40.0f;
+		materials[5].ior = 1.33f;
+		materials[5].absorption = { 0.45f, 0.12f, 0.06f };
+		materials[5].scatter = { 0.02f, 0.06f, 0.08f };
+		m_voxels.set_materials(materials);
+	}
+
+	// A mesh of the material blocks at the given places in a chunk.
+	ax::VoxelMeshId material_mesh(std::span<const std::pair<glm::ivec3, ax::voxel::BlockId>> blocks)
+	{
+		ax::voxel::VoxelChunk chunk{};
+		for (const auto& [at, id] : blocks) chunk.set(at.x, at.y, at.z, id);
+		std::array<const ax::voxel::VoxelChunk*, 27> chunks{};
+		chunks[13] = &chunk;
+		auto padded{ std::make_unique<ax::voxel::PaddedBlocks>() };
+		ax::voxel::gather_padded(chunks, *padded);
+		std::vector<ax::voxel::BlockAppearance> look(6);
+		for (std::uint16_t id{ 1 }; id < 6; ++id)
+			look[id] = { .layers = { id, id, id, id, id, id }, .visible = true, .opaque = id != 3 && id != 5,
+				.translucentGroup = static_cast<std::uint16_t>(id == 3 ? 1 : (id == 5 ? 2 : 0)) };
+		ax::voxel::VoxelMesh mesh{};
+		ax::voxel::mesh_chunk(*padded, look, mesh);
+		return m_voxels.upload(mesh);
+	}
+
+	// A night with nothing lit but what glows.
+	void darkness()
+	{
+		auto& env{ m_scene.environment() };
+		env.sunColour = glm::vec3{ 0.0f };
+		env.ambient = glm::vec3{ 0.0f };
+		env.skyZenith = env.skyHorizon = env.groundColour = glm::vec3{ 0.0005f };
+		env.lightShafts = 0.0f;
+	}
+
+	// Where a camera-relative point lands in the image.
+	glm::ivec2 pixel_of(const glm::vec3& relative)
+	{
+		const auto clip{ m_scene.camera().view_projection(1.0f) * glm::vec4{ relative, 1.0f } };
+		const glm::vec2 ndc{ clip.x / clip.w, clip.y / clip.w };
+		return { static_cast<int>((ndc.x * 0.5f + 0.5f) * s_size), static_cast<int>((0.5f - ndc.y * 0.5f) * s_size) };
+	}
+
 	static inline wgpu::Instance s_instance{};
 	static inline wgpu::Device s_device{};
 	ax::SceneRenderer m_scene{};
@@ -174,6 +240,8 @@ TEST_F(SceneRendererTest, EmptySceneIsSky)
 
 TEST_F(SceneRendererTest, BlockInFrontIsDrawnAndCulledBehind)
 {
+	// The CPU's culling: its statistics are this frame's (GpuCullingDrawsTheSameAsCpuCulling covers the GPU's).
+	m_voxels.set_gpu_culling(false);
 	const auto mesh{ red_block() };
 	ASSERT_NE(mesh, ax::invalid_voxel_mesh);
 	// A unit block centred 3 blocks ahead.
@@ -289,4 +357,250 @@ TEST_F(SceneRendererTest, InsetsHangingOffTheFrameAreCutAndRemovedOnesGo)
 	// Nothing was drawn this frame: the block is gone (draws last a frame).
 	image = render();
 	EXPECT_GT(image.at(64, 64)[2], image.at(64, 64)[0]);
+}
+
+TEST_F(SceneRendererTest, BloomSpreadsLightRoundAGlowingBlock)
+{
+	material_blocks();
+	darkness();
+	auto& env{ m_scene.environment() };
+	env.temporalAntiAliasing = false;
+	env.tonemap.autoExposure = false;
+	const std::array<std::pair<glm::ivec3, ax::voxel::BlockId>, 1> blocks{ { { { 0, 0, 0 }, 4 } } };
+	const auto mesh{ material_mesh(blocks) };
+	const auto at{ glm::translate(glm::dmat4{ 1.0 }, glm::dvec3{ -0.5, -0.5, -8.5 }) };
+	const auto draw{ [&]() { m_voxels.draw(mesh, at, glm::vec3{ 0.0f }, glm::vec3{ 1.0f }); } };
+	env.tonemap.bloom = false;
+	draw();
+	const auto without{ render() };
+	env.tonemap.bloom = true;
+	env.tonemap.bloomStrength = 0.1f;
+	draw();
+	const auto with{ render() };
+	// The block glows either way; a little way off it, only bloom lights the dark.
+	EXPECT_GT(with.at(64, 64)[0], 200);
+	EXPECT_GT(without.at(64, 64)[0], 200);
+	const auto off{ pixel_of({ 0.0f, 0.0f, -8.0f }) + glm::ivec2{ 14, 0 } };
+	EXPECT_LT(without.at(off.x, off.y)[0], 8);
+	EXPECT_GT(with.at(off.x, off.y)[0], without.at(off.x, off.y)[0] + 20) << with.at(off.x, off.y)[0];
+	// Bloom fades with distance.
+	EXPECT_GT(with.at(off.x, off.y)[0], with.at(off.x + 24, off.y)[0]);
+}
+
+TEST_F(SceneRendererTest, AutoExposureBrightensADarkSceneOverFrames)
+{
+	const auto mesh{ red_block() };
+	auto& env{ m_scene.environment() };
+	env.temporalAntiAliasing = false;
+	const auto at{ glm::translate(glm::dmat4{ 1.0 }, glm::dvec3{ -0.5, -0.5, -3.5 }) };
+	double time{};
+	// Used to daylight first.
+	for (int frame{}; frame < 4; ++frame)
+	{
+		m_voxels.draw(mesh, at, glm::vec3{ 0.0f }, glm::vec3{ 1.0f });
+		render(time);
+		time += 0.1;
+	}
+	// Then dusk falls at once: dark at first, brighter as the eye adapts, within its limit.
+	env.sunColour *= 0.06f;
+	env.ambient *= 0.06f;
+	env.skyZenith *= 0.06f;
+	env.skyHorizon *= 0.06f;
+	env.groundColour *= 0.06f;
+	std::vector<int> centre{};
+	for (int frame{}; frame < 40; ++frame)
+	{
+		m_voxels.draw(mesh, at, glm::vec3{ 0.0f }, glm::vec3{ 1.0f });
+		centre.push_back(render(time).at(64, 64)[0]);
+		time += 0.1;
+	}
+	EXPECT_GT(centre.back(), centre.front() + 25) << centre.front() << " -> " << centre.back();
+	EXPECT_GE(centre[20], centre[2]);
+	// Without it the exposure stays put.
+	env.tonemap.autoExposure = false;
+	m_voxels.draw(mesh, at, glm::vec3{ 0.0f }, glm::vec3{ 1.0f });
+	EXPECT_LT(render(time).at(64, 64)[0], centre.back() - 20);
+}
+
+TEST_F(SceneRendererTest, TemporalAntiAliasingConvergesAndHoldsStill)
+{
+	// A glowing block in the dark: each pixel is either all block or all darkness, unless its edge is anti-aliased.
+	material_blocks();
+	darkness();
+	auto& env{ m_scene.environment() };
+	env.tonemap.autoExposure = false;
+	env.tonemap.bloom = false;
+	const std::array<std::pair<glm::ivec3, ax::voxel::BlockId>, 1> blocks{ { { { 0, 0, 0 }, 4 } } };
+	const auto mesh{ material_mesh(blocks) };
+	// Rolled, so the block's edges cross the pixels at a slant.
+	m_scene.camera().roll = 0.35f;
+	const auto at{ glm::translate(glm::dmat4{ 1.0 }, glm::dvec3{ -0.5, -0.5, -4.5 }) };
+	// Pixels part way between the block and the dark.
+	const auto blended{ [](const Image& image)
+	{
+		int count{};
+		for (int y{}; y < 128; ++y)
+			for (int x{}; x < 128; ++x)
+			{
+				const auto p{ image.at(x, y) };
+				if (p[0] > 40 && p[0] < 200) ++count;
+			}
+		return count;
+	} };
+	env.temporalAntiAliasing = false;
+	m_voxels.draw(mesh, at, glm::vec3{ 0.0f }, glm::vec3{ 1.0f });
+	const auto aliased{ render() };
+
+	env.temporalAntiAliasing = true;
+	std::vector<Image> frames{};
+	for (int frame{}; frame < 32; ++frame)
+	{
+		m_voxels.draw(mesh, at, glm::vec3{ 0.0f }, glm::vec3{ 1.0f });
+		frames.push_back(render(frame / 60.0));
+	}
+	// The block's outline is about 90 pixels long: without anti-aliasing hardly any of it is part covered, with it a
+	// good share.
+	EXPECT_LT(blended(aliased), 12) << blended(aliased);
+	EXPECT_GT(blended(frames.back()), 24) << blended(frames.back());
+	EXPECT_GT(blended(frames.back()), blended(aliased) * 3);
+	// Converged: the last frames barely differ, though each is jittered.
+	int largest{};
+	for (std::size_t index{}; index < frames.back().rgba.size(); ++index)
+		largest = std::max(largest, std::abs(frames.back().rgba[index] - frames[frames.size() - 2].rgba[index]));
+	EXPECT_LE(largest, 16);
+	// And the block is still where it was, as bright.
+	EXPECT_GT(frames.back().at(64, 64)[0], 220);
+}
+
+TEST_F(SceneRendererTest, ReflectionsShowABlockInAMirror)
+{
+	material_blocks();
+	auto& env{ m_scene.environment() };
+	env.temporalAntiAliasing = false;
+	env.lightShafts = 0.0f;
+	// A mirror floor, a red block standing on it, the camera looking down at them.
+	std::vector<std::pair<glm::ivec3, ax::voxel::BlockId>> blocks{};
+	for (int z{}; z < 12; ++z)
+		for (int x{}; x < 12; ++x) blocks.push_back({ { x, 0, z }, 2 });
+	blocks.push_back({ { 6, 1, 4 }, 1 });
+	blocks.push_back({ { 6, 2, 4 }, 1 });
+	const auto mesh{ material_mesh(blocks) };
+	const glm::dvec3 origin{ -6.5, -3.0, -12.0 };
+	m_scene.camera().pitch = -0.3f;
+	const auto at{ glm::translate(glm::dmat4{ 1.0 }, origin) };
+	// The block's reflection: its middle mirrored in the floor's top (y = 1 in the chunk).
+	const glm::vec3 mirrored{ glm::vec3{ origin } + glm::vec3{ 6.5f, 1.0f - 1.0f, 4.5f } };
+	const auto where{ pixel_of(mirrored) };
+	ASSERT_TRUE(where.x > 0 && where.x < 128 && where.y > 0 && where.y < 128);
+	env.reflections = false;
+	m_voxels.draw(mesh, at, glm::vec3{ 0.0f }, glm::vec3{ 32.0f });
+	const auto sky{ render().at(where.x, where.y) };
+	env.reflections = true;
+	m_voxels.draw(mesh, at, glm::vec3{ 0.0f }, glm::vec3{ 32.0f });
+	const auto image{ render() };
+	const auto reflected{ image.at(where.x, where.y) };
+	// Without screen-space reflections the mirror shows the sky; with them, the red block.
+	EXPECT_GT(sky[2], sky[0]) << sky[0] << "," << sky[1] << "," << sky[2];
+	EXPECT_GT(reflected[0], reflected[2] + 30) << reflected[0] << "," << reflected[1] << "," << reflected[2];
+}
+
+TEST_F(SceneRendererTest, GlassAndWaterShowWhatIsBehindThem)
+{
+	material_blocks();
+	auto& env{ m_scene.environment() };
+	env.temporalAntiAliasing = false;
+	env.lightShafts = 0.0f;
+	// A red wall, and in front of it a pane of glass (top half of the view) above a body of water (bottom half).
+	std::vector<std::pair<glm::ivec3, ax::voxel::BlockId>> blocks{};
+	for (int y{}; y < 12; ++y)
+		for (int x{}; x < 12; ++x)
+		{
+			blocks.push_back({ { x, y, 0 }, 1 });
+			if (y >= 6) blocks.push_back({ { x, y, 6 }, 3 });
+			else
+				for (int z{ 3 }; z < 7; ++z) blocks.push_back({ { x, y, z }, 5 });
+		}
+	const auto mesh{ material_mesh(blocks) };
+	const auto at{ glm::translate(glm::dmat4{ 1.0 }, glm::dvec3{ -6.0, -6.0, -12.0 }) };
+	m_voxels.draw(mesh, at, glm::vec3{ 0.0f }, glm::vec3{ 32.0f });
+	const auto image{ render() };
+	// Through the glass: the red wall, barely dimmed.
+	const auto glass{ image.at(64, 40) };
+	EXPECT_GT(glass[0], glass[2] + 60) << glass[0] << "," << glass[1] << "," << glass[2];
+	// Through four blocks of water: still the wall, but darker and less red (water takes the red first).
+	const auto water{ image.at(64, 88) };
+	EXPECT_LT(water[0], glass[0]) << water[0] << "," << water[1] << "," << water[2];
+	EXPECT_GT(water[0], 15) << water[0] << "," << water[1] << "," << water[2] << " glass " << glass[0] << "," << glass[1] << "," << glass[2];
+	// The wall's own red share is higher than the water's.
+	EXPECT_GT(glass[0] * (water[1] + water[2] + 1), water[0] * (glass[1] + glass[2] + 1));
+}
+
+TEST_F(SceneRendererTest, GpuCullingDrawsTheSameAsCpuCulling)
+{
+	if (!m_voxels.gpu_culling_available()) GTEST_SKIP() << "The device has no multi-draw indirect";
+	material_blocks();
+	auto& env{ m_scene.environment() };
+	env.temporalAntiAliasing = false;
+	const std::array<std::pair<glm::ivec3, ax::voxel::BlockId>, 3> blocks{ { { { 0, 0, 0 }, 1 }, { { 2, 0, 0 }, 3 }, { { 1, 1, 0 }, 4 } } };
+	const auto mesh{ material_mesh(blocks) };
+	// Five in view, three behind the camera, one far to the side.
+	const std::array<glm::dvec3, 9> places{ glm::dvec3{ -1.5, -0.5, -6.0 }, { 3.0, -2.0, -9.0 }, { -5.0, 1.0, -12.0 }, { 0.0, 3.0, -20.0 },
+		{ -3.0, -3.0, -8.0 }, { 0.0, 0.0, 6.0 }, { 4.0, 0.0, 9.0 }, { -2.0, 1.0, 3.0 }, { 60.0, 0.0, -5.0 } };
+	const auto submit{ [&]()
+	{
+		for (const auto& place : places) m_voxels.draw(mesh, glm::translate(glm::dmat4{ 1.0 }, place), glm::vec3{ 0.0f }, glm::vec3{ 3.0f, 2.0f, 1.0f });
+	} };
+	m_voxels.set_gpu_culling(false);
+	submit();
+	const auto cpu{ render() };
+	const auto cpuDrawn{ m_voxels.stats().drawn };
+	EXPECT_EQ(cpuDrawn, 5u);
+	EXPECT_FALSE(m_voxels.stats().gpuCulling);
+
+	m_voxels.set_gpu_culling(true);
+	Image gpu{};
+	// The GPU's counts come back a few frames late.
+	for (int frame{}; frame < 6; ++frame)
+	{
+		submit();
+		gpu = render();
+		s_instance.ProcessEvents();
+		s_device.Tick();
+	}
+	EXPECT_TRUE(m_voxels.stats().gpuCulling);
+	int largest{};
+	for (std::size_t index{}; index < gpu.rgba.size(); ++index) largest = std::max(largest, std::abs(gpu.rgba[index] - cpu.rgba[index]));
+	EXPECT_LE(largest, 2);
+	EXPECT_EQ(m_voxels.stats().drawn, cpuDrawn);
+	EXPECT_EQ(m_voxels.stats().culled, 4u);
+}
+
+TEST_F(SceneRendererTest, InsetsKeepTheirOwnHistoryAndSurviveResizing)
+{
+	const auto mesh{ red_block() };
+	const auto behind{ glm::translate(glm::dmat4{ 1.0 }, glm::dvec3{ -0.5, -0.5, 2.5 }) };
+	const auto id{ m_scene.add_inset() };
+	auto* inset{ m_scene.inset(id) };
+	ASSERT_NE(inset, nullptr);
+	inset->camera.yaw = 3.14159265f;
+	inset->x = 80;
+	inset->y = 16;
+	inset->width = 32;
+	inset->height = 32;
+	Image image{};
+	for (int frame{}; frame < 10; ++frame)
+	{
+		// Resized half way through: its history starts again.
+		if (frame == 5)
+		{
+			inset->width = 40;
+			inset->height = 36;
+		}
+		m_voxels.draw(mesh, behind, glm::vec3{ 0.0f }, glm::vec3{ 1.0f });
+		image = render(frame / 60.0);
+	}
+	const auto inside{ image.at(100, 34) };
+	EXPECT_GT(inside[0], inside[2] + 40) << inside[0] << "," << inside[1] << "," << inside[2];
+	const auto sky{ image.at(64, 64) };
+	EXPECT_GT(sky[2], sky[0]);
 }

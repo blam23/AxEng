@@ -9,10 +9,24 @@ struct Tonemap
 	contrast: f32,
 	saturation: f32,
 	offset: vec2f,	// where the view's top left is in the target (an inset's corner)
+	size: vec2f,	// the view's size in pixels
+	bloom: f32,	// how much of the bloom is mixed in (0 for none)
+	bloomLevels: f32,	// how many levels the bloom image sums
+};
+
+struct Exposure
+{
+	value: f32,	// automatic exposure (1 when off)
+	average: f32,
+	goal: f32,
+	frames: f32,
 };
 
 @group(0) @binding(0) var hdr: texture_2d<f32>;
 @group(0) @binding(1) var<uniform> settings: Tonemap;
+@group(0) @binding(2) var bloomTexture: texture_2d<f32>;
+@group(0) @binding(3) var linearSampler: sampler;
+@group(0) @binding(4) var<storage, read> exposure: Exposure;
 
 struct Out
 {
@@ -108,7 +122,14 @@ fn linear_to_srgb(c: vec3f) -> vec3f
 @fragment
 fn fs_tonemap(in: Out) -> @location(0) vec4f
 {
-	var colour = textureLoad(hdr, vec2i(in.position.xy - settings.offset), 0).rgb * settings.exposure;
+	let local = in.position.xy - settings.offset;
+	var colour = textureLoad(hdr, vec2i(local), 0).rgb;
+	if (settings.bloom > 0.0)
+	{
+		let bloom = textureSampleLevel(bloomTexture, linearSampler, local / settings.size, 0.0).rgb / settings.bloomLevels;
+		colour = mix(colour, bloom, settings.bloom);
+	}
+	colour = max(colour, vec3f(0.0)) * (settings.exposure * exposure.value);
 	switch (settings.op)
 	{
 		case 0u: { colour = aces_fitted(colour); }

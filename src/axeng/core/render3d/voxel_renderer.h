@@ -1,17 +1,24 @@
 #pragma once
 
 // Draws voxel meshes (ax::voxel::VoxelMesh) as a SceneRenderer layer. Meshes live in one pooled GPU buffer of packed
-// quads; each frame the caller submits the meshes to draw with a local-to-world transform (double precision), so the
-// same mesh can be drawn anywhere, including on moving, rotating bodies. Faces are textured from a texture array
-// (one layer per block face texture) and lit by the scene's sun, sky and fog. See docs/3d.md.
+// quads (and a parallel one of their corners' light); each frame the caller submits the meshes to draw with a
+// local-to-world transform (double precision), so the same mesh can be drawn anywhere, including on moving, rotating
+// bodies. Faces are textured from texture arrays (colour, and a material texture of normals, roughness and emission,
+// one layer per block face texture) with per-layer materials, lit by the scene's sun, sky, voxel light, point lights
+// and fog; translucent ones refract and reflect the scene behind them. Draws are culled on the GPU (indirect draws)
+// where the device can, else on the CPU. See docs/3d.md.
 
 #include "axeng/core/render3d/scene_renderer.h"
 #include "axeng/core/voxel/voxel_mesher.h"
 
 #include <glm/glm.hpp>
 
+#include <array>
+#include <atomic>
 #include <cstdint>
 #include <map>
+#include <memory>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -22,8 +29,44 @@ namespace ax
 
 	struct VoxelRendererStats
 	{
+		// Meshes uploaded; draws submitted this frame; drawn and culled in the main view (from the GPU, a few frames
+		// late, when it culls).
 		std::uint32_t meshes{}, submitted{}, drawn{}, culled{};
 		std::uint64_t quadsDrawn{}, poolQuads{}, poolCapacity{};
+		// The main view's CPU time preparing and encoding its draws (shadows included), in microseconds.
+		double cpuMicroseconds{};
+		bool gpuCulling{};
+	};
+
+	// How one texture layer's surface responds to light. The material texture (VoxelRenderer::set_textures) adds detail
+	// per texel: a tangent-space normal, roughness and an emission mask.
+	struct VoxelMaterial
+	{
+		float metalness{ 0.0f };
+		// Reflectance at normal incidence of non-metals (about 0.04 for most).
+		float specular{ 0.04f };
+		// Scales the normal map's tilt (0 flat).
+		float normalStrength{ 1.0f };
+		// Radiance the emission mask adds, times the colour (glowing blocks; bloom picks it up).
+		float emissive{ 0.0f };
+
+		// Translucent faces only. Index of refraction (sets the Fresnel reflectance).
+		float ior{ 1.5f };
+		// How far the scene behind is displaced by the surface's normal, in blocks at the surface.
+		float refraction{ 0.3f };
+		// Light absorbed per block travelled through the body behind the surface (water); zero for a thin pane, which
+		// is tinted by its colour instead. The texture's alpha is the pane's cover (its frame), 0 for clear.
+		glm::vec3 absorption{ 0.0f };
+		// Light scattered back out of the body (its own colour, as it deepens), lit by the sky and sun.
+		glm::vec3 scatter{ 0.0f };
+		// Foam where the body is shallow (0 none).
+		float foam{ 0.0f };
+
+		// Animated normals: the material texture's normals scrolled across the world at two scales (waves on water).
+		// 0 for none, else their strength.
+		float waves{ 0.0f };
+		// Blocks per repeat of the larger scale.
+		float waveScale{ 12.0f };
 	};
 
 	class VoxelRenderer final : public SceneLayer
@@ -32,18 +75,33 @@ namespace ax
 		bool init(SceneRenderer&);
 		void shutdown();
 
-		// Uploads a mesh (both its opaque and translucent quads). Returns invalid_voxel_mesh for an empty mesh.
+		// Uploads a mesh (its opaque and translucent quads, and their light if it has any; without, it is drawn in open
+		// sky light). Returns invalid_voxel_mesh for an empty mesh.
 		VoxelMeshId upload(const voxel::VoxelMesh&);
 		void release(VoxelMeshId);
 
 		// Draws a mesh this frame. `localToWorld` maps the mesh's voxel coordinates (0..32 for a chunk) into the world;
-		// meshes outside the view are culled using their local bounds (a chunk by default).
+		// meshes outside the view are culled using their local bounds (a chunk by default). Motion vectors (for temporal
+		// anti-aliasing) come from where the same `motionKey` was drawn last frame; with key 0, from where the same mesh
+		// was, if it was drawn just once. Give moving things that share a mesh keys of their own.
 		void draw(VoxelMeshId, const glm::dmat4& localToWorld, const glm::vec3& boundsMin = glm::vec3{ 0.0f },
-			const glm::vec3& boundsMax = glm::vec3{ static_cast<float>(voxel::chunk_size) });
+			const glm::vec3& boundsMax = glm::vec3{ static_cast<float>(voxel::chunk_size) }, std::uint64_t motionKey = 0);
 
-		// Block textures: `layers` images of width x height RGBA8 (sRGB) pixels, packed one after another. Mipmaps are
-		// built here. Layer indices are the ones BlockAppearance::layers name.
-		bool set_textures(std::uint32_t width, std::uint32_t height, std::uint32_t layers, std::span<const std::uint8_t> rgba);
+		// Block textures: `layers` images of width x height RGBA8 (sRGB) pixels, packed one after another, and optionally
+		// as many material images (linear RGBA8: red and green the tangent-space normal's x and y, 128 flat; blue the
+		// roughness; alpha the emission mask). Without them surfaces are flat, rough and dark. Mipmaps are built here.
+		// Layer indices are the ones BlockAppearance::layers name. A normal's x runs along the image's columns, its y
+		// down its rows.
+		bool set_textures(std::uint32_t width, std::uint32_t height, std::uint32_t layers, std::span<const std::uint8_t> rgba,
+			std::span<const std::uint8_t> material = {});
+		// One material per texture layer (layers past the end get the default).
+		void set_materials(std::span<const VoxelMaterial>);
+
+		// Cull on the GPU: a compute pass appends the visible sections' quads to each pass's list, drawn with one
+		// indirect draw (core WebGPU only); translucent sections, few and drawn back to front, are still culled on the
+		// CPU. Off, everything is culled on the CPU and drawn a section at a time.
+		void set_gpu_culling(bool on) noexcept { m_gpuCullingWanted = on; }
+		bool gpu_culling_available() const noexcept { return m_gpuCullingAvailable; }
 
 		const VoxelRendererStats& stats() const noexcept { return m_stats; }
 
@@ -59,20 +117,21 @@ namespace ax
 		{
 			std::uint64_t offset{};	// in quads
 			std::uint32_t opaque{}, translucent{};
+			bool lit{};
 		};
 		struct Draw
 		{
 			VoxelMeshId mesh;
 			glm::dmat4 localToWorld;
 			glm::vec3 boundsMin, boundsMax;
+			std::uint64_t motionKey;
 		};
+		// A section drawn on the CPU path: its index (the instance) and quad counts.
 		struct Visible
 		{
 			std::uint32_t section;
 			std::uint32_t opaque, translucent;
-			float distance;
 		};
-		// Every draw this frame (seen or not: things out of view still cast shadows into it).
 		struct Caster
 		{
 			std::uint32_t section;
@@ -80,20 +139,39 @@ namespace ax
 			glm::mat4 model;
 			glm::vec3 boundsMin, boundsMax;
 		};
+		// Read back from the GPU's culling counters, a few frames late.
+		struct Readback
+		{
+			gpu::TrackedBuffer buffer{};
+			// 0 free, 1 recorded, 2 mapping, 3 ready. Shared with the map callback, which may run on another thread, or
+			// after the renderer is gone.
+			std::shared_ptr<std::atomic<int>> state{ std::make_shared<std::atomic<int>>(0) };
+		};
 
 		// What one view (SceneFrame::view) draws with: the frame's sections as it sees them, and its cascades.
 		struct View
 		{
 			gpu::TrackedBuffer sections{};
 			std::uint64_t sectionCapacity{};
+			std::uint32_t sectionCount{};
 			wgpu::BindGroup group{};
 			gpu::TrackedBuffer cascadeBuffer{};
 			wgpu::BindGroup cascadeGroup{};
+			// The CPU path's lists.
 			std::vector<Visible> visible{};
 			std::vector<Caster> casters{};
+			// The GPU path: what the culling writes (each pass's draw and list of batches) and its parameters.
+			bool gpu{};
+			gpu::TrackedBuffer cullParams{}, draws{}, batches{};
+			wgpu::BindGroup cullGroup{};
+			// Batches each list has room for.
+			std::uint64_t batchCapacity{};
 		};
 		View& view(std::uint32_t);
 		void rebuild_group(View&);
+		void ensure_batches(View&, std::uint64_t batches);
+		void collect_readbacks();
+		void timed(double microseconds, std::uint32_t view);
 
 		bool allocate(std::uint64_t quads, std::uint64_t& offset);
 		void free_range(std::uint64_t offset, std::uint64_t quads);
@@ -105,12 +183,22 @@ namespace ax
 		wgpu::Queue m_queue{};
 		wgpu::BindGroupLayout m_layout{};
 		wgpu::RenderPipeline m_opaquePipeline{}, m_translucentPipeline{}, m_shadowPipeline{};
+		// The GPU-culled draws' (vertices from the batch lists).
+		wgpu::RenderPipeline m_opaqueBatchedPipeline{}, m_shadowBatchedPipeline{};
 		wgpu::BindGroupLayout m_cascadeLayout{};
-		wgpu::Sampler m_sampler{};
-		gpu::TrackedTexture m_textures{};
-		wgpu::TextureView m_textureView{};
+		wgpu::Sampler m_sampler{}, m_linearSampler{};
+		gpu::TrackedTexture m_textures{}, m_materialTextures{};
+		wgpu::TextureView m_textureView{}, m_materialView{};
+		gpu::TrackedBuffer m_materials{};
 
-		gpu::TrackedBuffer m_pool{};
+		// GPU culling.
+		bool m_gpuCullingAvailable{}, m_gpuCullingWanted{ true };
+		wgpu::BindGroupLayout m_cullLayout{};
+		wgpu::ComputePipeline m_cullPipeline{};
+		gpu::TrackedBuffer m_counters{};
+		std::array<Readback, 3> m_readbacks{};
+
+		gpu::TrackedBuffer m_pool{}, m_lightPool{};
 		std::uint64_t m_poolCapacity{};	// quads
 		std::uint64_t m_poolUsed{};
 		std::map<std::uint64_t, std::uint64_t> m_free{};	// offset -> length, in quads
@@ -120,6 +208,9 @@ namespace ax
 		VoxelMeshId m_nextId{ 1 };
 		// This frame's draws, for every view; cleared at the end of the frame.
 		std::vector<Draw> m_draws{};
+		// Last frame's transforms by motion key (bit 63 set for a mesh's own key); null where a mesh was drawn more than
+		// once, so its motion is unknown.
+		std::map<std::uint64_t, std::optional<glm::dmat4>> m_previous{};
 		VoxelRendererStats m_stats{};
 	};
 }

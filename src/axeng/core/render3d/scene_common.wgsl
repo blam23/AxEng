@@ -2,8 +2,10 @@
 
 struct Frame
 {
-	viewProjection: mat4x4f,
+	viewProjection: mat4x4f,	// camera-relative world to clip, with the frame's jitter (what is rasterised)
 	inverseViewProjection: mat4x4f,
+	unjitteredViewProjection: mat4x4f,	// without the jitter (for motion vectors)
+	previousViewProjection: mat4x4f,	// last frame's, unjittered, relative to last frame's camera position
 	sunDirection: vec4f,	// xyz towards the sun; w: sun disc cosine
 	sunColour: vec4f,
 	skyZenith: vec4f,
@@ -12,15 +14,75 @@ struct Frame
 	ambient: vec4f,
 	fog: vec4f,	// density, height falloff, fog height (relative to the camera), light shaft strength
 	screen: vec4f,	// width, height, 1 / width, 1 / height
-	time: vec4f,	// seconds, unused...
+	time: vec4f,	// seconds (wrapping hourly), seconds since the last frame, frame number, unused
+	camera: vec4f,	// xyz: the camera's movement since last frame (now - then); w: near plane
+	wrapped: vec4f,	// xyz: the camera's position modulo 1024 (for world-anchored patterns); w: 1 with the camera inside a body
+	lighting: vec4f,	// block light intensity, darkest sky light factor, reflections on (1) or off, reflection roughness cut-off
+	jitter: vec4f,	// xy: this frame's jitter in clip units; z: point light count; w: unused
 	shadowMatrices: array<mat4x4f, 3>,	// camera-relative to each cascade's clip space
 	shadowSplits: vec4f,	// each cascade's far distance, then the shadow strength (0: none)
 	shadowTexels: vec4f,	// each cascade's texel size in blocks
 };
 
+struct PointLight
+{
+	position: vec4f,	// camera-relative; w: radius (no light beyond it)
+	colour: vec4f,	// linear radiance at one block
+};
+
 @group(0) @binding(0) var<uniform> frame: Frame;
 @group(0) @binding(1) var shadowMap: texture_depth_2d_array;
 @group(0) @binding(2) var shadowSampler: sampler_comparison;
+@group(0) @binding(3) var<storage, read> pointLights: array<PointLight>;
+
+const pi = 3.14159265;
+
+// What opaque layers write in the scene pass: the colour, the surface (for screen-space reflections) and the motion (for
+// temporal anti-aliasing).
+struct SceneSurface
+{
+	@location(0) colour: vec4f,
+	// xy: the normal (encode_normal), z: roughness, w: how much the surface reflects (0 for none)
+	@location(1) surface: vec4f,
+	// xy: screen motion since last frame (motion_vector), z: sky light factor, w: unused
+	@location(2) motion: vec4f,
+};
+
+// Octahedral encoding of a unit vector into [0, 1]^2.
+fn encode_normal(n: vec3f) -> vec2f
+{
+	var p = n.xy / (abs(n.x) + abs(n.y) + abs(n.z));
+	if (n.z < 0.0)
+	{
+		p = (1.0 - abs(p.yx)) * select(vec2f(-1.0), vec2f(1.0), p >= vec2f(0.0));
+	}
+	return p * 0.5 + 0.5;
+}
+
+fn decode_normal(e: vec2f) -> vec3f
+{
+	let f = e * 2.0 - 1.0;
+	var n = vec3f(f.x, f.y, 1.0 - abs(f.x) - abs(f.y));
+	let t = clamp(-n.z, 0.0, 1.0);
+	n.x += select(t, -t, n.x >= 0.0);
+	n.y += select(t, -t, n.y >= 0.0);
+	return normalize(n);
+}
+
+// Screen movement between last frame's clip position and this one's (both unjittered), in texture coordinates: the
+// pixel came from uv - motion.
+fn motion_vector(current: vec4f, previous: vec4f) -> vec2f
+{
+	let a = current.xy / max(current.w, 1e-6);
+	let b = previous.xy / max(previous.w, 1e-6);
+	return (a - b) * vec2f(0.5, -0.5);
+}
+
+// How much of the sky's light reaches a place with this sky light (0 deep underground, 1 in the open).
+fn sky_light_factor(sky: f32) -> f32
+{
+	return max(frame.lighting.y, sky * sky);
+}
 
 // How much of the sun reaches a camera-relative point with this surface normal (1 lit, 0 shadowed), from the cascaded
 // shadow maps, filtered over 3x3 texels.
@@ -96,4 +158,58 @@ fn apply_fog(colour: vec3f, relative: vec3f) -> vec3f
 	let transmittance = fog_transmittance(relative);
 	let direction = normalize(relative);
 	return mix(sky_colour(direction), colour, transmittance);
+}
+
+// Schlick's Fresnel, and its rough-surface form for light from the whole environment.
+fn fresnel_schlick(cosine: f32, f0: vec3f) -> vec3f
+{
+	return f0 + (1.0 - f0) * pow(1.0 - clamp(cosine, 0.0, 1.0), 5.0);
+}
+
+fn fresnel_schlick_rough(cosine: f32, f0: vec3f, roughness: f32) -> vec3f
+{
+	return f0 + (max(vec3f(1.0 - roughness), f0) - f0) * pow(1.0 - clamp(cosine, 0.0, 1.0), 5.0);
+}
+
+// Cook-Torrance specular (GGX distribution, Smith-Schlick visibility) for one light, times n.l, scaled by pi to match
+// diffuse light given as albedo * radiance * n.l.
+fn ggx_specular(n: vec3f, v: vec3f, l: vec3f, roughness: f32, f0: vec3f) -> vec3f
+{
+	let h = normalize(v + l);
+	let nl = max(dot(n, l), 0.0);
+	let nv = max(dot(n, v), 1e-4);
+	let nh = max(dot(n, h), 0.0);
+	let a = max(roughness * roughness, 0.002);
+	let a2 = a * a;
+	let d = a2 / (pi * pow(nh * nh * (a2 - 1.0) + 1.0, 2.0));
+	let k = a * 0.5;
+	let visibility = 1.0 / ((nl * (1.0 - k) + k) * (nv * (1.0 - k) + k) * 4.0);
+	return fresnel_schlick(max(dot(h, v), 0.0), f0) * (d * visibility * nl * pi);
+}
+
+// Diffuse light from the frame's point lights on a camera-relative point with normal n (no shadows).
+fn point_lighting(relative: vec3f, n: vec3f) -> vec3f
+{
+	var total = vec3f(0.0);
+	let count = u32(frame.jitter.z);
+	for (var i = 0u; i < count; i++)
+	{
+		let light = pointLights[i];
+		let offset = light.position.xyz - relative;
+		let distance2 = max(dot(offset, offset), 0.25);
+		let radius = light.position.w;
+		if (distance2 >= radius * radius) { continue; }
+		let l = offset * inverseSqrt(distance2);
+		// Inverse square, windowed to reach 0 at the radius.
+		let window = pow(clamp(1.0 - pow(distance2 / (radius * radius), 2.0), 0.0, 1.0), 2.0);
+		total += light.colour.rgb * (max(dot(n, l), 0.0) * window / distance2);
+	}
+	return total;
+}
+
+// A per-pixel value in [0, 1) that changes every frame (interleaved gradient noise), to dither ray marches.
+fn pixel_noise(pixel: vec2f) -> f32
+{
+	let p = pixel + vec2f(5.588238, 5.588238) * (frame.time.z % 64.0);
+	return fract(52.9829189 * fract(dot(p, vec2f(0.06711056, 0.00583715))));
 }

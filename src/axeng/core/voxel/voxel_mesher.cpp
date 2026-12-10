@@ -32,6 +32,28 @@ namespace
 		if (side1 && side2) return 0;
 		return 3 - (static_cast<int>(side1) + static_cast<int>(side2) + static_cast<int>(corner));
 	}
+
+	// A corner's light: the average, channel by channel, of the open voxels touching it in the face's layer (the voxel
+	// in front of the face always counts; the corner voxel only when a side next to it is open, as light cannot squeeze
+	// through two solid edges).
+	ax::voxel::VoxelLight corner_light(const ax::voxel::PaddedLight& light, int front, int side1, int side2, int corner, bool open1,
+		bool open2, bool openCorner) noexcept
+	{
+		std::array<int, 4> sum{};
+		int count{};
+		const auto add{ [&](int index)
+		{
+			const auto value{ light[static_cast<std::size_t>(index)] };
+			for (std::size_t channel{}; channel < 4; ++channel) sum[channel] += (value >> (channel * 4)) & 15;
+			++count;
+		} };
+		add(front);
+		if (open1) add(side1);
+		if (open2) add(side2);
+		if (openCorner && (open1 || open2)) add(corner);
+		const auto average{ [&](std::size_t channel) { return (sum[channel] * 2 + count) / (count * 2); } };
+		return ax::voxel::voxel_light(average(0), average(1), average(2), average(3));
+	}
 }
 
 namespace ax::voxel
@@ -59,14 +81,16 @@ namespace ax::voxel
 		}
 	}
 
-	void mesh_chunk(const PaddedBlocks& blocks, std::span<const BlockAppearance> appearance, VoxelMesh& out)
+	void mesh_chunk(const PaddedBlocks& blocks, std::span<const BlockAppearance> appearance, VoxelMesh& out, const PaddedLight* light)
 	{
 		ZoneScopedN("Voxel::mesh_chunk");
 		out.clear();
 		const Lookup lookup{ blocks, appearance };
 
-		// One slice of faces at a time: a key per cell (0 = no face), merged greedily into rectangles.
+		// One slice of faces at a time: a key per cell (0 = no face), merged greedily into rectangles. With light, a
+		// cell's four corner lights must match too.
 		std::array<std::uint64_t, chunk_size * chunk_size> keys{};
+		std::array<std::uint64_t, chunk_size * chunk_size> lights{};
 		for (int faceIndex{}; faceIndex < face_count; ++faceIndex)
 		{
 			const auto face{ static_cast<Face>(faceIndex) };
@@ -111,6 +135,23 @@ namespace ax::voxel
 						const auto translucent{ static_cast<std::uint64_t>(self.opaque || self.cutout ? 0 : 1) };
 						key = 1 | ambient << 1 | layer << 9 | translucent << 25;
 						any = true;
+						if (light)
+						{
+							const auto at{ [&](int du, int dv)
+							{
+								int q[3]{ n[0], n[1], n[2] };
+								q[u] += du;
+								q[v] += dv;
+								return padded_index(q[0], q[1], q[2]);
+							} };
+							const auto lightAt{ [&](int du, int dv, bool sideU, bool sideV)
+							{
+								return static_cast<std::uint64_t>(corner_light(*light, at(0, 0), at(du, 0), at(0, dv), at(du, dv), !sideU, !sideV,
+									!solid(du, dv)));
+							} };
+							lights[static_cast<std::size_t>(b * chunk_size + a)] = lightAt(-1, -1, su0, sv0) | lightAt(1, -1, su1, sv0) << 16
+								| lightAt(1, 1, su1, sv1) << 32 | lightAt(-1, 1, su0, sv1) << 48;
+						}
 					}
 				if (!any) continue;
 
@@ -118,20 +159,25 @@ namespace ax::voxel
 					for (int a{}; a < chunk_size;)
 					{
 						const auto key{ keys[static_cast<std::size_t>(b * chunk_size + a)] };
+						const auto lightKey{ lights[static_cast<std::size_t>(b * chunk_size + a)] };
 						if (key == 0)
 						{
 							++a;
 							continue;
 						}
+						const auto same{ [&](int index)
+						{
+							return keys[static_cast<std::size_t>(index)] == key && lights[static_cast<std::size_t>(index)] == lightKey;
+						} };
 						int width{ 1 };
-						while (a + width < chunk_size && keys[static_cast<std::size_t>(b * chunk_size + a + width)] == key)
+						while (a + width < chunk_size && same(b * chunk_size + a + width))
 							++width;
 						int height{ 1 };
 						for (; b + height < chunk_size; ++height)
 						{
 							bool rowMatches{ true };
 							for (int k{}; k < width && rowMatches; ++k)
-								rowMatches = keys[static_cast<std::size_t>((b + height) * chunk_size + a + k)] == key;
+								rowMatches = same((b + height) * chunk_size + a + k);
 							if (!rowMatches) break;
 						}
 						for (int h{}; h < height; ++h)
@@ -143,7 +189,11 @@ namespace ax::voxel
 						p[v] = b;
 						const auto quad{ VoxelQuad::pack(p[0], p[1], p[2], width, height, face,
 							static_cast<std::uint8_t>((key >> 1) & 255), static_cast<std::uint16_t>((key >> 9) & 0xFFFF)) };
-						((key >> 25) & 1 ? out.translucent : out.opaque).push_back(quad);
+						const bool isTranslucent{ ((key >> 25) & 1) != 0 };
+						(isTranslucent ? out.translucent : out.opaque).push_back(quad);
+						if (light)
+							(isTranslucent ? out.translucentLight : out.opaqueLight).push_back({ static_cast<std::uint32_t>(lightKey),
+								static_cast<std::uint32_t>(lightKey >> 32) });
 						a += width;
 					}
 			}

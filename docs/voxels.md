@@ -10,7 +10,8 @@ looks like is the application's choice.
 - **Palette compression:**
   - Each voxel stores an index into the chunk's palette, 0, 1, 2, 4, 8 or 16 bits wide. Widths divide 64, so no index
     straddles a word.
-  - `set` grows the palette and widens the indices as needed.
+  - `set` grows the palette and widens the indices as needed. `palette()` lists the blocks a chunk may hold (a cheap
+    "could it contain" check).
   - `compact()` drops unused entries and narrows them again, keeping the entries' order.
 - **Deterministic** (no floating point, no unordered containers), so simulations can own chunks:
   - `content_hash()` is a sum of per-voxel hashes, updated on every `set`. It depends only on which block is where,
@@ -33,6 +34,10 @@ looks like is the application's choice.
   into rectangles of up to 32x32.
 - **`VoxelQuad`:** 8 bytes, holding the position, size, face, the four corners' occlusion and the texture layer (bit
   layout in the header). The voxel renderer expands these on the GPU (see [3d.md](3d.md)).
+- **Light (optional):** with a `PaddedLight` (per voxel `VoxelLight`: block light red, green, blue and sky light, 4 bits
+  each), each face corner gets the average of the open voxels round it in the face's layer (smooth lighting), stored
+  per quad in `VoxelMesh::opaqueLight` / `translucentLight` (`VoxelQuadLight`), and faces only merge where their light
+  matches. The application computes the light (a flood fill, say).
 - **Determinism:** the same input always gives the same quads in the same order.
 
 ## Tests
@@ -46,3 +51,4 @@ looks like is the application's choice.
 - translucent groups
 - neighbour borders
 - determinism
+- light averaged round corners, and merging only where light matches

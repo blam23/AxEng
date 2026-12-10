@@ -8,11 +8,15 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <span>
 
 namespace
 {
 	constexpr unsigned char s_common_shader[] = {
 #embed "scene_common.wgsl"
+	};
+	constexpr unsigned char s_inputs_shader[] = {
+#embed "scene_inputs.wgsl"
 	};
 	constexpr unsigned char s_sky_shader[] = {
 #embed "scene_sky.wgsl"
@@ -20,15 +24,34 @@ namespace
 	constexpr unsigned char s_volume_shader[] = {
 #embed "scene_volumetric.wgsl"
 	};
+	constexpr unsigned char s_reflect_shader[] = {
+#embed "scene_reflect.wgsl"
+	};
+	constexpr unsigned char s_taa_shader[] = {
+#embed "scene_taa.wgsl"
+	};
+	constexpr unsigned char s_bloom_shader[] = {
+#embed "scene_bloom.wgsl"
+	};
+	constexpr unsigned char s_exposure_shader[] = {
+#embed "scene_exposure.wgsl"
+	};
 	constexpr unsigned char s_tonemap_shader[] = {
 #embed "scene_tonemap.wgsl"
 	};
+
+	std::string_view text(const unsigned char* data, std::size_t size)
+	{
+		return { reinterpret_cast<const char*>(data), size };
+	}
 
 	// struct Frame in scene_common.wgsl.
 	struct FrameGpu
 	{
 		glm::mat4 viewProjection;
 		glm::mat4 inverseViewProjection;
+		glm::mat4 unjitteredViewProjection;
+		glm::mat4 previousViewProjection;
 		glm::vec4 sunDirection;
 		glm::vec4 sunColour;
 		glm::vec4 skyZenith;
@@ -38,11 +61,23 @@ namespace
 		glm::vec4 fog;
 		glm::vec4 screen;
 		glm::vec4 time;
+		glm::vec4 camera;
+		glm::vec4 wrapped;
+		glm::vec4 lighting;
+		glm::vec4 jitter;
 		glm::mat4 shadowMatrices[3];
 		glm::vec4 shadowSplits;
 		glm::vec4 shadowTexels;
 	};
-	static_assert(sizeof(FrameGpu) == 5 * 64 + 11 * 16);
+	static_assert(sizeof(FrameGpu) == 7 * 64 + 15 * 16);
+
+	// struct PointLight in scene_common.wgsl.
+	struct PointLightGpu
+	{
+		glm::vec4 position;
+		glm::vec4 colour;
+	};
+	static_assert(sizeof(PointLightGpu) == 32);
 
 	// struct Tonemap in scene_tonemap.wgsl.
 	struct TonemapGpu
@@ -56,8 +91,46 @@ namespace
 		// Where the view's top left lands in the target, in pixels (an inset's corner; 0 for the main view).
 		float offsetX;
 		float offsetY;
+		float width;
+		float height;
+		float bloom;
+		float bloomLevels;
 	};
-	static_assert(sizeof(TonemapGpu) == 32);
+	static_assert(sizeof(TonemapGpu) == 48);
+
+	// struct Taa in scene_taa.wgsl.
+	struct TaaGpu
+	{
+		float width;
+		float height;
+		float history;
+		float blend;
+	};
+
+	// struct ExposureSettings in scene_exposure.wgsl.
+	struct ExposureSettingsGpu
+	{
+		float minLog;
+		float logRange;
+		float key;
+		float minExposure;
+		float maxExposure;
+		float brighten;
+		float darken;
+		float delta;
+		float enabled;
+		float pad[3];
+	};
+	static_assert(sizeof(ExposureSettingsGpu) == 48);
+
+	// The histogram's span of log2 luminance: from starlight to the sun's glare.
+	constexpr float s_histogram_min_log{ -12.0f };
+	constexpr float s_histogram_log_range{ 18.0f };
+	// The smallest bloom level's shorter side, and the most levels.
+	constexpr std::uint32_t s_bloom_smallest{ 8 };
+	constexpr std::uint32_t s_bloom_levels{ 6 };
+	// The share of this frame blended into a still pixel's history.
+	constexpr float s_taa_blend{ 0.1f };
 
 	wgpu::ShaderModule create_shader(const wgpu::Device& device, std::string_view source, const char* label)
 	{
@@ -72,6 +145,155 @@ namespace
 	bool is_srgb(wgpu::TextureFormat format)
 	{
 		return format == wgpu::TextureFormat::BGRA8UnormSrgb || format == wgpu::TextureFormat::RGBA8UnormSrgb;
+	}
+
+	wgpu::BindGroupLayoutEntry texture_entry(std::uint32_t binding, wgpu::ShaderStage visibility,
+		wgpu::TextureSampleType type = wgpu::TextureSampleType::Float)
+	{
+		wgpu::BindGroupLayoutEntry entry{};
+		entry.binding = binding;
+		entry.visibility = visibility;
+		entry.texture.sampleType = type;
+		entry.texture.viewDimension = wgpu::TextureViewDimension::e2D;
+		return entry;
+	}
+
+	wgpu::BindGroupLayoutEntry sampler_entry(std::uint32_t binding, wgpu::ShaderStage visibility)
+	{
+		wgpu::BindGroupLayoutEntry entry{};
+		entry.binding = binding;
+		entry.visibility = visibility;
+		entry.sampler.type = wgpu::SamplerBindingType::Filtering;
+		return entry;
+	}
+
+	wgpu::BindGroupLayoutEntry buffer_entry(std::uint32_t binding, wgpu::ShaderStage visibility, wgpu::BufferBindingType type)
+	{
+		wgpu::BindGroupLayoutEntry entry{};
+		entry.binding = binding;
+		entry.visibility = visibility;
+		entry.buffer.type = type;
+		return entry;
+	}
+
+	wgpu::BindGroupLayout create_layout(const wgpu::Device& device, const char* label, std::span<const wgpu::BindGroupLayoutEntry> entries)
+	{
+		wgpu::BindGroupLayoutDescriptor desc{};
+		desc.label = label;
+		desc.entryCount = entries.size();
+		desc.entries = entries.data();
+		return device.CreateBindGroupLayout(&desc);
+	}
+
+	// A bind group entry for a texture view, sampler or whole buffer.
+	wgpu::BindGroupEntry bind(std::uint32_t binding, const wgpu::TextureView& view)
+	{
+		wgpu::BindGroupEntry entry{};
+		entry.binding = binding;
+		entry.textureView = view;
+		return entry;
+	}
+
+	wgpu::BindGroupEntry bind(std::uint32_t binding, const wgpu::Sampler& sampler)
+	{
+		wgpu::BindGroupEntry entry{};
+		entry.binding = binding;
+		entry.sampler = sampler;
+		return entry;
+	}
+
+	wgpu::BindGroupEntry bind(std::uint32_t binding, const wgpu::Buffer& buffer, std::uint64_t size)
+	{
+		wgpu::BindGroupEntry entry{};
+		entry.binding = binding;
+		entry.buffer = buffer;
+		entry.size = size;
+		return entry;
+	}
+
+	wgpu::BindGroup create_group(const wgpu::Device& device, const wgpu::BindGroupLayout& layout, std::span<const wgpu::BindGroupEntry> entries)
+	{
+		wgpu::BindGroupDescriptor desc{};
+		desc.layout = layout;
+		desc.entryCount = entries.size();
+		desc.entries = entries.data();
+		return device.CreateBindGroup(&desc);
+	}
+
+	wgpu::PipelineLayout create_pipeline_layout(const wgpu::Device& device, std::span<const wgpu::BindGroupLayout> layouts)
+	{
+		wgpu::PipelineLayoutDescriptor desc{};
+		desc.bindGroupLayoutCount = layouts.size();
+		desc.bindGroupLayouts = layouts.data();
+		return device.CreatePipelineLayout(&desc);
+	}
+
+	// A full-screen triangle pipeline into one colour target, optionally blended.
+	wgpu::RenderPipeline create_fullscreen(const wgpu::Device& device, const char* label, const wgpu::ShaderModule& shader,
+		const char* vertex, const char* fragmentEntry, const wgpu::PipelineLayout& layout, wgpu::TextureFormat format,
+		const wgpu::BlendState* blend)
+	{
+		wgpu::ColorTargetState target{};
+		target.format = format;
+		target.blend = blend;
+		wgpu::FragmentState fragment{};
+		fragment.module = shader;
+		fragment.entryPoint = fragmentEntry;
+		fragment.targetCount = 1;
+		fragment.targets = &target;
+		wgpu::RenderPipelineDescriptor desc{};
+		desc.label = label;
+		desc.layout = layout;
+		desc.vertex.module = shader;
+		desc.vertex.entryPoint = vertex;
+		desc.primitive.topology = wgpu::PrimitiveTopology::TriangleList;
+		desc.multisample.count = 1;
+		desc.fragment = &fragment;
+		return device.CreateRenderPipeline(&desc);
+	}
+
+	wgpu::BlendState additive_blend()
+	{
+		wgpu::BlendState blend{};
+		blend.color = { .operation = wgpu::BlendOperation::Add, .srcFactor = wgpu::BlendFactor::One, .dstFactor = wgpu::BlendFactor::One };
+		blend.alpha = { .operation = wgpu::BlendOperation::Add, .srcFactor = wgpu::BlendFactor::Zero, .dstFactor = wgpu::BlendFactor::One };
+		return blend;
+	}
+
+	// One colour attachment, cleared or loaded.
+	wgpu::RenderPassColorAttachment attachment(const wgpu::TextureView& view, bool clear, wgpu::Color colour = { 0.0, 0.0, 0.0, 1.0 })
+	{
+		wgpu::RenderPassColorAttachment out{};
+		out.view = view;
+		out.depthSlice = wgpu::kDepthSliceUndefined;
+		out.loadOp = clear ? wgpu::LoadOp::Clear : wgpu::LoadOp::Load;
+		out.storeOp = wgpu::StoreOp::Store;
+		out.clearValue = colour;
+		return out;
+	}
+
+	// The Halton sequence's value at index (from 1) in a base.
+	float halton(std::uint32_t index, std::uint32_t base)
+	{
+		float result{ 0.0f }, fraction{ 1.0f };
+		while (index > 0)
+		{
+			fraction /= static_cast<float>(base);
+			result += fraction * static_cast<float>(index % base);
+			index /= base;
+		}
+		return result;
+	}
+
+	ax::gpu::TrackedTexture create_target(const wgpu::Device& device, const char* label, std::uint32_t width, std::uint32_t height,
+		wgpu::TextureFormat format, wgpu::TextureUsage usage)
+	{
+		wgpu::TextureDescriptor desc{};
+		desc.label = label;
+		desc.size = { width, height };
+		desc.format = format;
+		desc.usage = usage;
+		return ax::gpu::create_texture(device, desc, "Scene3D");
 	}
 }
 
@@ -93,35 +315,44 @@ namespace ax
 
 	std::string_view SceneRenderer::common_shader_source() noexcept
 	{
-		return { reinterpret_cast<const char*>(s_common_shader), sizeof(s_common_shader) };
+		return text(s_common_shader, sizeof(s_common_shader));
+	}
+
+	std::string_view SceneRenderer::scene_inputs_shader_source() noexcept
+	{
+		return text(s_inputs_shader, sizeof(s_inputs_shader));
+	}
+
+	std::array<wgpu::ColorTargetState, 3> SceneRenderer::opaque_targets() noexcept
+	{
+		std::array<wgpu::ColorTargetState, 3> targets{};
+		targets[0].format = hdr_format;
+		targets[1].format = surface_format;
+		targets[2].format = motion_format;
+		return targets;
 	}
 
 	bool SceneRenderer::init(const wgpu::Device& device, const wgpu::Queue& queue)
 	{
 		m_device = device;
 		m_queue = queue;
+		constexpr auto fragment{ wgpu::ShaderStage::Fragment };
 
 		{
-			std::array<wgpu::BindGroupLayoutEntry, 3> entries{};
-			entries[0].binding = 0;
-			entries[0].visibility = wgpu::ShaderStage::Vertex | wgpu::ShaderStage::Fragment | wgpu::ShaderStage::Compute;
-			entries[0].buffer.type = wgpu::BufferBindingType::Uniform;
+			std::array<wgpu::BindGroupLayoutEntry, 4> entries{};
+			entries[0] = buffer_entry(0, wgpu::ShaderStage::Vertex | wgpu::ShaderStage::Fragment | wgpu::ShaderStage::Compute,
+				wgpu::BufferBindingType::Uniform);
 			entries[0].buffer.minBindingSize = sizeof(FrameGpu);
 			entries[1].binding = 1;
-			entries[1].visibility = wgpu::ShaderStage::Fragment;
+			entries[1].visibility = fragment;
 			entries[1].texture.sampleType = wgpu::TextureSampleType::Depth;
 			entries[1].texture.viewDimension = wgpu::TextureViewDimension::e2DArray;
 			entries[2].binding = 2;
-			entries[2].visibility = wgpu::ShaderStage::Fragment;
+			entries[2].visibility = fragment;
 			entries[2].sampler.type = wgpu::SamplerBindingType::Comparison;
-			wgpu::BindGroupLayoutDescriptor desc{};
-			desc.label = "SceneFrame";
-			desc.entryCount = entries.size();
-			desc.entries = entries.data();
-			m_frameLayout = device.CreateBindGroupLayout(&desc);
-			desc.label = "SceneShadowFrame";
-			desc.entryCount = 1;
-			m_shadowFrameLayout = device.CreateBindGroupLayout(&desc);
+			entries[3] = buffer_entry(3, fragment, wgpu::BufferBindingType::ReadOnlyStorage);
+			m_frameLayout = create_layout(device, "SceneFrame", entries);
+			m_shadowFrameLayout = create_layout(device, "SceneShadowFrame", std::span{ entries.data(), 1 });
 
 			wgpu::SamplerDescriptor samplerDesc{};
 			samplerDesc.label = "SceneShadows";
@@ -129,24 +360,30 @@ namespace ax
 			samplerDesc.minFilter = wgpu::FilterMode::Linear;
 			samplerDesc.compare = wgpu::CompareFunction::LessEqual;
 			m_shadowSampler = device.CreateSampler(&samplerDesc);
+
+			wgpu::SamplerDescriptor linearDesc{};
+			linearDesc.label = "SceneLinear";
+			linearDesc.magFilter = wgpu::FilterMode::Linear;
+			linearDesc.minFilter = wgpu::FilterMode::Linear;
+			m_linearSampler = device.CreateSampler(&linearDesc);
+		}
+		{
+			const std::array entries{ texture_entry(0, fragment), texture_entry(1, fragment, wgpu::TextureSampleType::Depth),
+				sampler_entry(2, fragment) };
+			m_sceneInputsLayout = create_layout(device, "SceneInputs", entries);
 		}
 
 		{
 			std::string source{ common_shader_source() };
-			source.append(reinterpret_cast<const char*>(s_sky_shader), sizeof(s_sky_shader));
+			source.append(text(s_sky_shader, sizeof(s_sky_shader)));
 			const auto shader{ create_shader(device, source, "SceneSky") };
-			wgpu::PipelineLayoutDescriptor layoutDesc{};
-			layoutDesc.bindGroupLayoutCount = 1;
-			layoutDesc.bindGroupLayouts = &m_frameLayout;
-			const auto layout{ device.CreatePipelineLayout(&layoutDesc) };
-
-			wgpu::ColorTargetState target{};
-			target.format = hdr_format;
-			wgpu::FragmentState fragment{};
-			fragment.module = shader;
-			fragment.entryPoint = "fs_sky";
-			fragment.targetCount = 1;
-			fragment.targets = &target;
+			const auto layout{ create_pipeline_layout(device, std::span{ &m_frameLayout, 1 }) };
+			const auto targets{ opaque_targets() };
+			wgpu::FragmentState fragmentState{};
+			fragmentState.module = shader;
+			fragmentState.entryPoint = "fs_sky";
+			fragmentState.targetCount = targets.size();
+			fragmentState.targets = targets.data();
 			wgpu::DepthStencilState depth{};
 			depth.format = depth_format;
 			depth.depthWriteEnabled = wgpu::OptionalBool::False;
@@ -159,71 +396,73 @@ namespace ax
 			desc.primitive.topology = wgpu::PrimitiveTopology::TriangleList;
 			desc.depthStencil = &depth;
 			desc.multisample.count = 1;
-			desc.fragment = &fragment;
+			desc.fragment = &fragmentState;
 			m_skyPipeline = device.CreateRenderPipeline(&desc);
 		}
 
+		const auto additive{ additive_blend() };
 		{
-			wgpu::BindGroupLayoutEntry entry{};
-			entry.binding = 0;
-			entry.visibility = wgpu::ShaderStage::Fragment;
-			entry.texture.sampleType = wgpu::TextureSampleType::Depth;
-			entry.texture.viewDimension = wgpu::TextureViewDimension::e2D;
-			wgpu::BindGroupLayoutDescriptor layoutDesc{};
-			layoutDesc.label = "SceneVolume";
-			layoutDesc.entryCount = 1;
-			layoutDesc.entries = &entry;
-			m_volumeLayout = device.CreateBindGroupLayout(&layoutDesc);
-			const std::array<wgpu::BindGroupLayout, 2> layouts{ m_frameLayout, m_volumeLayout };
-			wgpu::PipelineLayoutDescriptor pipelineLayoutDesc{};
-			pipelineLayoutDesc.bindGroupLayoutCount = layouts.size();
-			pipelineLayoutDesc.bindGroupLayouts = layouts.data();
+			const std::array entries{ texture_entry(0, fragment, wgpu::TextureSampleType::Depth) };
+			m_volumeLayout = create_layout(device, "SceneVolume", entries);
+			const std::array layouts{ m_frameLayout, m_volumeLayout };
 			std::string source{ common_shader_source() };
-			source.append(reinterpret_cast<const char*>(s_volume_shader), sizeof(s_volume_shader));
-			const auto shader{ create_shader(device, source, "SceneVolume") };
-			wgpu::BlendState additive{};
-			additive.color = { .operation = wgpu::BlendOperation::Add, .srcFactor = wgpu::BlendFactor::One, .dstFactor = wgpu::BlendFactor::One };
-			additive.alpha = { .operation = wgpu::BlendOperation::Add, .srcFactor = wgpu::BlendFactor::Zero, .dstFactor = wgpu::BlendFactor::One };
-			wgpu::ColorTargetState target{};
-			target.format = hdr_format;
-			target.blend = &additive;
-			wgpu::FragmentState fragment{};
-			fragment.module = shader;
-			fragment.entryPoint = "fs_volume";
-			fragment.targetCount = 1;
-			fragment.targets = &target;
-			wgpu::RenderPipelineDescriptor desc{};
-			desc.label = "SceneVolume";
-			desc.layout = device.CreatePipelineLayout(&pipelineLayoutDesc);
-			desc.vertex.module = shader;
-			desc.vertex.entryPoint = "vs_volume";
-			desc.primitive.topology = wgpu::PrimitiveTopology::TriangleList;
-			desc.multisample.count = 1;
-			desc.fragment = &fragment;
-			m_volumePipeline = device.CreateRenderPipeline(&desc);
+			source.append(text(s_volume_shader, sizeof(s_volume_shader)));
+			m_volumePipeline = create_fullscreen(device, "SceneVolume", create_shader(device, source, "SceneVolume"), "vs_volume", "fs_volume",
+				create_pipeline_layout(device, layouts), hdr_format, &additive);
 		}
-
 		{
-			std::array<wgpu::BindGroupLayoutEntry, 2> entries{};
-			entries[0].binding = 0;
-			entries[0].visibility = wgpu::ShaderStage::Fragment;
-			entries[0].texture.sampleType = wgpu::TextureSampleType::UnfilterableFloat;
-			entries[0].texture.viewDimension = wgpu::TextureViewDimension::e2D;
-			entries[1].binding = 1;
-			entries[1].visibility = wgpu::ShaderStage::Fragment;
-			entries[1].buffer.type = wgpu::BufferBindingType::Uniform;
-			entries[1].buffer.minBindingSize = sizeof(TonemapGpu);
-			wgpu::BindGroupLayoutDescriptor desc{};
-			desc.label = "SceneTonemap";
-			desc.entryCount = entries.size();
-			desc.entries = entries.data();
-			m_tonemapLayout = device.CreateBindGroupLayout(&desc);
-			wgpu::PipelineLayoutDescriptor layoutDesc{};
-			layoutDesc.bindGroupLayoutCount = 1;
-			layoutDesc.bindGroupLayouts = &m_tonemapLayout;
-			m_tonemapPipelineLayout = device.CreatePipelineLayout(&layoutDesc);
-			m_tonemapShader = create_shader(device,
-				{ reinterpret_cast<const char*>(s_tonemap_shader), sizeof(s_tonemap_shader) }, "SceneTonemap");
+			const std::array entries{ texture_entry(0, fragment, wgpu::TextureSampleType::UnfilterableFloat),
+				texture_entry(1, fragment, wgpu::TextureSampleType::UnfilterableFloat) };
+			m_reflectLayout = create_layout(device, "SceneReflect", entries);
+			const std::array layouts{ m_frameLayout, m_reflectLayout, m_sceneInputsLayout };
+			std::string source{ common_shader_source() };
+			source.append(scene_inputs_shader_source());
+			source.append(text(s_reflect_shader, sizeof(s_reflect_shader)));
+			m_reflectPipeline = create_fullscreen(device, "SceneReflect", create_shader(device, source, "SceneReflect"), "vs_reflect",
+				"fs_reflect", create_pipeline_layout(device, layouts), hdr_format, &additive);
+		}
+		{
+			const std::array entries{ texture_entry(0, fragment, wgpu::TextureSampleType::UnfilterableFloat), texture_entry(1, fragment),
+				texture_entry(2, fragment, wgpu::TextureSampleType::UnfilterableFloat), texture_entry(3, fragment, wgpu::TextureSampleType::Depth),
+				sampler_entry(4, fragment), buffer_entry(5, fragment, wgpu::BufferBindingType::Uniform) };
+			m_taaLayout = create_layout(device, "SceneTaa", entries);
+			m_taaPipeline = create_fullscreen(device, "SceneTaa", create_shader(device, text(s_taa_shader, sizeof(s_taa_shader)), "SceneTaa"),
+				"vs_taa", "fs_taa", create_pipeline_layout(device, std::span{ &m_taaLayout, 1 }), hdr_format, nullptr);
+		}
+		{
+			const std::array entries{ texture_entry(0, fragment), sampler_entry(1, fragment) };
+			m_bloomLayout = create_layout(device, "SceneBloom", entries);
+			const auto layout{ create_pipeline_layout(device, std::span{ &m_bloomLayout, 1 }) };
+			const auto shader{ create_shader(device, text(s_bloom_shader, sizeof(s_bloom_shader)), "SceneBloom") };
+			m_bloomFirstPipeline = create_fullscreen(device, "SceneBloomFirst", shader, "vs_bloom", "fs_downsample_first", layout, hdr_format, nullptr);
+			m_bloomDownPipeline = create_fullscreen(device, "SceneBloomDown", shader, "vs_bloom", "fs_downsample", layout, hdr_format, nullptr);
+			m_bloomUpPipeline = create_fullscreen(device, "SceneBloomUp", shader, "vs_bloom", "fs_upsample", layout, hdr_format, &additive);
+		}
+		{
+			constexpr auto compute{ wgpu::ShaderStage::Compute };
+			const std::array entries{ texture_entry(0, compute, wgpu::TextureSampleType::UnfilterableFloat),
+				buffer_entry(1, compute, wgpu::BufferBindingType::Storage), buffer_entry(2, compute, wgpu::BufferBindingType::Storage),
+				buffer_entry(3, compute, wgpu::BufferBindingType::Uniform) };
+			m_exposureLayout = create_layout(device, "SceneExposure", entries);
+			const auto layout{ create_pipeline_layout(device, std::span{ &m_exposureLayout, 1 }) };
+			const auto shader{ create_shader(device, text(s_exposure_shader, sizeof(s_exposure_shader)), "SceneExposure") };
+			wgpu::ComputePipelineDescriptor desc{};
+			desc.label = "SceneHistogram";
+			desc.layout = layout;
+			desc.compute.module = shader;
+			desc.compute.entryPoint = "cs_histogram";
+			m_histogramPipeline = device.CreateComputePipeline(&desc);
+			desc.label = "SceneExposure";
+			desc.compute.entryPoint = "cs_average";
+			m_averagePipeline = device.CreateComputePipeline(&desc);
+		}
+		{
+			const std::array entries{ texture_entry(0, fragment, wgpu::TextureSampleType::UnfilterableFloat),
+				buffer_entry(1, fragment, wgpu::BufferBindingType::Uniform), texture_entry(2, fragment), sampler_entry(3, fragment),
+				buffer_entry(4, fragment, wgpu::BufferBindingType::ReadOnlyStorage) };
+			m_tonemapLayout = create_layout(device, "SceneTonemap", entries);
+			m_tonemapPipelineLayout = create_pipeline_layout(device, std::span{ &m_tonemapLayout, 1 });
+			m_tonemapShader = create_shader(device, text(s_tonemap_shader, sizeof(s_tonemap_shader)), "SceneTonemap");
 		}
 		return m_frameLayout != nullptr && m_skyPipeline != nullptr && m_tonemapShader != nullptr
 			&& create_view(m_main, shadow_resolution, "Scene");
@@ -237,13 +476,25 @@ namespace ax
 	bool SceneRenderer::create_view(ViewTargets& view, std::uint32_t shadowResolution, const char* label)
 	{
 		view = {};
-		wgpu::BufferDescriptor bufferDesc{};
-		bufferDesc.label = label;
-		bufferDesc.size = sizeof(FrameGpu);
-		bufferDesc.usage = wgpu::BufferUsage::Uniform | wgpu::BufferUsage::CopyDst;
-		view.frameBuffer = gpu::create_buffer(m_device, bufferDesc, "Scene3D");
-		bufferDesc.size = sizeof(TonemapGpu);
-		view.tonemapBuffer = gpu::create_buffer(m_device, bufferDesc, "Scene3D");
+		const auto buffer{ [&](std::uint64_t size, wgpu::BufferUsage usage)
+		{
+			wgpu::BufferDescriptor desc{};
+			desc.label = label;
+			desc.size = size;
+			desc.usage = usage;
+			return gpu::create_buffer(m_device, desc, "Scene3D");
+		} };
+		constexpr auto uniform{ wgpu::BufferUsage::Uniform | wgpu::BufferUsage::CopyDst };
+		view.frameBuffer = buffer(sizeof(FrameGpu), uniform);
+		view.pointLightBuffer = buffer(sizeof(PointLightGpu) * max_point_lights, wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopyDst);
+		view.tonemapBuffer = buffer(sizeof(TonemapGpu), uniform);
+		view.taaBuffer = buffer(sizeof(TaaGpu), uniform);
+		view.histogram = buffer(256 * sizeof(std::uint32_t), wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopyDst);
+		view.exposure = buffer(4 * sizeof(float), wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopyDst);
+		view.exposureSettings = buffer(sizeof(ExposureSettingsGpu), uniform);
+		// Exposure 1 until the first frame measures one.
+		const std::array<float, 4> initialExposure{ 1.0f, 0.0f, 1.0f, 0.0f };
+		m_queue.WriteBuffer(view.exposure, 0, initialExposure.data(), sizeof(initialExposure));
 
 		// The sun's shadow map: a depth layer per cascade, and a view of each to draw into.
 		view.shadowResolution = shadowResolution;
@@ -265,22 +516,10 @@ namespace ax
 			view.shadowLayers.push_back(view.shadowMap.CreateView(&layerView));
 		}
 
-		std::array<wgpu::BindGroupEntry, 3> entries{};
-		entries[0].binding = 0;
-		entries[0].buffer = view.frameBuffer;
-		entries[0].size = sizeof(FrameGpu);
-		entries[1].binding = 1;
-		entries[1].textureView = view.shadowView;
-		entries[2].binding = 2;
-		entries[2].sampler = m_shadowSampler;
-		wgpu::BindGroupDescriptor groupDesc{};
-		groupDesc.layout = m_frameLayout;
-		groupDesc.entryCount = entries.size();
-		groupDesc.entries = entries.data();
-		view.frameGroup = m_device.CreateBindGroup(&groupDesc);
-		groupDesc.layout = m_shadowFrameLayout;
-		groupDesc.entryCount = 1;
-		view.shadowFrameGroup = m_device.CreateBindGroup(&groupDesc);
+		const std::array entries{ bind(0, view.frameBuffer, sizeof(FrameGpu)), bind(1, view.shadowView), bind(2, m_shadowSampler),
+			bind(3, view.pointLightBuffer, sizeof(PointLightGpu) * max_point_lights) };
+		view.frameGroup = create_group(m_device, m_frameLayout, entries);
+		view.shadowFrameGroup = create_group(m_device, m_shadowFrameLayout, std::span{ entries.data(), 1 });
 		return view.frameGroup != nullptr && view.shadowFrameGroup != nullptr;
 	}
 
@@ -362,6 +601,11 @@ namespace ax
 		std::erase(m_layers, layer);
 	}
 
+	const wgpu::TextureView& SceneRenderer::source_view(const ViewTargets& view, std::size_t source) const
+	{
+		return source == 0 ? view.hdrView : view.historyViews[source - 1];
+	}
+
 	bool SceneRenderer::resize_view(ViewTargets& view, std::uint32_t width, std::uint32_t height)
 	{
 		if (width == view.width && height == view.height && view.hdr != nullptr)
@@ -370,44 +614,67 @@ namespace ax
 			return false;
 		view.width = width;
 		view.height = height;
+		// Last frame's images are gone: start the history (and the motion) afresh.
+		view.historyValid = false;
+		view.hasPrevious = false;
 
-		wgpu::TextureDescriptor colourDesc{};
-		colourDesc.label = "SceneHdr";
-		colourDesc.size = { width, height };
-		colourDesc.format = hdr_format;
-		colourDesc.usage = wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::CopySrc;
-		view.hdr = gpu::create_texture(m_device, colourDesc, "Scene3D");
+		constexpr auto attach{ wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::TextureBinding };
+		view.hdr = create_target(m_device, "SceneHdr", width, height, hdr_format, attach | wgpu::TextureUsage::CopySrc);
 		view.hdrView = view.hdr.CreateView();
-
-		wgpu::TextureDescriptor depthDesc{};
-		depthDesc.label = "SceneDepth";
-		depthDesc.size = { width, height };
-		depthDesc.format = depth_format;
-		depthDesc.usage = wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::TextureBinding;
-		view.depth = gpu::create_texture(m_device, depthDesc, "Scene3D");
+		view.depth = create_target(m_device, "SceneDepth", width, height, depth_format, attach);
 		view.depthView = view.depth.CreateView();
+		view.surface = create_target(m_device, "SceneSurface", width, height, surface_format, attach);
+		view.surfaceView = view.surface.CreateView();
+		view.motion = create_target(m_device, "SceneMotion", width, height, motion_format, attach);
+		view.motionView = view.motion.CreateView();
+		view.sceneColour = create_target(m_device, "SceneColourCopy", width, height, hdr_format,
+			wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::CopyDst);
+		view.sceneColourView = view.sceneColour.CreateView();
+		for (std::size_t index{}; index < 2; ++index)
 		{
-			wgpu::BindGroupEntry entry{};
-			entry.binding = 0;
-			entry.textureView = view.depthView;
-			wgpu::BindGroupDescriptor groupDesc{};
-			groupDesc.layout = m_volumeLayout;
-			groupDesc.entryCount = 1;
-			groupDesc.entries = &entry;
-			view.volumeGroup = m_device.CreateBindGroup(&groupDesc);
+			view.history[index] = create_target(m_device, "SceneHistory", width, height, hdr_format, attach);
+			view.historyViews[index] = view.history[index].CreateView();
 		}
 
-		std::array<wgpu::BindGroupEntry, 2> entries{};
-		entries[0].binding = 0;
-		entries[0].textureView = view.hdrView;
-		entries[1].binding = 1;
-		entries[1].buffer = view.tonemapBuffer;
-		entries[1].size = sizeof(TonemapGpu);
-		wgpu::BindGroupDescriptor groupDesc{};
-		groupDesc.layout = m_tonemapLayout;
-		groupDesc.entryCount = entries.size();
-		groupDesc.entries = entries.data();
-		view.tonemapGroup = m_device.CreateBindGroup(&groupDesc);
+		view.volumeGroup = create_group(m_device, m_volumeLayout, std::array{ bind(0, view.depthView) });
+		view.sceneInputsGroup = create_group(m_device, m_sceneInputsLayout,
+			std::array{ bind(0, view.sceneColourView), bind(1, view.depthView), bind(2, m_linearSampler) });
+		view.reflectGroup = create_group(m_device, m_reflectLayout, std::array{ bind(0, view.surfaceView), bind(1, view.motionView) });
+		for (std::size_t index{}; index < 2; ++index)
+			view.taaGroups[index] = create_group(m_device, m_taaLayout, std::array{ bind(0, view.hdrView), bind(1, view.historyViews[1 - index]),
+				bind(2, view.motionView), bind(3, view.depthView), bind(4, m_linearSampler), bind(5, view.taaBuffer, sizeof(TaaGpu)) });
+
+		// Bloom: half size, then halving to the smallest level.
+		view.bloom.clear();
+		view.bloomViews.clear();
+		view.bloomDownGroups.clear();
+		view.bloomUpGroups.clear();
+		auto w{ std::max(width / 2, 1u) }, h{ std::max(height / 2, 1u) };
+		for (std::uint32_t level{}; level < s_bloom_levels; ++level)
+		{
+			view.bloom.push_back(create_target(m_device, "SceneBloom", w, h, hdr_format, attach));
+			view.bloomViews.push_back(view.bloom.back().CreateView());
+			if (std::min(w, h) / 2 < s_bloom_smallest) break;
+			w = std::max(w / 2, 1u);
+			h = std::max(h / 2, 1u);
+		}
+		// Down: level i from level i - 1. Up: level i from level i + 1.
+		for (std::size_t level{ 1 }; level < view.bloomViews.size(); ++level)
+			view.bloomDownGroups.push_back(create_group(m_device, m_bloomLayout, std::array{ bind(0, view.bloomViews[level - 1]), bind(1, m_linearSampler) }));
+		for (std::size_t level{ 0 }; level + 1 < view.bloomViews.size(); ++level)
+			view.bloomUpGroups.push_back(create_group(m_device, m_bloomLayout, std::array{ bind(0, view.bloomViews[level + 1]), bind(1, m_linearSampler) }));
+
+		for (std::size_t source{}; source < s_sources; ++source)
+		{
+			const auto& sourceView{ source_view(view, source) };
+			view.bloomFirstGroups[source] = create_group(m_device, m_bloomLayout, std::array{ bind(0, sourceView), bind(1, m_linearSampler) });
+			view.exposureGroups[source] = create_group(m_device, m_exposureLayout, std::array{ bind(0, sourceView),
+				bind(1, view.histogram, 256 * sizeof(std::uint32_t)), bind(2, view.exposure, 4 * sizeof(float)),
+				bind(3, view.exposureSettings, sizeof(ExposureSettingsGpu)) });
+			view.tonemapGroups[source] = create_group(m_device, m_tonemapLayout, std::array{ bind(0, sourceView),
+				bind(1, view.tonemapBuffer, sizeof(TonemapGpu)), bind(2, view.bloomViews.front()), bind(3, m_linearSampler),
+				bind(4, view.exposure, 4 * sizeof(float)) });
+		}
 		return true;
 	}
 
@@ -435,21 +702,27 @@ namespace ax
 		return m_tonemapPipelines.back().pipeline;
 	}
 
+	const wgpu::PassTimestampWrites* SceneRenderer::timing(const char* category) const
+	{
+		return m_timing ? m_timing(category) : nullptr;
+	}
+
 	void SceneRenderer::encode(const WindowSceneUnderlayEvent& event, double time)
 	{
+		auto& window{ event.window };
 		encode(event.encoder, event.target, event.format, event.sampleCount, event.width, event.height, time,
-			event.window.frame_pass_timing("GPU ms: scene 3D"), event.window.frame_pass_timing("GPU ms: tonemap"));
+			[&window](const char* category) { return window.frame_pass_timing(category); });
 	}
 
 	void SceneRenderer::encode(wgpu::CommandEncoder& encoder, const wgpu::TextureView& target, wgpu::TextureFormat targetFormat,
-		std::uint32_t targetSamples, std::uint32_t width, std::uint32_t height, double time,
-		const wgpu::PassTimestampWrites* sceneTiming, const wgpu::PassTimestampWrites* tonemapTiming)
+		std::uint32_t targetSamples, std::uint32_t width, std::uint32_t height, double time, const PassTiming& passTiming)
 	{
 		ZoneScopedN("SceneRenderer::encode");
 		if (!ready() || !resize_view(m_main, width, height))
 			return;
-		render_view(encoder, m_main, 0, m_camera, true, time, sceneTiming);
-		tonemap_view(encoder, m_main, target, targetFormat, targetSamples, width, height, true, 0, 0, tonemapTiming);
+		m_timing = passTiming;
+		render_view(encoder, m_main, 0, m_camera, true, time);
+		tonemap_view(encoder, m_main, target, targetFormat, targetSamples, width, height, true, 0, 0);
 
 		// Insets over it, in the order they were added.
 		for (auto& slot : m_insets)
@@ -463,29 +736,78 @@ namespace ax
 			if (slot.targets.frameBuffer == nullptr && !create_view(slot.targets, inset_shadow_resolution, "SceneInset")) continue;
 			if (!resize_view(slot.targets, inset.width, inset.height)) continue;
 			ZoneScopedN("SceneRenderer::inset");
-			render_view(encoder, slot.targets, slot.id, inset.camera, inset.shadows, time, nullptr);
-			tonemap_view(encoder, slot.targets, target, targetFormat, targetSamples, width, height, false, inset.x, inset.y, nullptr);
+			render_view(encoder, slot.targets, slot.id, inset.camera, inset.shadows, time);
+			tonemap_view(encoder, slot.targets, target, targetFormat, targetSamples, width, height, false, inset.x, inset.y);
 		}
 		for (auto* layer : m_layers)
 			layer->end_frame();
+		m_timing = {};
 	}
 
-	void SceneRenderer::render_view(wgpu::CommandEncoder& encoder, ViewTargets& view, std::uint32_t viewIndex, const Camera3D& camera,
-		bool shadowsWanted, double time, const wgpu::PassTimestampWrites* sceneTiming)
+	void SceneRenderer::render_view(wgpu::CommandEncoder& encoder, ViewTargets& view, std::uint32_t viewIndex, const Camera3D& viewCamera,
+		bool shadowsWanted, double time)
 	{
 		const auto width{ view.width }, height{ view.height };
 		const float aspect{ static_cast<float>(width) / static_cast<float>(height) };
-		const auto viewProjection{ camera.view_projection(aspect) };
 		const auto& env{ m_environment };
+		const bool taa{ env.temporalAntiAliasing };
+
+		// Temporal anti-aliasing moves the projection by a sub-pixel each frame (Halton 2, 3 over 8 frames).
+		Camera3D camera{ viewCamera };
+		if (taa)
+		{
+			const auto index{ static_cast<std::uint32_t>(view.frameIndex % 8) + 1 };
+			camera.jitter = { (halton(index, 2) - 0.5f) * 2.0f / static_cast<float>(width),
+				(halton(index, 3) - 0.5f) * 2.0f / static_cast<float>(height) };
+		}
+		else
+			camera.jitter = {};
+		Camera3D unjittered{ camera };
+		unjittered.jitter = {};
+		const auto viewProjection{ camera.view_projection(aspect) };
+		const auto unjitteredViewProjection{ unjittered.view_projection(aspect) };
+		if (!view.hasPrevious)
+		{
+			view.previousViewProjection = unjitteredViewProjection;
+			view.previousPosition = camera.position;
+		}
+		const double delta{ view.hasPrevious ? std::clamp(time - view.lastTime, 0.0, 0.25) : 0.0 };
+
 		const auto sun{ glm::normalize(env.sunDirection) };
 		// No sun shadows with the sun below the horizon (or turned off).
 		const bool shadows{ shadowsWanted && env.shadowDistance > 0.0f && env.shadowStrength > 0.0f && sun.y > 0.02f };
 		glm::vec4 splits{}, texels{};
 		const auto cascades{ cascade_matrices(camera, aspect, sun, view.shadowResolution, splits, texels) };
 		splits.w = shadows ? env.shadowStrength : 0.0f;
+
+		// The nearest point lights, camera-relative.
+		std::vector<PointLightGpu> lights{};
+		{
+			std::vector<std::pair<double, const ScenePointLight*>> nearest{};
+			for (const auto& light : m_pointLights)
+			{
+				const auto offset{ light.position - camera.position };
+				nearest.emplace_back(glm::dot(offset, offset), &light);
+			}
+			const auto count{ std::min<std::size_t>(nearest.size(), max_point_lights) };
+			std::partial_sort(nearest.begin(), nearest.begin() + static_cast<std::ptrdiff_t>(count), nearest.end(),
+				[](const auto& a, const auto& b) { return a.first < b.first; });
+			for (std::size_t index{}; index < count; ++index)
+			{
+				const auto& light{ *nearest[index].second };
+				lights.push_back({ .position = { glm::vec3{ light.position - camera.position }, light.radius }, .colour = { light.colour, 0.0f } });
+			}
+			if (!lights.empty())
+				m_queue.WriteBuffer(view.pointLightBuffer, 0, lights.data(), lights.size() * sizeof(PointLightGpu));
+		}
+
+		const glm::dvec3 wrapped{ glm::mod(camera.position, glm::dvec3{ 1024.0 }) };
+		const glm::vec3 moved{ camera.position - view.previousPosition };
 		FrameGpu frameData{
 			.viewProjection = viewProjection,
 			.inverseViewProjection = glm::inverse(viewProjection),
+			.unjitteredViewProjection = unjitteredViewProjection,
+			.previousViewProjection = view.previousViewProjection,
 			.sunDirection = { sun, env.sunDiscSize },
 			.sunColour = { env.sunColour, 0.0f },
 			.skyZenith = { env.skyZenith, 0.0f },
@@ -494,7 +816,12 @@ namespace ax
 			.ambient = { env.ambient, 0.0f },
 			.fog = { env.fogDensity, env.fogHeightFalloff, static_cast<float>(env.fogHeight - camera.position.y), env.lightShafts },
 			.screen = { static_cast<float>(width), static_cast<float>(height), 1.0f / static_cast<float>(width), 1.0f / static_cast<float>(height) },
-			.time = { static_cast<float>(std::fmod(time, 3600.0)), 0.0f, 0.0f, 0.0f },
+			// Noise patterns only change from frame to frame when anti-aliasing averages them out.
+			.time = { static_cast<float>(std::fmod(time, 3600.0)), static_cast<float>(delta), taa ? static_cast<float>(view.frameIndex % 1024) : 0.0f, 0.0f },
+			.camera = { moved, camera.nearPlane },
+			.wrapped = { glm::vec3{ wrapped }, env.cameraInVolume ? 1.0f : 0.0f },
+			.lighting = { env.blockLight, env.darkestSkyLight, env.reflections ? 1.0f : 0.0f, env.reflectionRoughness },
+			.jitter = { camera.jitter, static_cast<float>(lights.size()), 0.0f },
 			.shadowMatrices = {},
 			.shadowSplits = splits,
 			.shadowTexels = texels,
@@ -503,7 +830,8 @@ namespace ax
 		m_queue.WriteBuffer(view.frameBuffer, 0, &frameData, sizeof(frameData));
 
 		const SceneFrame frame{ .view = viewIndex, .camera = camera, .viewProjection = viewProjection, .width = width, .height = height,
-			.frameGroup = view.frameGroup, .shadowFrameGroup = view.shadowFrameGroup, .time = time };
+			.frameGroup = view.frameGroup, .shadowFrameGroup = view.shadowFrameGroup, .sceneInputsGroup = view.sceneInputsGroup,
+			.previousCameraPosition = view.previousPosition, .time = time };
 		for (auto* layer : m_layers)
 			layer->prepare(encoder, frame);
 
@@ -519,6 +847,7 @@ namespace ax
 			wgpu::RenderPassDescriptor passDesc{};
 			passDesc.label = "SceneShadow";
 			passDesc.depthStencilAttachment = &depth;
+			passDesc.timestampWrites = shadows ? timing("GPU ms: 3D shadows") : nullptr;
 			auto pass{ encoder.BeginRenderPass(&passDesc) };
 			if (shadows)
 				for (auto* layer : m_layers)
@@ -527,13 +856,9 @@ namespace ax
 		}
 
 		{
-			ZoneScopedN("SceneRenderer::scene-pass");
-			wgpu::RenderPassColorAttachment colour{};
-			colour.view = view.hdrView;
-			colour.depthSlice = wgpu::kDepthSliceUndefined;
-			colour.loadOp = wgpu::LoadOp::Clear;
-			colour.storeOp = wgpu::StoreOp::Store;
-			colour.clearValue = { 0.0, 0.0, 0.0, 1.0 };
+			ZoneScopedN("SceneRenderer::opaque-pass");
+			const std::array colours{ attachment(view.hdrView, true), attachment(view.surfaceView, true, { 0.5, 0.5, 1.0, 0.0 }),
+				attachment(view.motionView, true, { 0.0, 0.0, 1.0, 0.0 }) };
 			wgpu::RenderPassDepthStencilAttachment depth{};
 			depth.view = view.depthView;
 			depth.depthLoadOp = wgpu::LoadOp::Clear;
@@ -541,16 +866,58 @@ namespace ax
 			depth.depthClearValue = 0.0f;
 			wgpu::RenderPassDescriptor passDesc{};
 			passDesc.label = "Scene3D";
-			passDesc.colorAttachmentCount = 1;
-			passDesc.colorAttachments = &colour;
+			passDesc.colorAttachmentCount = colours.size();
+			passDesc.colorAttachments = colours.data();
 			passDesc.depthStencilAttachment = &depth;
-			passDesc.timestampWrites = sceneTiming;
+			passDesc.timestampWrites = timing("GPU ms: scene 3D");
 			auto pass{ encoder.BeginRenderPass(&passDesc) };
 			for (auto* layer : m_layers)
 				layer->draw_opaque(pass, frame);
 			pass.SetPipeline(m_skyPipeline);
 			pass.SetBindGroup(0, view.frameGroup);
 			pass.Draw(3);
+			pass.End();
+		}
+
+		wgpu::TexelCopyTextureInfo copySource{};
+		copySource.texture = view.hdr;
+		wgpu::TexelCopyTextureInfo copyDestination{};
+		copyDestination.texture = view.sceneColour;
+		const wgpu::Extent3D copySize{ width, height, 1 };
+		if (env.reflections)
+		{
+			ZoneScopedN("SceneRenderer::reflections");
+			encoder.CopyTextureToTexture(&copySource, &copyDestination, &copySize);
+			const auto colour{ attachment(view.hdrView, false) };
+			wgpu::RenderPassDescriptor passDesc{};
+			passDesc.label = "SceneReflections";
+			passDesc.colorAttachmentCount = 1;
+			passDesc.colorAttachments = &colour;
+			passDesc.timestampWrites = timing("GPU ms: 3D reflections");
+			auto pass{ encoder.BeginRenderPass(&passDesc) };
+			pass.SetPipeline(m_reflectPipeline);
+			pass.SetBindGroup(0, view.frameGroup);
+			pass.SetBindGroup(1, view.reflectGroup);
+			pass.SetBindGroup(2, view.sceneInputsGroup);
+			pass.Draw(3);
+			pass.End();
+		}
+
+		{
+			ZoneScopedN("SceneRenderer::translucent-pass");
+			// What translucent surfaces see through and refract.
+			encoder.CopyTextureToTexture(&copySource, &copyDestination, &copySize);
+			const auto colour{ attachment(view.hdrView, false) };
+			wgpu::RenderPassDepthStencilAttachment depth{};
+			depth.view = view.depthView;
+			depth.depthReadOnly = true;
+			wgpu::RenderPassDescriptor passDesc{};
+			passDesc.label = "SceneTranslucent";
+			passDesc.colorAttachmentCount = 1;
+			passDesc.colorAttachments = &colour;
+			passDesc.depthStencilAttachment = &depth;
+			passDesc.timestampWrites = timing("GPU ms: 3D translucent");
+			auto pass{ encoder.BeginRenderPass(&passDesc) };
 			for (auto* layer : m_layers)
 				layer->draw_translucent(pass, frame);
 			pass.End();
@@ -559,15 +926,12 @@ namespace ax
 		if (shadows && env.lightShafts > 0.0f)
 		{
 			ZoneScopedN("SceneRenderer::light-shafts");
-			wgpu::RenderPassColorAttachment colour{};
-			colour.view = view.hdrView;
-			colour.depthSlice = wgpu::kDepthSliceUndefined;
-			colour.loadOp = wgpu::LoadOp::Load;
-			colour.storeOp = wgpu::StoreOp::Store;
+			const auto colour{ attachment(view.hdrView, false) };
 			wgpu::RenderPassDescriptor passDesc{};
 			passDesc.label = "SceneLightShafts";
 			passDesc.colorAttachmentCount = 1;
 			passDesc.colorAttachments = &colour;
+			passDesc.timestampWrites = timing("GPU ms: 3D light shafts");
 			auto pass{ encoder.BeginRenderPass(&passDesc) };
 			pass.SetPipeline(m_volumePipeline);
 			pass.SetBindGroup(0, view.frameGroup);
@@ -575,40 +939,128 @@ namespace ax
 			pass.Draw(3);
 			pass.End();
 		}
+
+		post_process(encoder, view, delta);
+
+		view.previousViewProjection = unjitteredViewProjection;
+		view.previousPosition = camera.position;
+		view.hasPrevious = true;
+		view.lastTime = time;
+		++view.frameIndex;
+	}
+
+	void SceneRenderer::post_process(wgpu::CommandEncoder& encoder, ViewTargets& view, double delta)
+	{
+		ZoneScopedN("SceneRenderer::post-process");
+		const auto& env{ m_environment };
+		const auto& tonemap{ env.tonemap };
+		view.output = 0;
+
+		if (env.temporalAntiAliasing)
+		{
+			const auto index{ view.historyIndex };
+			const TaaGpu data{ .width = static_cast<float>(view.width), .height = static_cast<float>(view.height),
+				.history = view.historyValid ? 1.0f : 0.0f, .blend = s_taa_blend };
+			m_queue.WriteBuffer(view.taaBuffer, 0, &data, sizeof(data));
+			const auto colour{ attachment(view.historyViews[index], true) };
+			wgpu::RenderPassDescriptor passDesc{};
+			passDesc.label = "SceneTaa";
+			passDesc.colorAttachmentCount = 1;
+			passDesc.colorAttachments = &colour;
+			passDesc.timestampWrites = timing("GPU ms: 3D anti-aliasing");
+			auto pass{ encoder.BeginRenderPass(&passDesc) };
+			pass.SetPipeline(m_taaPipeline);
+			pass.SetBindGroup(0, view.taaGroups[index]);
+			pass.Draw(3);
+			pass.End();
+			view.output = 1 + index;
+			view.historyIndex = 1 - index;
+			view.historyValid = true;
+		}
+		else
+			view.historyValid = false;
+
+		{
+			const ExposureSettingsGpu settings{ .minLog = s_histogram_min_log, .logRange = s_histogram_log_range,
+				.key = std::max(tonemap.exposureKey, 1e-4f), .minExposure = std::exp2(tonemap.autoExposureMin),
+				.maxExposure = std::exp2(std::max(tonemap.autoExposureMax, tonemap.autoExposureMin)), .brighten = tonemap.adaptBrighten,
+				.darken = tonemap.adaptDarken, .delta = static_cast<float>(delta), .enabled = tonemap.autoExposure ? 1.0f : 0.0f, .pad = {} };
+			m_queue.WriteBuffer(view.exposureSettings, 0, &settings, sizeof(settings));
+			encoder.ClearBuffer(view.histogram);
+			wgpu::ComputePassDescriptor passDesc{};
+			passDesc.label = "SceneExposure";
+			passDesc.timestampWrites = timing("GPU ms: 3D exposure");
+			auto pass{ encoder.BeginComputePass(&passDesc) };
+			pass.SetBindGroup(0, view.exposureGroups[view.output]);
+			if (tonemap.autoExposure)
+			{
+				pass.SetPipeline(m_histogramPipeline);
+				pass.DispatchWorkgroups((view.width / 2 + 15) / 16, (view.height / 2 + 15) / 16);
+			}
+			pass.SetPipeline(m_averagePipeline);
+			pass.DispatchWorkgroups(1);
+			pass.End();
+		}
+
+		if (tonemap.bloom && tonemap.bloomStrength > 0.0f && !view.bloomViews.empty())
+		{
+			ZoneScopedN("SceneRenderer::bloom");
+			const auto levels{ view.bloomViews.size() };
+			const auto run{ [&](const wgpu::TextureView& target, bool clear, const wgpu::RenderPipeline& pipeline, const wgpu::BindGroup& group,
+				const char* category)
+			{
+				const auto colour{ attachment(target, clear) };
+				wgpu::RenderPassDescriptor passDesc{};
+				passDesc.label = "SceneBloom";
+				passDesc.colorAttachmentCount = 1;
+				passDesc.colorAttachments = &colour;
+				passDesc.timestampWrites = timing(category);
+				auto pass{ encoder.BeginRenderPass(&passDesc) };
+				pass.SetPipeline(pipeline);
+				pass.SetBindGroup(0, group);
+				pass.Draw(3);
+				pass.End();
+			} };
+			run(view.bloomViews[0], true, m_bloomFirstPipeline, view.bloomFirstGroups[view.output], "GPU ms: 3D bloom");
+			for (std::size_t level{ 1 }; level < levels; ++level)
+				run(view.bloomViews[level], true, m_bloomDownPipeline, view.bloomDownGroups[level - 1], "GPU ms: 3D bloom");
+			for (std::size_t level{ levels - 1 }; level > 0; --level)
+				run(view.bloomViews[level - 1], false, m_bloomUpPipeline, view.bloomUpGroups[level - 1], "GPU ms: 3D bloom");
+		}
 	}
 
 	void SceneRenderer::tonemap_view(wgpu::CommandEncoder& encoder, ViewTargets& view, const wgpu::TextureView& target,
 		wgpu::TextureFormat targetFormat, std::uint32_t targetSamples, std::uint32_t targetWidth, std::uint32_t targetHeight, bool whole,
-		std::int32_t x, std::int32_t y, const wgpu::PassTimestampWrites* timing)
+		std::int32_t x, std::int32_t y)
 	{
 		ZoneScopedN("SceneRenderer::tonemap-pass");
-		const auto& env{ m_environment };
+		const auto& tonemap{ m_environment.tonemap };
+		const bool bloom{ tonemap.bloom && tonemap.bloomStrength > 0.0f && !view.bloomViews.empty() };
 		const TonemapGpu tonemapData{
-			.op = static_cast<std::uint32_t>(env.tonemap.op),
+			.op = static_cast<std::uint32_t>(tonemap.op),
 			.encodeSrgb = is_srgb(targetFormat) ? 0u : 1u,
-			.exposure = std::exp2(env.tonemap.exposure),
-			.white = std::max(env.tonemap.white, 0.01f),
-			.contrast = env.tonemap.contrast,
-			.saturation = env.tonemap.saturation,
+			.exposure = std::exp2(tonemap.exposure),
+			.white = std::max(tonemap.white, 0.01f),
+			.contrast = tonemap.contrast,
+			.saturation = tonemap.saturation,
 			.offsetX = static_cast<float>(x),
 			.offsetY = static_cast<float>(y),
+			.width = static_cast<float>(view.width),
+			.height = static_cast<float>(view.height),
+			.bloom = bloom ? std::clamp(tonemap.bloomStrength, 0.0f, 1.0f) : 0.0f,
+			.bloomLevels = static_cast<float>(std::max<std::size_t>(view.bloomViews.size(), 1)),
 		};
 		m_queue.WriteBuffer(view.tonemapBuffer, 0, &tonemapData, sizeof(tonemapData));
 
-		wgpu::RenderPassColorAttachment colour{};
-		colour.view = target;
-		colour.depthSlice = wgpu::kDepthSliceUndefined;
-		colour.loadOp = whole ? wgpu::LoadOp::Clear : wgpu::LoadOp::Load;
-		colour.storeOp = wgpu::StoreOp::Store;
-		colour.clearValue = { 0.0, 0.0, 0.0, 1.0 };
+		const auto colour{ attachment(target, whole) };
 		wgpu::RenderPassDescriptor passDesc{};
 		passDesc.label = whole ? "SceneTonemap" : "SceneInsetTonemap";
 		passDesc.colorAttachmentCount = 1;
 		passDesc.colorAttachments = &colour;
-		passDesc.timestampWrites = timing;
+		passDesc.timestampWrites = whole ? timing("GPU ms: tonemap") : nullptr;
 		auto pass{ encoder.BeginRenderPass(&passDesc) };
 		pass.SetPipeline(tonemap_pipeline(targetFormat, targetSamples));
-		pass.SetBindGroup(0, view.tonemapGroup);
+		pass.SetBindGroup(0, view.tonemapGroups[view.output]);
 		if (!whole)
 		{
 			// A full-target triangle cut to the inset's rectangle (within the target); the shader reads the inset's own

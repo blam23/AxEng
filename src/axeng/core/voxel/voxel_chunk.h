@@ -45,6 +45,8 @@ namespace ax::voxel
 		// True when every voxel holds the same block (a one-entry palette after compact()).
 		bool uniform() const noexcept { return m_bits == 0; }
 		bool empty() const noexcept { return m_bits == 0 && m_palette[0] == empty_block; }
+		// The blocks the chunk may hold: every block it holds is here (entries no voxel uses remain until compact()).
+		std::span<const BlockId> palette() const noexcept { return m_palette; }
 		// The number of voxels that are not empty.
 		std::int32_t solid_count() const noexcept { return m_solidCount; }
 

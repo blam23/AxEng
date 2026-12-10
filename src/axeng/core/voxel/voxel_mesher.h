@@ -64,12 +64,38 @@ namespace ax::voxel
 	};
 	static_assert(sizeof(VoxelQuad) == 8);
 
+	// Light at a voxel, for meshing with light: block light (red, green, blue) and sky light, 4 bits each (0..15), red
+	// lowest. The application computes it (a flood fill, say); the mesher only averages it round each face corner.
+	using VoxelLight = std::uint16_t;
+	constexpr VoxelLight voxel_light(int red, int green, int blue, int sky) noexcept
+	{
+		return static_cast<VoxelLight>((red & 15) | (green & 15) << 4 | (blue & 15) << 8 | (sky & 15) << 12);
+	}
+	// No block light, open sky: what meshes without light are drawn with.
+	constexpr VoxelLight open_sky_light{ voxel_light(0, 0, 0, 15) };
+
+	// A quad's light at its four corners (corner order as VoxelQuad's ambient occlusion): corners 0 and 1 in lo (low half
+	// first), 2 and 3 in hi.
+	struct VoxelQuadLight
+	{
+		std::uint32_t lo{}, hi{};
+		VoxelLight corner(int index) const noexcept
+		{
+			const auto word{ index < 2 ? lo : hi };
+			return static_cast<VoxelLight>(index % 2 == 0 ? word & 0xFFFF : word >> 16);
+		}
+		bool operator==(const VoxelQuadLight&) const noexcept = default;
+	};
+	static_assert(sizeof(VoxelQuadLight) == 8);
+
 	// The chunk's blocks with a one-voxel border from its neighbours: (chunk_size + 2)^3, x fastest, then z, then y,
 	// with (0, 0, 0) at the chunk's (-1, -1, -1).
 	constexpr int padded_size{ chunk_size + 2 };
 	constexpr int padded_volume{ padded_size * padded_size * padded_size };
 	constexpr int padded_index(int x, int y, int z) noexcept { return ((y + 1) * padded_size + (z + 1)) * padded_size + (x + 1); }
 	using PaddedBlocks = std::array<BlockId, padded_volume>;
+	// Light for the same voxels (padded_index).
+	using PaddedLight = std::array<VoxelLight, padded_volume>;
 
 	// Fills `out` from a chunk and its 26 neighbours, indexed (dx + 1) + (dz + 1) * 3 + (dy + 1) * 9 for offsets in
 	// [-1, 1] (13 is the chunk itself). A missing neighbour (null) reads as `missing`.
@@ -79,11 +105,17 @@ namespace ax::voxel
 	{
 		std::vector<VoxelQuad> opaque{};
 		std::vector<VoxelQuad> translucent{};
-		void clear() { opaque.clear(); translucent.clear(); }
+		// Each quad's light, when meshed with light (the same length as the quads); empty otherwise.
+		std::vector<VoxelQuadLight> opaqueLight{};
+		std::vector<VoxelQuadLight> translucentLight{};
+		void clear() { opaque.clear(); translucent.clear(); opaqueLight.clear(); translucentLight.clear(); }
 		bool empty() const noexcept { return opaque.empty() && translucent.empty(); }
+		bool lit() const noexcept { return !opaqueLight.empty() || !translucentLight.empty(); }
 	};
 
-	// Meshes the chunk in `blocks`. Blocks beyond `appearance` are treated as invisible. Deterministic: the same input
-	// always gives the same quads in the same order.
-	void mesh_chunk(const PaddedBlocks& blocks, std::span<const BlockAppearance> appearance, VoxelMesh& out);
+	// Meshes the chunk in `blocks`. Blocks beyond `appearance` are treated as invisible. With `light`, each face corner
+	// gets the average light of the voxels round it in the layer the face looks into (smooth lighting), and faces only
+	// merge where their light matches. Deterministic: the same input always gives the same quads in the same order.
+	void mesh_chunk(const PaddedBlocks& blocks, std::span<const BlockAppearance> appearance, VoxelMesh& out,
+		const PaddedLight* light = nullptr);
 }

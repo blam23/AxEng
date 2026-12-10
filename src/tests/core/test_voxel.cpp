@@ -275,3 +275,63 @@ TEST(VoxelMesher, Deterministic)
 	hash = ax::fixed::fnv(hash, a.translucent.data(), a.translucent.size() * sizeof(VoxelQuad));
 	EXPECT_NE(hash, ax::fixed::fnv_basis);
 }
+
+TEST(VoxelMesher, LightIsAveragedRoundEachCorner)
+{
+	VoxelChunk chunk{};
+	chunk.set(4, 5, 6, 1);
+	std::array<const VoxelChunk*, 27> chunks{};
+	chunks[13] = &chunk;
+	auto padded{ std::make_unique<PaddedBlocks>() };
+	gather_padded(chunks, *padded);
+	const auto look{ appearances() };
+	// Open sky everywhere, and a red light in the voxel just above the block.
+	auto light{ std::make_unique<PaddedLight>() };
+	light->fill(open_sky_light);
+	(*light)[static_cast<std::size_t>(padded_index(4, 6, 6))] = voxel_light(15, 0, 0, 15);
+	VoxelMesh mesh{};
+	mesh_chunk(*padded, look, mesh, light.get());
+	ASSERT_EQ(mesh.opaque.size(), 6u);
+	ASSERT_EQ(mesh.opaqueLight.size(), 6u);
+	EXPECT_TRUE(mesh.lit());
+	for (std::size_t index{}; index < mesh.opaque.size(); ++index)
+	{
+		const auto& quad{ mesh.opaque[index] };
+		const auto& quadLight{ mesh.opaqueLight[index] };
+		for (int corner{}; corner < 4; ++corner)
+		{
+			const auto value{ quadLight.corner(corner) };
+			// Sky everywhere; the top face's corners each average the lit voxel with three dark ones (15 / 4, rounded).
+			EXPECT_EQ(value >> 12, 15);
+			EXPECT_EQ(value & 15, quad.face() == Face::PosY ? 4 : 0);
+		}
+	}
+
+	// Without light there is none in the mesh.
+	VoxelMesh unlit{};
+	mesh_chunk(*padded, look, unlit);
+	EXPECT_FALSE(unlit.lit());
+	EXPECT_EQ(unlit.opaque, mesh.opaque);
+}
+
+TEST(VoxelMesher, FacesOnlyMergeWhereTheirLightMatches)
+{
+	const VoxelChunk chunk{ 1 };
+	std::array<const VoxelChunk*, 27> chunks{};
+	chunks[13] = &chunk;
+	auto padded{ std::make_unique<PaddedBlocks>() };
+	gather_padded(chunks, *padded);
+	const auto look{ appearances() };
+	auto light{ std::make_unique<PaddedLight>() };
+	light->fill(open_sky_light);
+	VoxelMesh even{};
+	mesh_chunk(*padded, look, even, light.get());
+	// Uniform light merges as before: one quad a side.
+	EXPECT_EQ(even.opaque.size(), 6u);
+	// A light above the middle of the top splits the top face round it.
+	(*light)[static_cast<std::size_t>(padded_index(16, chunk_size, 16))] = voxel_light(0, 0, 12, 15);
+	VoxelMesh split{};
+	mesh_chunk(*padded, look, split, light.get());
+	EXPECT_GT(split.opaque.size(), 6u);
+	EXPECT_EQ(split.opaque.size(), split.opaqueLight.size());
+}

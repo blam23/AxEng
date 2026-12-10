@@ -1,8 +1,9 @@
 #pragma once
 
 // Renders a 3D scene into high dynamic range targets and tone maps it into the window's frame. Layers (such as the
-// voxel renderer) draw into the scene's pass; the renderer adds the sky and distance fog and resolves exposure and
-// tone mapping. Hook it to Window::get_scene_underlay_event_handler(). See docs/3d.md.
+// voxel renderer) draw into the scene's passes; the renderer adds the sky, distance fog, screen-space reflections,
+// light shafts, temporal anti-aliasing, automatic exposure and bloom, and resolves tone mapping. Hook it to
+// Window::get_scene_underlay_event_handler(). See docs/3d.md.
 
 #include "axeng/core/render3d/camera3d.h"
 #include "axeng/debug/gpu_memory.h"
@@ -12,6 +13,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -35,12 +37,27 @@ namespace ax
 	struct TonemapSettings
 	{
 		TonemapOperator op{ TonemapOperator::AgX };
-		// Scene colour is multiplied by 2^exposure (stops) before the curve.
+		// Scene colour is multiplied by 2^exposure (stops) before the curve (on top of the automatic exposure).
 		float exposure{ 0.0f };
 		// The scene value that maps to white (Reinhard, Uncharted 2).
 		float white{ 11.2f };
 		float contrast{ 1.0f };
 		float saturation{ 1.12f };
+
+		// Automatic exposure: the frame's average luminance (from a histogram, leaving out the darkest and brightest
+		// pixels) is brought towards `exposureKey`, within autoExposureMin..autoExposureMax stops, easing at
+		// adaptBrighten / adaptDarken per second (eye adaptation). The limits keep a dark scene dark (night stays night).
+		bool autoExposure{ true };
+		float exposureKey{ 0.5f };
+		float autoExposureMin{ -2.0f };
+		float autoExposureMax{ 2.0f };
+		float adaptBrighten{ 1.2f };
+		float adaptDarken{ 2.5f };
+
+		// Bloom: light spreads round bright things, in proportion to their energy (no threshold). `bloomStrength` is
+		// the share of the blurred image mixed in.
+		bool bloom{ true };
+		float bloomStrength{ 0.05f };
 	};
 
 	// Lighting and atmosphere for the frame. Colours are linear and may exceed 1 (radiance).
@@ -51,7 +68,7 @@ namespace ax
 		glm::vec3 skyZenith{ 0.16f, 0.34f, 0.85f };
 		glm::vec3 skyHorizon{ 0.55f, 0.7f, 0.92f };
 		glm::vec3 groundColour{ 0.3f, 0.28f, 0.25f };
-		// Light from the sky on surfaces, scaled by their ambient occlusion.
+		// Light from the sky on surfaces, scaled by their ambient occlusion and sky light.
 		glm::vec3 ambient{ 0.22f, 0.27f, 0.37f };
 		// Exponential distance fog towards the sky colour in the view direction.
 		float fogDensity{ 0.00035f };
@@ -64,7 +81,26 @@ namespace ax
 		float shadowStrength{ 1.0f };
 		// Light shafts through the air (scattering in the shadowed fog), 0 for none.
 		float lightShafts{ 1.0f };
+		// Voxel light (see VoxelRenderer): radiance of full block light, and the least of the sky's light that reaches
+		// places the sky cannot see (so caves are dark but not black).
+		float blockLight{ 2.2f };
+		float darkestSkyLight{ 0.015f };
+		// Screen-space reflections, on surfaces smoother than `reflectionRoughness`.
+		bool reflections{ true };
+		float reflectionRoughness{ 0.6f };
+		// Temporal anti-aliasing: the projection is jittered and frames are blended with the reprojected history.
+		bool temporalAntiAliasing{ true };
+		// The camera is inside a translucent body (under water): its surfaces are seen from within.
+		bool cameraInVolume{ false };
 		TonemapSettings tonemap{};
+	};
+
+	// A light at a point (no shadows), for a few small moving lights; set per frame with SceneRenderer::point_lights().
+	struct ScenePointLight
+	{
+		glm::dvec3 position{};
+		glm::vec3 colour{};	// radiance at one block's distance
+		float radius{ 16.0f };	// no light beyond this
 	};
 
 	// One cascade of the sun's shadow map: what a layer draws into it, camera-relative like the scene.
@@ -80,14 +116,19 @@ namespace ax
 		// 0 for the main view, an inset's id for an inset. Layers that keep per-frame GPU data (written with
 		// Queue::WriteBuffer, which lands before any of the frame's passes run) keep one set per view.
 		std::uint32_t view;
+		// The view's camera, with this frame's jitter (temporal anti-aliasing) in its projection.
 		const Camera3D& camera;
 		glm::mat4 viewProjection;
 		std::uint32_t width, height;
 		// Group 0 of every scene pipeline: the frame uniforms (struct Frame in scene_common.wgsl).
 		const wgpu::BindGroup& frameGroup;
 		// Group 0 in shadow passes (SceneRenderer::shadow_frame_layout): the frame uniforms without the shadow map, which
-		// is being drawn.
+		// is being drawn. Compute pipelines use it too.
 		const wgpu::BindGroup& shadowFrameGroup;
+		// Group 2 of translucent pipelines (SceneRenderer::scene_inputs_layout): the opaque scene's colour and depth.
+		const wgpu::BindGroup& sceneInputsGroup;
+		// Where this view's camera was last frame (for motion vectors): its position now if there was no last frame.
+		glm::dvec3 previousCameraPosition;
 		double time;
 	};
 
@@ -99,9 +140,10 @@ namespace ax
 		virtual void prepare(wgpu::CommandEncoder&, const SceneFrame&) {}
 		// In each shadow cascade's depth-only pass (shadow_format, Less, cleared to 1): what casts shadows.
 		virtual void draw_shadow(wgpu::RenderPassEncoder&, const SceneFrame&, const ShadowCascade&) {}
-		// In the scene pass, before the sky: opaque geometry writing depth.
+		// In the opaque pass: geometry writing depth and SceneRenderer::opaque_targets() (struct SceneSurface).
 		virtual void draw_opaque(wgpu::RenderPassEncoder&, const SceneFrame&) {}
-		// In the scene pass, after the sky: blended geometry, depth tested but not written.
+		// In the translucent pass, after the opaque scene, its reflections and sky are drawn and copied: blended geometry
+		// into hdr_format, depth tested against the opaque depth (read only), which it may also sample (group 2).
 		virtual void draw_translucent(wgpu::RenderPassEncoder&, const SceneFrame&) {}
 		// After every view of the frame is drawn.
 		virtual void end_frame() {}
@@ -129,11 +171,14 @@ namespace ax
 	{
 	public:
 		static constexpr wgpu::TextureFormat hdr_format{ wgpu::TextureFormat::RGBA16Float };
+		static constexpr wgpu::TextureFormat surface_format{ wgpu::TextureFormat::RGBA16Float };
+		static constexpr wgpu::TextureFormat motion_format{ wgpu::TextureFormat::RGBA16Float };
 		static constexpr wgpu::TextureFormat depth_format{ wgpu::TextureFormat::Depth32Float };
 		static constexpr wgpu::TextureFormat shadow_format{ wgpu::TextureFormat::Depth32Float };
 		static constexpr std::uint32_t shadow_cascades{ 3 };
 		static constexpr std::uint32_t shadow_resolution{ 2048 };
 		static constexpr std::uint32_t inset_shadow_resolution{ 1024 };
+		static constexpr std::uint32_t max_point_lights{ 64 };
 
 		bool init(const wgpu::Device&, const wgpu::Queue&);
 		void shutdown();
@@ -146,23 +191,33 @@ namespace ax
 		const Camera3D& camera() const noexcept { return m_camera; }
 		SceneEnvironment& environment() noexcept { return m_environment; }
 		const SceneEnvironment& environment() const noexcept { return m_environment; }
+		// This frame's point lights (the nearest max_point_lights to each view are used); the caller refills them.
+		std::vector<ScenePointLight>& point_lights() noexcept { return m_pointLights; }
 
 		// For layers: the frame group's layout, and WGSL to put before their own source (struct Frame, its binding at
-		// group 0, fog and lighting helpers).
+		// group 0, struct SceneSurface, fog and lighting helpers).
 		const wgpu::BindGroupLayout& frame_layout() const noexcept { return m_frameLayout; }
-		// Group 0 for shadow-pass pipelines: binding 0 (the frame uniforms) only.
+		// Group 0 for shadow-pass and compute pipelines: binding 0 (the frame uniforms) only.
 		const wgpu::BindGroupLayout& shadow_frame_layout() const noexcept { return m_shadowFrameLayout; }
+		// Group 2 for translucent pipelines: the opaque scene's colour, its depth and a linear sampler.
+		const wgpu::BindGroupLayout& scene_inputs_layout() const noexcept { return m_sceneInputsLayout; }
 		static std::string_view common_shader_source() noexcept;
+		// WGSL declaring group 2 (sceneColour, sceneDepth, sceneSampler) and reading it (screen_of, scene_position,
+		// scene_colour, trace_reflection); put after common_shader_source() in translucent shaders.
+		static std::string_view scene_inputs_shader_source() noexcept;
+		// The colour targets opaque pipelines write (struct SceneSurface's locations), none blended.
+		static std::array<wgpu::ColorTargetState, 3> opaque_targets() noexcept;
 		const wgpu::Device& device() const noexcept { return m_device; }
 		const wgpu::Queue& queue() const noexcept { return m_queue; }
 
-		// Renders the scene and writes it, tone mapped, into `target`, which it covers completely.
+		// Renders the scene and writes it, tone mapped, into `target`, which it covers completely. `timing`, if given,
+		// is asked for each pass's timestamp writes (by category) just before the pass begins.
+		using PassTiming = std::function<const wgpu::PassTimestampWrites*(const char* category)>;
 		void encode(wgpu::CommandEncoder&, const wgpu::TextureView& target, wgpu::TextureFormat targetFormat,
-			std::uint32_t targetSamples, std::uint32_t width, std::uint32_t height, double time,
-			const wgpu::PassTimestampWrites* sceneTiming = nullptr, const wgpu::PassTimestampWrites* tonemapTiming = nullptr);
+			std::uint32_t targetSamples, std::uint32_t width, std::uint32_t height, double time, const PassTiming& timing = {});
 		void encode(const WindowSceneUnderlayEvent&, double time);
 
-		// The HDR colour of the last frame (for tests and debugging).
+		// The HDR colour of the last frame before anti-aliasing and tone mapping (for tests and debugging).
 		const wgpu::Texture& hdr_texture() const noexcept { return m_main.hdr; }
 
 		// Insets (picture in picture); ids start at 1 and are not reused. inset() is null for an unknown id.
@@ -172,20 +227,43 @@ namespace ax
 		std::size_t inset_count() const noexcept { return m_insets.size(); }
 
 	private:
-		// What one view renders with: its uniforms, shadow map and targets.
+		// The images a view's post-processing may start from: the scene's HDR colour, or either history image.
+		static constexpr std::size_t s_sources{ 3 };
+		// What one view renders with: its uniforms, shadow map, targets and the state carried between its frames.
 		struct ViewTargets
 		{
-			gpu::TrackedBuffer frameBuffer{};
+			gpu::TrackedBuffer frameBuffer{}, pointLightBuffer{};
 			wgpu::BindGroup frameGroup{}, shadowFrameGroup{};
 			gpu::TrackedTexture shadowMap{};
 			std::vector<wgpu::TextureView> shadowLayers{};
 			wgpu::TextureView shadowView{};
 			std::uint32_t shadowResolution{};
-			gpu::TrackedBuffer tonemapBuffer{};
-			wgpu::BindGroup tonemapGroup{}, volumeGroup{};
-			gpu::TrackedTexture hdr{}, depth{};
-			wgpu::TextureView hdrView{}, depthView{};
+			gpu::TrackedBuffer tonemapBuffer{}, taaBuffer{};
+			gpu::TrackedBuffer histogram{}, exposure{}, exposureSettings{};
+
+			gpu::TrackedTexture hdr{}, depth{}, surface{}, motion{}, sceneColour{};
+			wgpu::TextureView hdrView{}, depthView{}, surfaceView{}, motionView{}, sceneColourView{};
+			std::array<gpu::TrackedTexture, 2> history{};
+			std::array<wgpu::TextureView, 2> historyViews{};
+			std::vector<gpu::TrackedTexture> bloom{};
+			std::vector<wgpu::TextureView> bloomViews{};
+			wgpu::BindGroup volumeGroup{}, sceneInputsGroup{}, reflectGroup{};
+			std::array<wgpu::BindGroup, 2> taaGroups{};
+			std::vector<wgpu::BindGroup> bloomDownGroups{}, bloomUpGroups{};
+			// Indexed by source (0 the HDR colour, 1 and 2 the history images).
+			std::array<wgpu::BindGroup, s_sources> tonemapGroups{}, exposureGroups{}, bloomFirstGroups{};
 			std::uint32_t width{}, height{};
+
+			// Carried between frames.
+			glm::mat4 previousViewProjection{ 1.0f };
+			glm::dvec3 previousPosition{};
+			bool hasPrevious{ false };
+			bool historyValid{ false };
+			std::uint32_t historyIndex{};
+			std::uint64_t frameIndex{};
+			double lastTime{};
+			// Which source the post-processing of the last render_view ended on.
+			std::size_t output{};
 		};
 		struct InsetSlot
 		{
@@ -196,13 +274,12 @@ namespace ax
 
 		bool create_view(ViewTargets&, std::uint32_t shadowResolution, const char* label);
 		bool resize_view(ViewTargets&, std::uint32_t width, std::uint32_t height);
-		// Renders a view's scene into its HDR target.
-		void render_view(wgpu::CommandEncoder&, ViewTargets&, std::uint32_t view, const Camera3D&, bool shadowsWanted, double time,
-			const wgpu::PassTimestampWrites* sceneTiming);
+		// Renders a view's scene into its HDR target and post-processes it (anti-aliasing, exposure, bloom).
+		void render_view(wgpu::CommandEncoder&, ViewTargets&, std::uint32_t view, const Camera3D&, bool shadowsWanted, double time);
+		void post_process(wgpu::CommandEncoder&, ViewTargets&, double delta);
 		// Tone maps a view into `target`: all of it (cleared first), or into the rectangle at x, y (kept to the target).
 		void tonemap_view(wgpu::CommandEncoder&, ViewTargets&, const wgpu::TextureView& target, wgpu::TextureFormat, std::uint32_t samples,
-			std::uint32_t targetWidth, std::uint32_t targetHeight, bool whole, std::int32_t x, std::int32_t y,
-			const wgpu::PassTimestampWrites* timing);
+			std::uint32_t targetWidth, std::uint32_t targetHeight, bool whole, std::int32_t x, std::int32_t y);
 		struct TonemapPipeline
 		{
 			wgpu::TextureFormat format;
@@ -211,25 +288,41 @@ namespace ax
 		};
 
 		const wgpu::RenderPipeline& tonemap_pipeline(wgpu::TextureFormat, std::uint32_t samples);
+		const wgpu::PassTimestampWrites* timing(const char* category) const;
+		const wgpu::TextureView& source_view(const ViewTargets&, std::size_t source) const;
 
 		wgpu::Device m_device{};
 		wgpu::Queue m_queue{};
 		Camera3D m_camera{};
 		SceneEnvironment m_environment{};
 		std::vector<SceneLayer*> m_layers{};
+		std::vector<ScenePointLight> m_pointLights{};
+		PassTiming m_timing{};
 
-		wgpu::BindGroupLayout m_frameLayout{}, m_shadowFrameLayout{};
+		wgpu::BindGroupLayout m_frameLayout{}, m_shadowFrameLayout{}, m_sceneInputsLayout{};
 		wgpu::RenderPipeline m_skyPipeline{};
 		// Light shafts: a full-screen pass over the scene's depth, adding scattered sunlight.
 		wgpu::BindGroupLayout m_volumeLayout{};
 		wgpu::RenderPipeline m_volumePipeline{};
+		// Screen-space reflections on opaque surfaces.
+		wgpu::BindGroupLayout m_reflectLayout{};
+		wgpu::RenderPipeline m_reflectPipeline{};
+		// Temporal anti-aliasing.
+		wgpu::BindGroupLayout m_taaLayout{};
+		wgpu::RenderPipeline m_taaPipeline{};
+		// Bloom: downsampling (the first step with its own filter) and upsampling.
+		wgpu::BindGroupLayout m_bloomLayout{};
+		wgpu::RenderPipeline m_bloomFirstPipeline{}, m_bloomDownPipeline{}, m_bloomUpPipeline{};
+		// Automatic exposure.
+		wgpu::BindGroupLayout m_exposureLayout{};
+		wgpu::ComputePipeline m_histogramPipeline{}, m_averagePipeline{};
 
 		wgpu::BindGroupLayout m_tonemapLayout{};
 		wgpu::PipelineLayout m_tonemapPipelineLayout{};
 		wgpu::ShaderModule m_tonemapShader{};
 		std::vector<TonemapPipeline> m_tonemapPipelines{};
 
-		wgpu::Sampler m_shadowSampler{};
+		wgpu::Sampler m_shadowSampler{}, m_linearSampler{};
 		std::array<glm::mat4, shadow_cascades> cascade_matrices(const Camera3D&, float aspect, const glm::vec3& sun, std::uint32_t resolution,
 			glm::vec4& splits, glm::vec4& texels) const;
 

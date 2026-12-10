@@ -1,0 +1,46 @@
+// Screen-space reflections on opaque surfaces: for each pixel whose surface reflects (SceneSurface::surface.w), a ray is
+// marched through the scene's depth; where it hits, the hit's colour replaces the sky the surface's own shader
+// reflected. Added over the scene in HDR. Follows scene_common.wgsl and scene_inputs.wgsl.
+
+@group(1) @binding(0) var surfaceTexture: texture_2d<f32>;
+@group(1) @binding(1) var motionTexture: texture_2d<f32>;
+
+struct ReflectOut
+{
+	@builtin(position) position: vec4f,
+	@location(0) uv: vec2f,
+};
+
+@vertex
+fn vs_reflect(@builtin(vertex_index) index: u32) -> ReflectOut
+{
+	let uv = vec2f(f32((index << 1u) & 2u), f32(index & 2u));
+	var out: ReflectOut;
+	out.position = vec4f(uv * 2.0 - 1.0, 0.0, 1.0);
+	out.uv = vec2f(uv.x, 1.0 - uv.y);
+	return out;
+}
+
+@fragment
+fn fs_reflect(in: ReflectOut) -> @location(0) vec4f
+{
+	let texel = vec2i(in.position.xy);
+	let surface = textureLoad(surfaceTexture, texel, 0);
+	let weight = surface.w;
+	let roughness = surface.z;
+	let cutoff = frame.lighting.w;
+	if (weight < 0.01 || roughness >= cutoff) { return vec4f(0.0); }
+	let uv = in.position.xy * frame.screen.zw;
+	let position = scene_position(uv);
+	let n = decode_normal(surface.xy);
+	let view = normalize(position);
+	if (dot(n, -view) <= 0.0) { return vec4f(0.0); }
+	let direction = reflect(view, n);
+	let hit = trace_reflection(position + n * 0.02, direction, pixel_noise(in.position.xy));
+	if (hit.a <= 0.0) { return vec4f(0.0); }
+	// What the surface's shader already reflected: the sky, dimmed by its sky light.
+	let sky = sky_colour(direction) * sky_light_factor(textureLoad(motionTexture, texel, 0).z);
+	let sharpness = 1.0 - smoothstep(cutoff * 0.5, cutoff, roughness);
+	let amount = weight * hit.a * sharpness * fog_transmittance(position);
+	return vec4f((hit.rgb - sky) * amount, 0.0);
+}

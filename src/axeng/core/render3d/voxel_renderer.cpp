@@ -6,26 +6,75 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
+#include <cstring>
 
 namespace
 {
 	constexpr unsigned char s_voxel_shader[] = {
 #embed "voxel_render.wgsl"
 	};
+	constexpr unsigned char s_section_shader[] = {
+#embed "voxel_section.wgsl"
+	};
+	constexpr unsigned char s_cull_shader[] = {
+#embed "voxel_cull.wgsl"
+	};
 
-	// struct Section in voxel_render.wgsl.
+	std::string_view text(const unsigned char* data, std::size_t size)
+	{
+		return { reinterpret_cast<const char*>(data), size };
+	}
+
+	// struct Section in voxel_section.wgsl.
 	struct SectionGpu
 	{
 		glm::mat4 model;
+		glm::mat4 previousModel;
+		glm::vec4 boundsMin;
+		glm::vec4 boundsMax;
 		std::uint32_t quadOffset;
-		std::uint32_t pad[3];
+		std::uint32_t opaque;
+		std::uint32_t translucent;
+		std::uint32_t flags;
 	};
-	static_assert(sizeof(SectionGpu) == 80);
+	static_assert(sizeof(SectionGpu) == 176);
+
+	// struct Material in voxel_render.wgsl.
+	struct MaterialGpu
+	{
+		glm::vec4 surface;
+		glm::vec4 clear;
+		glm::vec4 absorption;
+		glm::vec4 scatter;
+	};
+	static_assert(sizeof(MaterialGpu) == 64);
+
+	// struct Cull in voxel_cull.wgsl.
+	struct CullGpu
+	{
+		std::uint32_t count;
+		std::uint32_t stride;
+		std::uint32_t pad[2];
+	};
+	// struct DrawArgs in voxel_cull.wgsl (a DrawIndirect's arguments).
+	struct DrawArgsGpu
+	{
+		std::uint32_t vertexCount;
+		std::uint32_t instanceCount;
+		std::uint32_t firstVertex;
+		std::uint32_t firstInstance;
+	};
+	// The culling's lists: the opaque pass's, then each cascade's.
+	constexpr std::uint32_t s_lists{ 1 + ax::SceneRenderer::shadow_cascades };
+	constexpr std::uint32_t s_batch_quads{ 64 };
 
 	constexpr std::uint64_t s_initial_pool_quads{ 1u << 18 };	// 2 MiB
 	constexpr std::uint64_t s_cascade_stride{ 256 };	// uniform dynamic offsets are 256-byte aligned
 	constexpr std::uint64_t s_quad_bytes{ sizeof(ax::voxel::VoxelQuad) };
+	constexpr std::uint64_t s_counter_bytes{ 16 };
+	constexpr std::uint64_t s_mesh_key_bit{ 1ull << 63 };
 
 	// True when the box (in local coordinates) is certainly outside the view: all eight corners beyond one clip plane.
 	bool outside_view(const glm::mat4& localToClip, const glm::vec3& lo, const glm::vec3& hi)
@@ -66,6 +115,64 @@ namespace
 				}
 		return out;
 	}
+
+	// Uploads layers of RGBA8 images with their mipmaps into a new texture array.
+	ax::gpu::TrackedTexture upload_layers(const wgpu::Device& device, const wgpu::Queue& queue, const char* label, wgpu::TextureFormat format,
+		std::uint32_t width, std::uint32_t height, std::uint32_t layers, std::span<const std::uint8_t> rgba)
+	{
+		const auto layerBytes{ static_cast<std::size_t>(width) * height * 4 };
+		std::uint32_t mips{ 1 };
+		while ((std::max(width, height) >> mips) > 0) ++mips;
+		wgpu::TextureDescriptor desc{};
+		desc.label = label;
+		desc.size = { width, height, layers };
+		desc.format = format;
+		desc.mipLevelCount = mips;
+		desc.usage = wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::CopyDst;
+		auto texture{ ax::gpu::create_texture(device, desc, "Voxels") };
+		for (std::uint32_t layer{}; layer < layers; ++layer)
+		{
+			std::vector<std::uint8_t> level(rgba.begin() + static_cast<std::ptrdiff_t>(layerBytes * layer),
+				rgba.begin() + static_cast<std::ptrdiff_t>(layerBytes * (layer + 1)));
+			auto w{ width }, h{ height };
+			for (std::uint32_t mip{}; mip < mips; ++mip)
+			{
+				wgpu::TexelCopyTextureInfo destination{};
+				destination.texture = texture;
+				destination.mipLevel = mip;
+				destination.origin = { 0, 0, layer };
+				wgpu::TexelCopyBufferLayout layout{};
+				layout.bytesPerRow = w * 4;
+				layout.rowsPerImage = h;
+				const wgpu::Extent3D extent{ w, h, 1 };
+				queue.WriteTexture(&destination, level.data(), level.size(), &layout, &extent);
+				if (mip + 1 < mips)
+				{
+					level = downsample(level, w, h);
+					w = std::max(w / 2, 1u);
+					h = std::max(h / 2, 1u);
+				}
+			}
+		}
+		return texture;
+	}
+
+	MaterialGpu to_gpu(const ax::VoxelMaterial& m)
+	{
+		return { .surface = { m.metalness, m.specular, m.normalStrength, m.emissive },
+			.clear = { m.ior, m.refraction, m.waves, std::max(m.waveScale, 0.01f) },
+			.absorption = { m.absorption, m.foam },
+			.scatter = { m.scatter, 0.0f } };
+	}
+
+	wgpu::BindGroupLayoutEntry storage_entry(std::uint32_t binding, wgpu::ShaderStage visibility, bool writable = false)
+	{
+		wgpu::BindGroupLayoutEntry entry{};
+		entry.binding = binding;
+		entry.visibility = visibility;
+		entry.buffer.type = writable ? wgpu::BufferBindingType::Storage : wgpu::BufferBindingType::ReadOnlyStorage;
+		return entry;
+	}
 }
 
 namespace ax
@@ -76,34 +183,36 @@ namespace ax
 		m_device = scene.device();
 		m_queue = scene.queue();
 
-		std::array<wgpu::BindGroupLayoutEntry, 4> entries{};
-		entries[0].binding = 0;
-		entries[0].visibility = wgpu::ShaderStage::Vertex;
-		entries[0].buffer.type = wgpu::BufferBindingType::ReadOnlyStorage;
-		entries[1].binding = 1;
-		entries[1].visibility = wgpu::ShaderStage::Vertex;
-		entries[1].buffer.type = wgpu::BufferBindingType::ReadOnlyStorage;
-		entries[2].binding = 2;
-		entries[2].visibility = wgpu::ShaderStage::Fragment;
-		entries[2].texture.sampleType = wgpu::TextureSampleType::Float;
-		entries[2].texture.viewDimension = wgpu::TextureViewDimension::e2DArray;
-		entries[3].binding = 3;
-		entries[3].visibility = wgpu::ShaderStage::Fragment;
-		entries[3].sampler.type = wgpu::SamplerBindingType::Filtering;
+		constexpr auto vertex{ wgpu::ShaderStage::Vertex }, fragment{ wgpu::ShaderStage::Fragment };
+		std::array<wgpu::BindGroupLayoutEntry, 9> entries{};
+		entries[0] = storage_entry(0, vertex);
+		entries[8] = storage_entry(8, vertex);
+		entries[1] = storage_entry(1, vertex);
+		entries[2] = storage_entry(2, vertex);
+		for (const std::uint32_t binding : { 3u, 4u })
+		{
+			entries[binding].binding = binding;
+			entries[binding].visibility = fragment;
+			entries[binding].texture.sampleType = wgpu::TextureSampleType::Float;
+			entries[binding].texture.viewDimension = wgpu::TextureViewDimension::e2DArray;
+		}
+		for (const std::uint32_t binding : { 5u, 6u })
+		{
+			entries[binding].binding = binding;
+			entries[binding].visibility = fragment;
+			entries[binding].sampler.type = wgpu::SamplerBindingType::Filtering;
+		}
+		entries[7] = storage_entry(7, fragment);
 		wgpu::BindGroupLayoutDescriptor layoutDesc{};
 		layoutDesc.label = "Voxels";
 		layoutDesc.entryCount = entries.size();
 		layoutDesc.entries = entries.data();
 		m_layout = m_device.CreateBindGroupLayout(&layoutDesc);
 
-		const std::array<wgpu::BindGroupLayout, 2> layouts{ scene.frame_layout(), m_layout };
-		wgpu::PipelineLayoutDescriptor pipelineLayoutDesc{};
-		pipelineLayoutDesc.bindGroupLayoutCount = layouts.size();
-		pipelineLayoutDesc.bindGroupLayouts = layouts.data();
-		const auto pipelineLayout{ m_device.CreatePipelineLayout(&pipelineLayoutDesc) };
-
 		std::string source{ SceneRenderer::common_shader_source() };
-		source.append(reinterpret_cast<const char*>(s_voxel_shader), sizeof(s_voxel_shader));
+		source.append(SceneRenderer::scene_inputs_shader_source());
+		source.append(text(s_section_shader, sizeof(s_section_shader)));
+		source.append(text(s_voxel_shader, sizeof(s_voxel_shader)));
 		wgpu::ShaderSourceWGSL wgsl{};
 		wgsl.code = { source.data(), source.size() };
 		wgpu::ShaderModuleDescriptor shaderDesc{};
@@ -111,45 +220,78 @@ namespace ax
 		shaderDesc.label = "Voxels";
 		const auto shader{ m_device.CreateShaderModule(&shaderDesc) };
 
-		for (const bool translucent : { false, true })
 		{
-			wgpu::BlendState blend{};
-			blend.color = { .operation = wgpu::BlendOperation::Add, .srcFactor = wgpu::BlendFactor::SrcAlpha,
-				.dstFactor = wgpu::BlendFactor::OneMinusSrcAlpha };
-			blend.alpha = { .operation = wgpu::BlendOperation::Add, .srcFactor = wgpu::BlendFactor::One,
-				.dstFactor = wgpu::BlendFactor::OneMinusSrcAlpha };
-			wgpu::ColorTargetState target{};
-			target.format = SceneRenderer::hdr_format;
-			target.blend = translucent ? &blend : nullptr;
-			wgpu::FragmentState fragment{};
-			fragment.module = shader;
-			fragment.entryPoint = translucent ? "fs_voxel_translucent" : "fs_voxel_opaque";
-			fragment.targetCount = 1;
-			fragment.targets = &target;
+			const std::array<wgpu::BindGroupLayout, 2> layouts{ scene.frame_layout(), m_layout };
+			wgpu::PipelineLayoutDescriptor pipelineLayoutDesc{};
+			pipelineLayoutDesc.bindGroupLayoutCount = layouts.size();
+			pipelineLayoutDesc.bindGroupLayouts = layouts.data();
+			const auto targets{ SceneRenderer::opaque_targets() };
+			wgpu::FragmentState fragmentState{};
+			fragmentState.module = shader;
+			fragmentState.entryPoint = "fs_voxel_opaque";
+			fragmentState.targetCount = targets.size();
+			fragmentState.targets = targets.data();
 			wgpu::DepthStencilState depth{};
 			depth.format = SceneRenderer::depth_format;
-			depth.depthWriteEnabled = translucent ? wgpu::OptionalBool::False : wgpu::OptionalBool::True;
+			depth.depthWriteEnabled = wgpu::OptionalBool::True;
 			depth.depthCompare = wgpu::CompareFunction::Greater;
 			wgpu::RenderPipelineDescriptor desc{};
-			desc.label = translucent ? "VoxelsTranslucent" : "VoxelsOpaque";
-			desc.layout = pipelineLayout;
+			desc.label = "VoxelsOpaque";
+			desc.layout = m_device.CreatePipelineLayout(&pipelineLayoutDesc);
+			desc.vertex.module = shader;
+			desc.vertex.entryPoint = "vs_voxel";
+			desc.primitive.topology = wgpu::PrimitiveTopology::TriangleList;
+			desc.primitive.frontFace = wgpu::FrontFace::CCW;
+			desc.primitive.cullMode = wgpu::CullMode::Back;
+			desc.depthStencil = &depth;
+			desc.multisample.count = 1;
+			desc.fragment = &fragmentState;
+			m_opaquePipeline = m_device.CreateRenderPipeline(&desc);
+			desc.label = "VoxelsOpaqueBatched";
+			desc.vertex.entryPoint = "vs_voxel_batched";
+			m_opaqueBatchedPipeline = m_device.CreateRenderPipeline(&desc);
+		}
+		{
+			const std::array<wgpu::BindGroupLayout, 3> layouts{ scene.frame_layout(), m_layout, scene.scene_inputs_layout() };
+			wgpu::PipelineLayoutDescriptor pipelineLayoutDesc{};
+			pipelineLayoutDesc.bindGroupLayoutCount = layouts.size();
+			pipelineLayoutDesc.bindGroupLayouts = layouts.data();
+			// The shader writes what to add, and in alpha the share of what is already there to keep.
+			wgpu::BlendState blend{};
+			blend.color = { .operation = wgpu::BlendOperation::Add, .srcFactor = wgpu::BlendFactor::One, .dstFactor = wgpu::BlendFactor::SrcAlpha };
+			blend.alpha = { .operation = wgpu::BlendOperation::Add, .srcFactor = wgpu::BlendFactor::Zero, .dstFactor = wgpu::BlendFactor::One };
+			wgpu::ColorTargetState target{};
+			target.format = SceneRenderer::hdr_format;
+			target.blend = &blend;
+			wgpu::FragmentState fragmentState{};
+			fragmentState.module = shader;
+			fragmentState.entryPoint = "fs_voxel_translucent";
+			fragmentState.targetCount = 1;
+			fragmentState.targets = &target;
+			wgpu::DepthStencilState depth{};
+			depth.format = SceneRenderer::depth_format;
+			depth.depthWriteEnabled = wgpu::OptionalBool::False;
+			depth.depthCompare = wgpu::CompareFunction::Greater;
+			wgpu::RenderPipelineDescriptor desc{};
+			desc.label = "VoxelsTranslucent";
+			desc.layout = m_device.CreatePipelineLayout(&pipelineLayoutDesc);
 			desc.vertex.module = shader;
 			desc.vertex.entryPoint = "vs_voxel";
 			desc.primitive.topology = wgpu::PrimitiveTopology::TriangleList;
 			desc.primitive.frontFace = wgpu::FrontFace::CCW;
 			// Translucent faces show from both sides (water seen from below).
-			desc.primitive.cullMode = translucent ? wgpu::CullMode::None : wgpu::CullMode::Back;
+			desc.primitive.cullMode = wgpu::CullMode::None;
 			desc.depthStencil = &depth;
 			desc.multisample.count = 1;
-			desc.fragment = &fragment;
-			(translucent ? m_translucentPipeline : m_opaquePipeline) = m_device.CreateRenderPipeline(&desc);
+			desc.fragment = &fragmentState;
+			m_translucentPipeline = m_device.CreateRenderPipeline(&desc);
 		}
 
 		// Shadows: the same quads, depth only, through each cascade's matrix (a uniform at a dynamic offset per cascade).
 		{
 			wgpu::BindGroupLayoutEntry entry{};
-			entry.binding = 0;
-			entry.visibility = wgpu::ShaderStage::Vertex;
+			entry.binding = 3;
+			entry.visibility = vertex;
 			entry.buffer.type = wgpu::BufferBindingType::Uniform;
 			entry.buffer.hasDynamicOffset = true;
 			entry.buffer.minBindingSize = sizeof(glm::mat4);
@@ -163,10 +305,10 @@ namespace ax
 			wgpu::PipelineLayoutDescriptor shadowLayoutDesc{};
 			shadowLayoutDesc.bindGroupLayoutCount = shadowLayouts.size();
 			shadowLayoutDesc.bindGroupLayouts = shadowLayouts.data();
-			wgpu::FragmentState fragment{};
-			fragment.module = shader;
-			fragment.entryPoint = "fs_voxel_shadow";
-			fragment.targetCount = 0;
+			wgpu::FragmentState fragmentState{};
+			fragmentState.module = shader;
+			fragmentState.entryPoint = "fs_voxel_shadow";
+			fragmentState.targetCount = 0;
 			wgpu::DepthStencilState depth{};
 			depth.format = SceneRenderer::shadow_format;
 			depth.depthWriteEnabled = wgpu::OptionalBool::True;
@@ -182,8 +324,60 @@ namespace ax
 			desc.primitive.cullMode = wgpu::CullMode::None;
 			desc.depthStencil = &depth;
 			desc.multisample.count = 1;
-			desc.fragment = &fragment;
+			desc.fragment = &fragmentState;
 			m_shadowPipeline = m_device.CreateRenderPipeline(&desc);
+			desc.label = "VoxelsShadowBatched";
+			desc.vertex.entryPoint = "vs_voxel_shadow_batched";
+			m_shadowBatchedPipeline = m_device.CreateRenderPipeline(&desc);
+		}
+
+		// GPU culling (compute and indirect draws: core WebGPU).
+		{
+			constexpr auto compute{ wgpu::ShaderStage::Compute };
+			std::array<wgpu::BindGroupLayoutEntry, 5> cullEntries{};
+			cullEntries[0] = storage_entry(0, compute);
+			cullEntries[1].binding = 1;
+			cullEntries[1].visibility = compute;
+			cullEntries[1].buffer.type = wgpu::BufferBindingType::Uniform;
+			for (std::uint32_t binding{ 2 }; binding < 5; ++binding) cullEntries[binding] = storage_entry(binding, compute, true);
+			wgpu::BindGroupLayoutDescriptor cullLayoutDesc{};
+			cullLayoutDesc.label = "VoxelCull";
+			cullLayoutDesc.entryCount = cullEntries.size();
+			cullLayoutDesc.entries = cullEntries.data();
+			m_cullLayout = m_device.CreateBindGroupLayout(&cullLayoutDesc);
+			const std::array<wgpu::BindGroupLayout, 2> layouts{ scene.shadow_frame_layout(), m_cullLayout };
+			wgpu::PipelineLayoutDescriptor pipelineLayoutDesc{};
+			pipelineLayoutDesc.bindGroupLayoutCount = layouts.size();
+			pipelineLayoutDesc.bindGroupLayouts = layouts.data();
+			std::string cullSource{ SceneRenderer::common_shader_source() };
+			cullSource.append(text(s_section_shader, sizeof(s_section_shader)));
+			cullSource.append(text(s_cull_shader, sizeof(s_cull_shader)));
+			wgpu::ShaderSourceWGSL cullWgsl{};
+			cullWgsl.code = { cullSource.data(), cullSource.size() };
+			wgpu::ShaderModuleDescriptor cullShaderDesc{};
+			cullShaderDesc.nextInChain = &cullWgsl;
+			cullShaderDesc.label = "VoxelCull";
+			wgpu::ComputePipelineDescriptor desc{};
+			desc.label = "VoxelCull";
+			desc.layout = m_device.CreatePipelineLayout(&pipelineLayoutDesc);
+			desc.compute.module = m_device.CreateShaderModule(&cullShaderDesc);
+			desc.compute.entryPoint = "cs_cull";
+			m_cullPipeline = m_device.CreateComputePipeline(&desc);
+
+			wgpu::BufferDescriptor counterDesc{};
+			counterDesc.label = "VoxelCullCounters";
+			counterDesc.size = s_counter_bytes;
+			counterDesc.usage = wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopySrc | wgpu::BufferUsage::CopyDst;
+			m_counters = gpu::create_buffer(m_device, counterDesc, "Voxels");
+			for (auto& readback : m_readbacks)
+			{
+				wgpu::BufferDescriptor readDesc{};
+				readDesc.label = "VoxelCullReadback";
+				readDesc.size = s_counter_bytes;
+				readDesc.usage = wgpu::BufferUsage::MapRead | wgpu::BufferUsage::CopyDst;
+				readback.buffer = gpu::create_buffer(m_device, readDesc, "Voxels");
+			}
+			m_gpuCullingAvailable = m_cullPipeline != nullptr && m_opaqueBatchedPipeline != nullptr && m_shadowBatchedPipeline != nullptr;
 		}
 
 		wgpu::SamplerDescriptor samplerDesc{};
@@ -194,21 +388,28 @@ namespace ax
 		samplerDesc.minFilter = wgpu::FilterMode::Linear;
 		samplerDesc.mipmapFilter = wgpu::MipmapFilterMode::Linear;
 		m_sampler = m_device.CreateSampler(&samplerDesc);
+		samplerDesc.label = "VoxelsSmooth";
+		samplerDesc.magFilter = wgpu::FilterMode::Linear;
+		m_linearSampler = m_device.CreateSampler(&samplerDesc);
 
-		// A plain white layer until textures are set.
+		// A plain white layer and default materials until they are set.
 		const std::array<std::uint8_t, 4> white{ 255, 255, 255, 255 };
 		set_textures(1, 1, 1, white);
+		set_materials({});
 		grow_pool(s_initial_pool_quads);
-		return m_opaquePipeline != nullptr && m_translucentPipeline != nullptr;
+		return m_opaquePipeline != nullptr && m_translucentPipeline != nullptr && m_shadowPipeline != nullptr;
 	}
 
 	void VoxelRenderer::shutdown()
 	{
 		if (m_scene) m_scene->remove_layer(this);
+		for (auto& readback : m_readbacks)
+			if (*readback.state == 3) readback.buffer.Unmap();
 		*this = {};
 	}
 
-	bool VoxelRenderer::set_textures(std::uint32_t width, std::uint32_t height, std::uint32_t layers, std::span<const std::uint8_t> rgba)
+	bool VoxelRenderer::set_textures(std::uint32_t width, std::uint32_t height, std::uint32_t layers, std::span<const std::uint8_t> rgba,
+		std::span<const std::uint8_t> material)
 	{
 		const auto layerBytes{ static_cast<std::size_t>(width) * height * 4 };
 		if (width == 0 || height == 0 || layers == 0 || rgba.size() < layerBytes * layers)
@@ -216,45 +417,48 @@ namespace ax
 			spdlog::error("VoxelRenderer::set_textures: {} bytes is not {} layers of {}x{}", rgba.size(), layers, width, height);
 			return false;
 		}
-		std::uint32_t mips{ 1 };
-		while ((std::max(width, height) >> mips) > 0) ++mips;
-
-		wgpu::TextureDescriptor desc{};
-		desc.label = "VoxelTextures";
-		desc.size = { width, height, layers };
-		desc.format = wgpu::TextureFormat::RGBA8UnormSrgb;
-		desc.mipLevelCount = mips;
-		desc.usage = wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::CopyDst;
-		m_textures = gpu::create_texture(m_device, desc, "Voxels");
-		for (std::uint32_t layer{}; layer < layers; ++layer)
+		if (!material.empty() && material.size() < layerBytes * layers)
 		{
-			std::vector<std::uint8_t> level(rgba.begin() + static_cast<std::ptrdiff_t>(layerBytes * layer),
-				rgba.begin() + static_cast<std::ptrdiff_t>(layerBytes * (layer + 1)));
-			auto w{ width }, h{ height };
-			for (std::uint32_t mip{}; mip < mips; ++mip)
-			{
-				wgpu::TexelCopyTextureInfo destination{};
-				destination.texture = m_textures;
-				destination.mipLevel = mip;
-				destination.origin = { 0, 0, layer };
-				wgpu::TexelCopyBufferLayout layout{};
-				layout.bytesPerRow = w * 4;
-				layout.rowsPerImage = h;
-				const wgpu::Extent3D extent{ w, h, 1 };
-				m_queue.WriteTexture(&destination, level.data(), level.size(), &layout, &extent);
-				if (mip + 1 < mips)
-				{
-					level = downsample(level, w, h);
-					w = std::max(w / 2, 1u);
-					h = std::max(h / 2, 1u);
-				}
-			}
+			spdlog::error("VoxelRenderer::set_textures: {} material bytes is not {} layers of {}x{}", material.size(), layers, width, height);
+			return false;
 		}
+		m_textures = upload_layers(m_device, m_queue, "VoxelTextures", wgpu::TextureFormat::RGBA8UnormSrgb, width, height, layers, rgba);
+		// Without material images: flat, fairly rough, not glowing.
+		std::vector<std::uint8_t> flat{};
+		if (material.empty())
+		{
+			flat.resize(layerBytes * layers);
+			for (std::size_t texel{}; texel < flat.size() / 4; ++texel)
+			{
+				flat[texel * 4] = 128;
+				flat[texel * 4 + 1] = 128;
+				flat[texel * 4 + 2] = 217;
+				flat[texel * 4 + 3] = 0;
+			}
+			material = flat;
+		}
+		m_materialTextures = upload_layers(m_device, m_queue, "VoxelMaterialTextures", wgpu::TextureFormat::RGBA8Unorm, width, height, layers, material);
 		wgpu::TextureViewDescriptor viewDesc{};
 		viewDesc.dimension = wgpu::TextureViewDimension::e2DArray;
 		m_textureView = m_textures.CreateView(&viewDesc);
+		m_materialView = m_materialTextures.CreateView(&viewDesc);
 		rebuild_groups();
 		return true;
+	}
+
+	void VoxelRenderer::set_materials(std::span<const VoxelMaterial> materials)
+	{
+		std::vector<MaterialGpu> data{};
+		for (const auto& material : materials) data.push_back(to_gpu(material));
+		// Layers past the end (and an empty list) read the default.
+		for (int spare{}; spare < 64; ++spare) data.push_back(to_gpu(VoxelMaterial{}));
+		wgpu::BufferDescriptor desc{};
+		desc.label = "VoxelMaterials";
+		desc.size = data.size() * sizeof(MaterialGpu);
+		desc.usage = wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopyDst;
+		m_materials = gpu::create_buffer(m_device, desc, "Voxels");
+		m_queue.WriteBuffer(m_materials, 0, data.data(), desc.size);
+		rebuild_groups();
 	}
 
 	bool VoxelRenderer::grow_pool(std::uint64_t minimumQuads)
@@ -275,16 +479,20 @@ namespace ax
 		desc.size = capacity * s_quad_bytes;
 		desc.usage = wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopyDst | wgpu::BufferUsage::CopySrc;
 		auto pool{ gpu::create_buffer(m_device, desc, "Voxels") };
+		desc.label = "VoxelQuadLight";
+		auto lightPool{ gpu::create_buffer(m_device, desc, "Voxels") };
 		if (m_pool != nullptr && m_poolCapacity > 0)
 		{
 			auto encoder{ m_device.CreateCommandEncoder() };
 			encoder.CopyBufferToBuffer(m_pool, 0, pool, 0, m_poolCapacity * s_quad_bytes);
+			encoder.CopyBufferToBuffer(m_lightPool, 0, lightPool, 0, m_poolCapacity * s_quad_bytes);
 			const auto commands{ encoder.Finish() };
 			m_queue.Submit(1, &commands);
 		}
 		// The new space joins the free list (merged with a free tail).
 		free_range(m_poolCapacity, capacity - m_poolCapacity);
 		m_pool = std::move(pool);
+		m_lightPool = std::move(lightPool);
 		m_poolCapacity = capacity;
 		rebuild_groups();
 		return true;
@@ -335,14 +543,21 @@ namespace ax
 		const auto quads{ static_cast<std::uint64_t>(mesh.opaque.size() + mesh.translucent.size()) };
 		std::uint64_t offset{};
 		if (!allocate(quads, offset)) return invalid_voxel_mesh;
-		if (!mesh.opaque.empty())
-			m_queue.WriteBuffer(m_pool, offset * s_quad_bytes, mesh.opaque.data(), mesh.opaque.size() * s_quad_bytes);
-		if (!mesh.translucent.empty())
-			m_queue.WriteBuffer(m_pool, (offset + mesh.opaque.size()) * s_quad_bytes, mesh.translucent.data(),
-				mesh.translucent.size() * s_quad_bytes);
+		const auto write{ [&](const wgpu::Buffer& buffer, std::uint64_t at, const void* data, std::size_t count)
+		{
+			if (count > 0) m_queue.WriteBuffer(buffer, at * s_quad_bytes, data, count * s_quad_bytes);
+		} };
+		write(m_pool, offset, mesh.opaque.data(), mesh.opaque.size());
+		write(m_pool, offset + mesh.opaque.size(), mesh.translucent.data(), mesh.translucent.size());
+		const bool lit{ mesh.opaqueLight.size() == mesh.opaque.size() && mesh.translucentLight.size() == mesh.translucent.size() && mesh.lit() };
+		if (lit)
+		{
+			write(m_lightPool, offset, mesh.opaqueLight.data(), mesh.opaqueLight.size());
+			write(m_lightPool, offset + mesh.opaque.size(), mesh.translucentLight.data(), mesh.translucentLight.size());
+		}
 		const auto id{ m_nextId++ };
 		m_meshes.emplace(id, Mesh{ .offset = offset, .opaque = static_cast<std::uint32_t>(mesh.opaque.size()),
-			.translucent = static_cast<std::uint32_t>(mesh.translucent.size()) });
+			.translucent = static_cast<std::uint32_t>(mesh.translucent.size()), .lit = lit });
 		return id;
 	}
 
@@ -356,10 +571,11 @@ namespace ax
 		m_meshes.erase(found);
 	}
 
-	void VoxelRenderer::draw(VoxelMeshId id, const glm::dmat4& localToWorld, const glm::vec3& boundsMin, const glm::vec3& boundsMax)
+	void VoxelRenderer::draw(VoxelMeshId id, const glm::dmat4& localToWorld, const glm::vec3& boundsMin, const glm::vec3& boundsMax,
+		std::uint64_t motionKey)
 	{
 		if (id == invalid_voxel_mesh) return;
-		m_draws.push_back({ id, localToWorld, boundsMin, boundsMax });
+		m_draws.push_back({ id, localToWorld, boundsMin, boundsMax, motionKey });
 	}
 
 	VoxelRenderer::View& VoxelRenderer::view(std::uint32_t index)
@@ -373,7 +589,7 @@ namespace ax
 			bufferDesc.usage = wgpu::BufferUsage::Uniform | wgpu::BufferUsage::CopyDst;
 			v.cascadeBuffer = gpu::create_buffer(m_device, bufferDesc, "Voxels");
 			wgpu::BindGroupEntry groupEntry{};
-			groupEntry.binding = 0;
+			groupEntry.binding = 3;
 			groupEntry.buffer = v.cascadeBuffer;
 			groupEntry.size = sizeof(glm::mat4);
 			wgpu::BindGroupDescriptor groupDesc{};
@@ -388,6 +604,15 @@ namespace ax
 
 	void VoxelRenderer::end_frame()
 	{
+		// Where each motion key was drawn, for next frame's motion vectors.
+		m_previous.clear();
+		for (const auto& draw : m_draws)
+		{
+			const auto key{ draw.motionKey != 0 ? draw.motionKey : (s_mesh_key_bit | draw.mesh) };
+			const auto [it, inserted]{ m_previous.emplace(key, draw.localToWorld) };
+			// A mesh drawn twice (without keys of its own) has no single motion.
+			if (!inserted && draw.motionKey == 0) it->second.reset();
+		}
 		m_draws.clear();
 	}
 
@@ -403,7 +628,7 @@ namespace ax
 
 	void VoxelRenderer::rebuild_group(View& v)
 	{
-		if (m_pool == nullptr || m_textureView == nullptr) return;
+		if (m_pool == nullptr || m_textureView == nullptr || m_materialView == nullptr || m_materials == nullptr) return;
 		if (v.sections == nullptr)
 		{
 			v.sectionCapacity = 1024;
@@ -413,61 +638,182 @@ namespace ax
 			desc.usage = wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopyDst;
 			v.sections = gpu::create_buffer(m_device, desc, "Voxels");
 		}
-		std::array<wgpu::BindGroupEntry, 4> entries{};
+		if (v.batches == nullptr) ensure_batches(v, 1);
+		std::array<wgpu::BindGroupEntry, 9> entries{};
+		entries[8].binding = 8;
+		entries[8].buffer = v.batches;
+		entries[8].size = v.batchCapacity * s_lists * sizeof(glm::uvec2);
 		entries[0].binding = 0;
 		entries[0].buffer = m_pool;
 		entries[0].size = m_poolCapacity * s_quad_bytes;
 		entries[1].binding = 1;
-		entries[1].buffer = v.sections;
-		entries[1].size = v.sectionCapacity * sizeof(SectionGpu);
+		entries[1].buffer = m_lightPool;
+		entries[1].size = m_poolCapacity * s_quad_bytes;
 		entries[2].binding = 2;
-		entries[2].textureView = m_textureView;
+		entries[2].buffer = v.sections;
+		entries[2].size = v.sectionCapacity * sizeof(SectionGpu);
 		entries[3].binding = 3;
-		entries[3].sampler = m_sampler;
+		entries[3].textureView = m_textureView;
+		entries[4].binding = 4;
+		entries[4].textureView = m_materialView;
+		entries[5].binding = 5;
+		entries[5].sampler = m_sampler;
+		entries[6].binding = 6;
+		entries[6].sampler = m_linearSampler;
+		entries[7].binding = 7;
+		entries[7].buffer = m_materials;
+		entries[7].size = m_materials.GetSize();
 		wgpu::BindGroupDescriptor desc{};
 		desc.layout = m_layout;
 		desc.entryCount = entries.size();
 		desc.entries = entries.data();
 		v.group = m_device.CreateBindGroup(&desc);
+		v.cullGroup = {};
 	}
 
-	void VoxelRenderer::prepare(wgpu::CommandEncoder&, const SceneFrame& frame)
+	void VoxelRenderer::ensure_batches(View& v, std::uint64_t batches)
+	{
+		if (v.batches != nullptr && v.batchCapacity >= batches) return;
+		v.batchCapacity = std::max<std::uint64_t>(v.batchCapacity, 1024);
+		while (v.batchCapacity < batches) v.batchCapacity *= 2;
+		wgpu::BufferDescriptor desc{};
+		desc.label = "VoxelBatches";
+		desc.size = v.batchCapacity * s_lists * sizeof(glm::uvec2);
+		desc.usage = wgpu::BufferUsage::Storage;
+		v.batches = gpu::create_buffer(m_device, desc, "Voxels");
+		v.cullGroup = {};
+		// The draw group reads the lists: rebuilt with the new buffer (unless this is its own first call).
+		if (v.group != nullptr) rebuild_group(v);
+	}
+
+	void VoxelRenderer::collect_readbacks()
+	{
+		for (auto& readback : m_readbacks)
+		{
+			auto& state{ *readback.state };
+			if (state == 1)
+			{
+				// Copied on an earlier frame, since submitted: ask for it.
+				state = 2;
+				wgpu::Buffer buffer{ readback.buffer };
+				buffer.MapAsync(wgpu::MapMode::Read, 0, s_counter_bytes, wgpu::CallbackMode::AllowSpontaneous,
+					[shared = readback.state](wgpu::MapAsyncStatus status, wgpu::StringView)
+					{
+						*shared = status == wgpu::MapAsyncStatus::Success ? 3 : 0;
+					});
+			}
+			else if (state == 3)
+			{
+				std::array<std::uint32_t, 4> counts{};
+				std::memcpy(counts.data(), readback.buffer.GetConstMappedRange(0, s_counter_bytes), s_counter_bytes);
+				readback.buffer.Unmap();
+				state = 0;
+				m_stats.drawn = counts[0];
+				m_stats.culled = counts[1];
+				m_stats.quadsDrawn = counts[2];
+			}
+		}
+	}
+
+	void VoxelRenderer::timed(double microseconds, std::uint32_t viewIndex)
+	{
+		if (viewIndex == 0) m_stats.cpuMicroseconds += microseconds;
+	}
+
+	void VoxelRenderer::prepare(wgpu::CommandEncoder& encoder, const SceneFrame& frame)
 	{
 		ZoneScopedN("VoxelRenderer::prepare");
+		const auto start{ std::chrono::steady_clock::now() };
 		auto& v{ view(frame.view) };
 		v.visible.clear();
 		v.casters.clear();
-		std::vector<SectionGpu> sections{};
-		sections.reserve(m_draws.size());
-		const auto cameraTranslation{ glm::translate(glm::dmat4{ 1.0 }, -frame.camera.position) };
-		std::uint32_t culled{};
-		std::uint64_t quads{};
-		for (const auto& draw : m_draws)
+		v.sectionCount = 0;
+		v.gpu = m_gpuCullingAvailable && m_gpuCullingWanted;
+		if (frame.view == 0)
 		{
+			m_stats.cpuMicroseconds = 0.0;
+			m_stats.gpuCulling = v.gpu;
+			collect_readbacks();
+		}
+
+		// Every draw becomes a section, nearest first (so opaque draws go front to back, and translucent ones, taken in
+		// reverse, back to front).
+		const auto cameraTranslation{ glm::translate(glm::dmat4{ 1.0 }, -frame.camera.position) };
+		const auto previousTranslation{ glm::translate(glm::dmat4{ 1.0 }, -frame.previousCameraPosition) };
+		struct Ordered
+		{
+			float distance;
+			std::size_t draw;
+			const Mesh* mesh;
+		};
+		std::vector<Ordered> order{};
+		order.reserve(m_draws.size());
+		for (std::size_t index{}; index < m_draws.size(); ++index)
+		{
+			const auto& draw{ m_draws[index] };
 			const auto found{ m_meshes.find(draw.mesh) };
 			if (found == m_meshes.end()) continue;
+			const auto centre{ glm::dvec3{ draw.localToWorld * glm::dvec4{ glm::dvec3{ (draw.boundsMin + draw.boundsMax) * 0.5f }, 1.0 } } - frame.camera.position };
+			order.push_back({ static_cast<float>(glm::dot(centre, centre)), index, &found->second });
+		}
+		std::sort(order.begin(), order.end(), [](const Ordered& a, const Ordered& b) { return a.distance != b.distance ? a.distance < b.distance : a.draw < b.draw; });
+
+		std::vector<SectionGpu> sections{};
+		sections.reserve(order.size());
+		std::uint32_t culled{};
+		std::uint64_t quads{};
+		for (const auto& entry : order)
+		{
+			const auto& draw{ m_draws[entry.draw] };
+			const auto& mesh{ *entry.mesh };
 			const glm::mat4 model{ cameraTranslation * draw.localToWorld };
+			// Last frame's transform: this key's, if it was drawn (once) last frame, else this frame's.
+			auto previousWorld{ draw.localToWorld };
+			const auto key{ draw.motionKey != 0 ? draw.motionKey : (s_mesh_key_bit | draw.mesh) };
+			if (const auto found{ m_previous.find(key) }; found != m_previous.end() && found->second) previousWorld = *found->second;
+			const glm::mat4 previousModel{ previousTranslation * previousWorld };
 			const auto section{ static_cast<std::uint32_t>(sections.size()) };
-			sections.push_back({ .model = model, .quadOffset = static_cast<std::uint32_t>(found->second.offset), .pad = {} });
-			if (found->second.opaque > 0)
-				v.casters.push_back({ .section = section, .opaque = found->second.opaque, .model = model, .boundsMin = draw.boundsMin,
-					.boundsMax = draw.boundsMax });
+			sections.push_back({ .model = model, .previousModel = previousModel, .boundsMin = { draw.boundsMin, 0.0f },
+				.boundsMax = { draw.boundsMax, 0.0f }, .quadOffset = static_cast<std::uint32_t>(mesh.offset), .opaque = mesh.opaque,
+				.translucent = mesh.translucent, .flags = mesh.lit ? 1u : 0u });
+			// The GPU path culls the opaque quads; translucent ones are culled here either way (they are drawn a section at
+			// a time, back to front).
+			if (v.gpu)
+			{
+				if (mesh.translucent > 0 && !outside_view(frame.viewProjection * model, draw.boundsMin, draw.boundsMax))
+					v.visible.push_back({ .section = section, .opaque = mesh.opaque, .translucent = mesh.translucent });
+				continue;
+			}
+			if (mesh.opaque > 0)
+				v.casters.push_back({ .section = section, .opaque = mesh.opaque, .model = model, .boundsMin = draw.boundsMin, .boundsMax = draw.boundsMax });
 			if (outside_view(frame.viewProjection * model, draw.boundsMin, draw.boundsMax))
 			{
 				++culled;
 				continue;
 			}
-			const glm::vec3 centre{ model * glm::vec4{ (draw.boundsMin + draw.boundsMax) * 0.5f, 1.0f } };
-			v.visible.push_back({ .section = section, .opaque = found->second.opaque,
-				.translucent = found->second.translucent, .distance = glm::dot(centre, centre) });
-			quads += found->second.opaque + found->second.translucent;
+			v.visible.push_back({ .section = section, .opaque = mesh.opaque, .translucent = mesh.translucent });
+			quads += mesh.opaque + mesh.translucent;
 		}
-		// The statistics are the main view's.
+		v.sectionCount = static_cast<std::uint32_t>(sections.size());
+		// The statistics are the main view's (the GPU's counts come back later).
 		if (frame.view == 0)
-			m_stats = { .meshes = static_cast<std::uint32_t>(m_meshes.size()), .submitted = static_cast<std::uint32_t>(m_draws.size()),
-				.drawn = static_cast<std::uint32_t>(v.visible.size()), .culled = culled, .quadsDrawn = quads, .poolQuads = m_poolUsed,
-				.poolCapacity = m_poolCapacity };
-		if (sections.empty()) return;
+		{
+			m_stats.meshes = static_cast<std::uint32_t>(m_meshes.size());
+			m_stats.submitted = static_cast<std::uint32_t>(m_draws.size());
+			m_stats.poolQuads = m_poolUsed;
+			m_stats.poolCapacity = m_poolCapacity;
+			if (!v.gpu)
+			{
+				m_stats.drawn = static_cast<std::uint32_t>(v.visible.size());
+				m_stats.culled = culled;
+				m_stats.quadsDrawn = quads;
+			}
+		}
+		if (sections.empty())
+		{
+			timed(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count(), frame.view);
+			return;
+		}
 		if (sections.size() > v.sectionCapacity)
 		{
 			while (v.sectionCapacity < sections.size()) v.sectionCapacity *= 2;
@@ -480,50 +826,134 @@ namespace ax
 		}
 		if (v.sections == nullptr) return;
 		m_queue.WriteBuffer(v.sections, 0, sections.data(), sections.size() * sizeof(SectionGpu));
+
+		if (v.gpu)
+		{
+			std::uint64_t batches{};
+			for (const auto& section : sections) batches += (section.opaque + s_batch_quads - 1) / s_batch_quads;
+			ensure_batches(v, std::max<std::uint64_t>(batches, 1));
+			if (v.cullParams == nullptr)
+			{
+				wgpu::BufferDescriptor desc{};
+				desc.label = "VoxelCullParams";
+				desc.size = sizeof(CullGpu);
+				desc.usage = wgpu::BufferUsage::Uniform | wgpu::BufferUsage::CopyDst;
+				v.cullParams = gpu::create_buffer(m_device, desc, "Voxels");
+				desc.label = "VoxelDraws";
+				desc.size = sizeof(DrawArgsGpu) * s_lists;
+				desc.usage = wgpu::BufferUsage::Storage | wgpu::BufferUsage::Indirect | wgpu::BufferUsage::CopyDst;
+				v.draws = gpu::create_buffer(m_device, desc, "Voxels");
+				v.cullGroup = {};
+			}
+			if (v.cullGroup == nullptr)
+			{
+				std::array<wgpu::BindGroupEntry, 5> entries{};
+				const std::array<std::pair<const wgpu::Buffer*, std::uint64_t>, 5> buffers{ {
+					{ &v.sections, v.sectionCapacity * sizeof(SectionGpu) }, { &v.cullParams, sizeof(CullGpu) },
+					{ &v.draws, sizeof(DrawArgsGpu) * s_lists }, { &v.batches, v.batchCapacity * s_lists * sizeof(glm::uvec2) },
+					{ &m_counters, s_counter_bytes } } };
+				for (std::uint32_t index{}; index < entries.size(); ++index)
+				{
+					entries[index].binding = index;
+					entries[index].buffer = *buffers[index].first;
+					entries[index].size = buffers[index].second;
+				}
+				wgpu::BindGroupDescriptor desc{};
+				desc.layout = m_cullLayout;
+				desc.entryCount = entries.size();
+				desc.entries = entries.data();
+				v.cullGroup = m_device.CreateBindGroup(&desc);
+			}
+			// Each list's draw starts empty, its first vertex at its list (the vertex shader reads batch vertex / 384).
+			std::array<DrawArgsGpu, s_lists> draws{};
+			for (std::uint32_t list{}; list < s_lists; ++list)
+				draws[list] = { .vertexCount = 0, .instanceCount = 1,
+					.firstVertex = static_cast<std::uint32_t>(list * v.batchCapacity * s_batch_quads * 6), .firstInstance = 0 };
+			m_queue.WriteBuffer(v.draws, 0, draws.data(), sizeof(draws));
+			const CullGpu params{ .count = v.sectionCount, .stride = static_cast<std::uint32_t>(v.batchCapacity), .pad = {} };
+			m_queue.WriteBuffer(v.cullParams, 0, &params, sizeof(params));
+			if (frame.view == 0) encoder.ClearBuffer(m_counters);
+			wgpu::ComputePassDescriptor passDesc{};
+			passDesc.label = "VoxelCull";
+			auto pass{ encoder.BeginComputePass(&passDesc) };
+			pass.SetPipeline(m_cullPipeline);
+			pass.SetBindGroup(0, frame.shadowFrameGroup);
+			pass.SetBindGroup(1, v.cullGroup);
+			pass.DispatchWorkgroups((v.sectionCount + 63) / 64);
+			pass.End();
+			// The main view's counts, read back once the frame is submitted.
+			if (frame.view == 0)
+				for (auto& readback : m_readbacks)
+					if (*readback.state == 0)
+					{
+						encoder.CopyBufferToBuffer(m_counters, 0, readback.buffer, 0, s_counter_bytes);
+						*readback.state = 1;
+						break;
+					}
+		}
+		timed(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count(), frame.view);
 	}
 
 	void VoxelRenderer::draw_shadow(wgpu::RenderPassEncoder& pass, const SceneFrame& frame, const ShadowCascade& cascade)
 	{
+		const auto start{ std::chrono::steady_clock::now() };
 		auto& v{ view(frame.view) };
-		if (v.casters.empty() || v.group == nullptr) return;
+		if (v.sectionCount == 0 || v.group == nullptr) return;
 		const auto offset{ static_cast<std::uint32_t>(cascade.index * s_cascade_stride) };
 		m_queue.WriteBuffer(v.cascadeBuffer, offset, &cascade.viewProjection, sizeof(glm::mat4));
 		pass.SetPipeline(m_shadowPipeline);
 		pass.SetBindGroup(0, frame.shadowFrameGroup);
 		pass.SetBindGroup(1, v.group);
 		pass.SetBindGroup(2, v.cascadeGroup, 1, &offset);
-		for (const auto& caster : v.casters)
+		if (v.gpu)
 		{
-			// Orthographic: inside the cascade's box on every side (its depth runs from the sun to past the view).
-			if (outside_view(cascade.viewProjection * caster.model, caster.boundsMin, caster.boundsMax)) continue;
-			pass.Draw(caster.opaque * 6, 1, 0, caster.section);
+			pass.SetPipeline(m_shadowBatchedPipeline);
+			pass.DrawIndirect(v.draws, (1 + cascade.index) * sizeof(DrawArgsGpu));
 		}
+		else
+			for (const auto& caster : v.casters)
+			{
+				// Orthographic: inside the cascade's box on every side (its depth runs from the sun to past the view).
+				if (outside_view(cascade.viewProjection * caster.model, caster.boundsMin, caster.boundsMax)) continue;
+				pass.Draw(caster.opaque * 6, 1, 0, caster.section);
+			}
+		timed(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count(), frame.view);
 	}
 
 	void VoxelRenderer::draw_opaque(wgpu::RenderPassEncoder& pass, const SceneFrame& frame)
 	{
+		const auto start{ std::chrono::steady_clock::now() };
 		auto& v{ view(frame.view) };
-		if (v.visible.empty() || v.group == nullptr) return;
-		// Front to back, so early depth rejects hidden faces.
-		std::sort(v.visible.begin(), v.visible.end(), [](const Visible& a, const Visible& b) { return a.distance < b.distance; });
+		if (v.sectionCount == 0 || v.group == nullptr) return;
 		pass.SetPipeline(m_opaquePipeline);
 		pass.SetBindGroup(0, frame.frameGroup);
 		pass.SetBindGroup(1, v.group);
-		for (const auto& visible : v.visible)
-			if (visible.opaque > 0)
-				pass.Draw(visible.opaque * 6, 1, 0, visible.section);
+		// Front to back (the sections' order), so early depth rejects hidden faces.
+		if (v.gpu)
+		{
+			pass.SetPipeline(m_opaqueBatchedPipeline);
+			pass.DrawIndirect(v.draws, 0);
+		}
+		else
+			for (const auto& visible : v.visible)
+				if (visible.opaque > 0)
+					pass.Draw(visible.opaque * 6, 1, 0, visible.section);
+		timed(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count(), frame.view);
 	}
 
 	void VoxelRenderer::draw_translucent(wgpu::RenderPassEncoder& pass, const SceneFrame& frame)
 	{
+		const auto start{ std::chrono::steady_clock::now() };
 		auto& v{ view(frame.view) };
-		if (v.visible.empty() || v.group == nullptr) return;
+		if (v.sectionCount == 0 || v.group == nullptr) return;
 		pass.SetPipeline(m_translucentPipeline);
 		pass.SetBindGroup(0, frame.frameGroup);
 		pass.SetBindGroup(1, v.group);
+		pass.SetBindGroup(2, frame.sceneInputsGroup);
 		// Back to front.
 		for (auto it{ v.visible.rbegin() }; it != v.visible.rend(); ++it)
 			if (it->translucent > 0)
 				pass.Draw(it->translucent * 6, 1, it->opaque * 6, it->section);
+		timed(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count(), frame.view);
 	}
 }

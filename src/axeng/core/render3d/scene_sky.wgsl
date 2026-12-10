@@ -19,7 +19,7 @@ fn vs_sky(@builtin(vertex_index) index: u32) -> SkyOut
 }
 
 @fragment
-fn fs_sky(in: SkyOut) -> @location(0) vec4f
+fn fs_sky(in: SkyOut) -> SceneSurface
 {
 	// A point on the far side of the view; the camera sits at the origin.
 	let far = frame.inverseViewProjection * vec4f(in.ndc, 1e-7, 1.0);
@@ -29,5 +29,12 @@ fn fs_sky(in: SkyOut) -> @location(0) vec4f
 	let towardsSun = dot(direction, frame.sunDirection.xyz);
 	let disc = smoothstep(frame.sunDirection.w, frame.sunDirection.w + 0.0002, towardsSun);
 	colour += frame.sunColour.rgb * disc * 40.0;
-	return vec4f(colour, 1.0);
+	var out: SceneSurface;
+	out.colour = vec4f(colour, 1.0);
+	out.surface = vec4f(0.5, 0.5, 1.0, 0.0);
+	// Directions at infinity move only as the camera turns.
+	let current = frame.unjitteredViewProjection * vec4f(direction, 0.0);
+	let previous = frame.previousViewProjection * vec4f(direction, 0.0);
+	out.motion = vec4f(motion_vector(current, previous), 1.0, 0.0);
+	return out;
 }
