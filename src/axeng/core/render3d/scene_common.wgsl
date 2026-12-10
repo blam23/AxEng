@@ -10,7 +10,7 @@ struct Frame
 	skyHorizon: vec4f,
 	groundColour: vec4f,
 	ambient: vec4f,
-	fog: vec4f,	// density, height falloff, fog height (relative to the camera), unused
+	fog: vec4f,	// density, height falloff, fog height (relative to the camera), light shaft strength
 	screen: vec4f,	// width, height, 1 / width, 1 / height
 	time: vec4f,	// seconds, unused...
 	shadowMatrices: array<mat4x4f, 3>,	// camera-relative to each cascade's clip space

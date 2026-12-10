@@ -140,5 +140,12 @@ fn fs_voxel_opaque(in: VoxelOut) -> @location(0) vec4f
 fn fs_voxel_translucent(in: VoxelOut) -> @location(0) vec4f
 {
 	let albedo = textureSample(blockTextures, blockSampler, in.uv, in.layer);
-	return vec4f(shade(in, albedo.rgb), albedo.a);
+	// Glossy surfaces (water, glass) reflect the sky, more so at grazing angles (Schlick's Fresnel).
+	let view = normalize(in.relative);
+	var n = normalize(in.normal);
+	if (dot(n, view) > 0.0) { n = -n; }
+	let fresnel = 0.02 + 0.98 * pow(1.0 - clamp(dot(-view, n), 0.0, 1.0), 5.0);
+	let reflected = apply_fog(sky_colour(reflect(view, n)), in.relative);
+	let colour = mix(shade(in, albedo.rgb), reflected, fresnel);
+	return vec4f(colour, mix(albedo.a, 1.0, fresnel));
 }

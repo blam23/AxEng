@@ -40,21 +40,21 @@ namespace ax
 		// The scene value that maps to white (Reinhard, Uncharted 2).
 		float white{ 11.2f };
 		float contrast{ 1.0f };
-		float saturation{ 1.0f };
+		float saturation{ 1.12f };
 	};
 
 	// Lighting and atmosphere for the frame. Colours are linear and may exceed 1 (radiance).
 	struct SceneEnvironment
 	{
 		glm::vec3 sunDirection{ 0.3f, 0.8f, 0.5f };	// towards the sun; normalised by the renderer
-		glm::vec3 sunColour{ 3.0f, 2.85f, 2.6f };
-		glm::vec3 skyZenith{ 0.25f, 0.45f, 0.95f };
-		glm::vec3 skyHorizon{ 0.75f, 0.85f, 1.0f };
+		glm::vec3 sunColour{ 2.7f, 2.55f, 2.3f };
+		glm::vec3 skyZenith{ 0.16f, 0.34f, 0.85f };
+		glm::vec3 skyHorizon{ 0.55f, 0.7f, 0.92f };
 		glm::vec3 groundColour{ 0.3f, 0.28f, 0.25f };
 		// Light from the sky on surfaces, scaled by their ambient occlusion.
-		glm::vec3 ambient{ 0.35f, 0.42f, 0.55f };
+		glm::vec3 ambient{ 0.22f, 0.27f, 0.37f };
 		// Exponential distance fog towards the sky colour in the view direction.
-		float fogDensity{ 0.0015f };
+		float fogDensity{ 0.00035f };
 		// Fog thins with height above fogHeight (per block), so mountains rise out of it.
 		float fogHeightFalloff{ 0.02f };
 		float fogHeight{ 64.0f };
@@ -62,6 +62,8 @@ namespace ax
 		// Sun shadows: cascaded shadow maps reaching this far from the camera (0 turns them off).
 		float shadowDistance{ 256.0f };
 		float shadowStrength{ 1.0f };
+		// Light shafts through the air (scattering in the shadowed fog), 0 for none.
+		float lightShafts{ 1.0f };
 		TonemapSettings tonemap{};
 	};
 
@@ -161,6 +163,10 @@ namespace ax
 		gpu::TrackedBuffer m_frameBuffer{};
 		wgpu::BindGroup m_frameGroup{};
 		wgpu::RenderPipeline m_skyPipeline{};
+		// Light shafts: a full-screen pass over the scene's depth, adding scattered sunlight.
+		wgpu::BindGroupLayout m_volumeLayout{};
+		wgpu::RenderPipeline m_volumePipeline{};
+		wgpu::BindGroup m_volumeGroup{};
 
 		wgpu::BindGroupLayout m_tonemapLayout{};
 		wgpu::PipelineLayout m_tonemapPipelineLayout{};

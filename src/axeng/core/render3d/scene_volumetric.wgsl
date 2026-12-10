@@ -1,0 +1,55 @@
+// Light shafts: sunlight scattered by the air along each view ray, up to what the pixel shows, marched through the sun's
+// shadow map so shadowed air stays dark. Added over the scene in HDR. Follows scene_common.wgsl.
+
+@group(1) @binding(0) var sceneDepth: texture_depth_2d;
+
+struct VolumeOut
+{
+	@builtin(position) position: vec4f,
+	@location(0) ndc: vec2f,
+};
+
+@vertex
+fn vs_volume(@builtin(vertex_index) index: u32) -> VolumeOut
+{
+	let uv = vec2f(f32((index << 1u) & 2u), f32(index & 2u));
+	let ndc = uv * 2.0 - 1.0;
+	var out: VolumeOut;
+	out.position = vec4f(ndc, 0.0, 1.0);
+	out.ndc = ndc;
+	return out;
+}
+
+// Henyey-Greenstein: most light scatters forwards, so shafts are strongest looking towards the sun.
+fn phase(cosine: f32, g: f32) -> f32
+{
+	let g2 = g * g;
+	return (1.0 - g2) / (4.0 * 3.14159265 * pow(1.0 + g2 - 2.0 * g * cosine, 1.5));
+}
+
+@fragment
+fn fs_volume(in: VolumeOut) -> @location(0) vec4f
+{
+	if (frame.shadowSplits.w <= 0.0) { return vec4f(0.0); }
+	let depth = textureLoad(sceneDepth, vec2i(in.position.xy), 0);
+	// Reverse depth: 0 is the sky. Far points use the shadow map's reach.
+	let farPoint = frame.inverseViewProjection * vec4f(in.ndc, max(depth, 1e-7), 1.0);
+	let end = farPoint.xyz / farPoint.w;
+	let reach = frame.shadowSplits.z;
+	let span = min(length(end), reach);
+	let direction = normalize(end);
+	let steps = 24;
+	// A per-pixel offset (interleaved gradient noise) turns banding into fine grain.
+	let noise = fract(52.9829189 * fract(dot(in.position.xy, vec2f(0.06711056, 0.00583715))));
+	let stepLength = span / f32(steps);
+	var lit = 0.0;
+	for (var i = 0; i < steps; i++)
+	{
+		let p = direction * ((f32(i) + noise) * stepLength);
+		lit += sun_visibility(p, vec3f(0.0)) * fog_transmittance(p);
+	}
+	lit *= stepLength;
+	let density = frame.fog.x * 5.0 * frame.fog.w;
+	let scattering = phase(dot(direction, frame.sunDirection.xyz), 0.55) * density;
+	return vec4f(frame.sunColour.rgb * lit * scattering, 0.0);
+}

@@ -17,6 +17,9 @@ namespace
 	constexpr unsigned char s_sky_shader[] = {
 #embed "scene_sky.wgsl"
 	};
+	constexpr unsigned char s_volume_shader[] = {
+#embed "scene_volumetric.wgsl"
+	};
 	constexpr unsigned char s_tonemap_shader[] = {
 #embed "scene_tonemap.wgsl"
 	};
@@ -184,6 +187,46 @@ namespace ax
 		}
 
 		{
+			wgpu::BindGroupLayoutEntry entry{};
+			entry.binding = 0;
+			entry.visibility = wgpu::ShaderStage::Fragment;
+			entry.texture.sampleType = wgpu::TextureSampleType::Depth;
+			entry.texture.viewDimension = wgpu::TextureViewDimension::e2D;
+			wgpu::BindGroupLayoutDescriptor layoutDesc{};
+			layoutDesc.label = "SceneVolume";
+			layoutDesc.entryCount = 1;
+			layoutDesc.entries = &entry;
+			m_volumeLayout = device.CreateBindGroupLayout(&layoutDesc);
+			const std::array<wgpu::BindGroupLayout, 2> layouts{ m_frameLayout, m_volumeLayout };
+			wgpu::PipelineLayoutDescriptor pipelineLayoutDesc{};
+			pipelineLayoutDesc.bindGroupLayoutCount = layouts.size();
+			pipelineLayoutDesc.bindGroupLayouts = layouts.data();
+			std::string source{ common_shader_source() };
+			source.append(reinterpret_cast<const char*>(s_volume_shader), sizeof(s_volume_shader));
+			const auto shader{ create_shader(device, source, "SceneVolume") };
+			wgpu::BlendState additive{};
+			additive.color = { .operation = wgpu::BlendOperation::Add, .srcFactor = wgpu::BlendFactor::One, .dstFactor = wgpu::BlendFactor::One };
+			additive.alpha = { .operation = wgpu::BlendOperation::Add, .srcFactor = wgpu::BlendFactor::Zero, .dstFactor = wgpu::BlendFactor::One };
+			wgpu::ColorTargetState target{};
+			target.format = hdr_format;
+			target.blend = &additive;
+			wgpu::FragmentState fragment{};
+			fragment.module = shader;
+			fragment.entryPoint = "fs_volume";
+			fragment.targetCount = 1;
+			fragment.targets = &target;
+			wgpu::RenderPipelineDescriptor desc{};
+			desc.label = "SceneVolume";
+			desc.layout = device.CreatePipelineLayout(&pipelineLayoutDesc);
+			desc.vertex.module = shader;
+			desc.vertex.entryPoint = "vs_volume";
+			desc.primitive.topology = wgpu::PrimitiveTopology::TriangleList;
+			desc.multisample.count = 1;
+			desc.fragment = &fragment;
+			m_volumePipeline = device.CreateRenderPipeline(&desc);
+		}
+
+		{
 			std::array<wgpu::BindGroupLayoutEntry, 2> entries{};
 			entries[0].binding = 0;
 			entries[0].visibility = wgpu::ShaderStage::Fragment;
@@ -318,6 +361,16 @@ namespace ax
 		depthDesc.usage = wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::TextureBinding;
 		m_depth = gpu::create_texture(m_device, depthDesc, "Scene3D");
 		m_depthView = m_depth.CreateView();
+		{
+			wgpu::BindGroupEntry entry{};
+			entry.binding = 0;
+			entry.textureView = m_depthView;
+			wgpu::BindGroupDescriptor groupDesc{};
+			groupDesc.layout = m_volumeLayout;
+			groupDesc.entryCount = 1;
+			groupDesc.entries = &entry;
+			m_volumeGroup = m_device.CreateBindGroup(&groupDesc);
+		}
 
 		std::array<wgpu::BindGroupEntry, 2> entries{};
 		entries[0].binding = 0;
@@ -389,7 +442,7 @@ namespace ax
 			.skyHorizon = { env.skyHorizon, 0.0f },
 			.groundColour = { env.groundColour, 0.0f },
 			.ambient = { env.ambient, 0.0f },
-			.fog = { env.fogDensity, env.fogHeightFalloff, static_cast<float>(env.fogHeight - m_camera.position.y), 0.0f },
+			.fog = { env.fogDensity, env.fogHeightFalloff, static_cast<float>(env.fogHeight - m_camera.position.y), env.lightShafts },
 			.screen = { static_cast<float>(width), static_cast<float>(height), 1.0f / static_cast<float>(width), 1.0f / static_cast<float>(height) },
 			.time = { static_cast<float>(std::fmod(time, 3600.0)), 0.0f, 0.0f, 0.0f },
 			.shadowMatrices = {},
@@ -462,6 +515,26 @@ namespace ax
 			pass.Draw(3);
 			for (auto* layer : m_layers)
 				layer->draw_translucent(pass, frame);
+			pass.End();
+		}
+
+		if (shadows && env.lightShafts > 0.0f)
+		{
+			ZoneScopedN("SceneRenderer::light-shafts");
+			wgpu::RenderPassColorAttachment colour{};
+			colour.view = m_hdrView;
+			colour.depthSlice = wgpu::kDepthSliceUndefined;
+			colour.loadOp = wgpu::LoadOp::Load;
+			colour.storeOp = wgpu::StoreOp::Store;
+			wgpu::RenderPassDescriptor passDesc{};
+			passDesc.label = "SceneLightShafts";
+			passDesc.colorAttachmentCount = 1;
+			passDesc.colorAttachments = &colour;
+			auto pass{ encoder.BeginRenderPass(&passDesc) };
+			pass.SetPipeline(m_volumePipeline);
+			pass.SetBindGroup(0, m_frameGroup);
+			pass.SetBindGroup(1, m_volumeGroup);
+			pass.Draw(3);
 			pass.End();
 		}
 
