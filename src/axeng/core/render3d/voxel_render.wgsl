@@ -101,6 +101,8 @@ fn shade(in: VoxelOut, albedo: vec3f) -> vec3f
 fn fs_voxel_opaque(in: VoxelOut) -> @location(0) vec4f
 {
 	let albedo = textureSample(blockTextures, blockSampler, in.uv, in.layer);
+	// Cut-out faces (leaves) drop their clear texels; opaque textures are solid, so this never removes anything else.
+	if (albedo.a < 0.5) { discard; }
 	return vec4f(shade(in, albedo.rgb), 1.0);
 }
 

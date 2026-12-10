@@ -29,6 +29,9 @@ namespace ax::voxel
 		// Not opaque but drawn (glass, water, leaves): faces go to the translucent list, and faces between two blocks of
 		// the same non-zero group are dropped (no faces inside a body of water).
 		std::uint16_t translucentGroup{ 0 };
+		// Not opaque, but drawn with the opaque faces (depth written, back faces culled) with its texture's clear texels cut
+		// away (leaves, grates): no blending, so it sorts correctly however it is seen.
+		bool cutout{ false };
 	};
 
 	// Bits (little end first), in two 32-bit words:

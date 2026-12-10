@@ -108,7 +108,7 @@ namespace ax::voxel
 						const int ao01{ corner_ao(su0, sv1, solid(-1, 1)) };
 						const auto ambient{ static_cast<std::uint64_t>(ao00 | ao10 << 2 | ao11 << 4 | ao01 << 6) };
 						const auto layer{ static_cast<std::uint64_t>(self.layers[static_cast<std::size_t>(faceIndex)]) };
-						const auto translucent{ static_cast<std::uint64_t>(self.opaque ? 0 : 1) };
+						const auto translucent{ static_cast<std::uint64_t>(self.opaque || self.cutout ? 0 : 1) };
 						key = 1 | ambient << 1 | layer << 9 | translucent << 25;
 						any = true;
 					}

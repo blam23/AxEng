@@ -219,6 +219,32 @@ TEST(VoxelMesher, TranslucentGroupsHideInnerFaces)
 	EXPECT_EQ(waterWater, 0);
 }
 
+TEST(VoxelMesher, CutoutFacesGoWithTheOpaqueOnes)
+{
+	auto look{ appearances() };
+	look[4].cutout = true;	// glass as a cut-out (like leaves)
+	VoxelChunk chunk{};
+	chunk.set(0, 0, 0, 4);
+	chunk.set(1, 0, 0, 4);
+	chunk.set(2, 0, 0, 1);
+	std::array<const VoxelChunk*, 27> chunks{};
+	chunks[13] = &chunk;
+	auto padded{ std::make_unique<PaddedBlocks>() };
+	gather_padded(chunks, *padded);
+	VoxelMesh mesh{};
+	mesh_chunk(*padded, look, mesh);
+	EXPECT_TRUE(mesh.translucent.empty());
+	// No face between the two cut-out blocks, but the stone still shows its face towards them.
+	int between{}, stoneTowards{};
+	for (const auto& quad : mesh.opaque)
+	{
+		if (quad.face() == Face::PosX && quad.x() == 0) ++between;
+		if (quad.face() == Face::NegX && quad.x() == 2) ++stoneTowards;
+	}
+	EXPECT_EQ(between, 0);
+	EXPECT_EQ(stoneTowards, 1);
+}
+
 TEST(VoxelMesher, NeighbourChunksHideBorderFaces)
 {
 	VoxelChunk chunk{ 1 }, east{ 1 };
