@@ -831,18 +831,32 @@ bool ax::Window::init_webgpu(wgpu::BackendType backendType)
 				std::min<std::uint64_t>(supported.maxBufferSize, s_storage_cap));
 			limits.maxStorageBuffersPerShaderStage = std::min<std::uint32_t>(supported.maxStorageBuffersPerShaderStage, 16u);
 			limits.maxComputeWorkgroupStorageSize = supported.maxComputeWorkgroupStorageSize;
+			// 3D renderers bind more (per-frame, per-material, per-object and per-pass groups), write G-buffers and
+			// sample texture arrays: raise these to what the adapter offers, within the WebGPU defaults' spirit.
+			limits.maxBindGroups = std::min<std::uint32_t>(supported.maxBindGroups, 4u);
+			limits.maxVertexBuffers = std::min<std::uint32_t>(supported.maxVertexBuffers, 8u);
+			limits.maxVertexAttributes = std::min<std::uint32_t>(supported.maxVertexAttributes, 16u);
+			limits.maxColorAttachments = std::min<std::uint32_t>(supported.maxColorAttachments, 8u);
+			limits.maxColorAttachmentBytesPerSample = std::min<std::uint32_t>(supported.maxColorAttachmentBytesPerSample, 64u);
+			limits.maxSampledTexturesPerShaderStage = std::min<std::uint32_t>(supported.maxSampledTexturesPerShaderStage, 16u);
+			limits.maxTextureArrayLayers = std::min<std::uint32_t>(supported.maxTextureArrayLayers, 2048u);
+			limits.maxTextureDimension2D = std::min<std::uint32_t>(supported.maxTextureDimension2D, 16384u);
+			limits.maxTextureDimension3D = std::min<std::uint32_t>(supported.maxTextureDimension3D, 2048u);
 		}
 	}
 
 	wgpu::DeviceDescriptor deviceDescriptor{};
 	deviceDescriptor.requiredLimits = &limits;
-	// Timestamp queries time render passes on the GPU for profiling (GpuPassTimer), where the adapter has them.
-	static const auto s_timestamp_query{ wgpu::FeatureName::TimestampQuery };
-	if (m_adapter.HasFeature(s_timestamp_query))
-	{
-		deviceDescriptor.requiredFeatureCount = 1;
-		deviceDescriptor.requiredFeatures = &s_timestamp_query;
-	}
+	// Optional features, each used where the adapter has it: timestamp queries time passes on the GPU for profiling
+	// (GpuPassTimer); the others let 3D renderers draw many objects from GPU-built indirect buffers and filter
+	// floating point textures.
+	std::vector<wgpu::FeatureName> features{};
+	for (const auto feature : { wgpu::FeatureName::TimestampQuery, wgpu::FeatureName::IndirectFirstInstance,
+		wgpu::FeatureName::MultiDrawIndirect, wgpu::FeatureName::Float32Filterable, wgpu::FeatureName::RG11B10UfloatRenderable })
+		if (m_adapter.HasFeature(feature))
+			features.push_back(feature);
+	deviceDescriptor.requiredFeatureCount = features.size();
+	deviceDescriptor.requiredFeatures = features.data();
 
 	// Keeps compiled shaders between runs, so only the first run pays for compiling them.
 #ifndef __EMSCRIPTEN__
@@ -2890,6 +2904,15 @@ bool ax::Window::run_wgpu_render_pass(double delta, std::future<wgpu::SurfaceTex
 			lightingActive = false;
 		m_lightingRan = lightingActive;
 
+		// A renderer with its own targets (a 3D scene) draws first; the scene pass then keeps its colour.
+		const bool underlaid{ m_sceneUnderlayEventHandler.has_subscribers() };
+		if (underlaid)
+		{
+			ZoneScopedN("Window::scene-underlay");
+			m_sceneUnderlayEventHandler.fire({ .delta = delta, .encoder = encoder, .target = targetView, .format = m_surfaceFormat,
+				.sampleCount = m_sampleCount, .width = m_width, .height = m_height, .window = *this });
+		}
+
 		const auto beginScenePass{ [&](bool clear, const char* timing)
 		{
 			wgpu::RenderPassColorAttachment colorAttachment
@@ -2897,7 +2920,7 @@ bool ax::Window::run_wgpu_render_pass(double delta, std::future<wgpu::SurfaceTex
 				.view = targetView,
 				.depthSlice = wgpu::kDepthSliceUndefined,
 				.resolveTarget = nullptr,
-				.loadOp = clear ? wgpu::LoadOp::Clear : wgpu::LoadOp::Load,
+				.loadOp = clear && !underlaid ? wgpu::LoadOp::Clear : wgpu::LoadOp::Load,
 				.storeOp = wgpu::StoreOp::Store,
 				.clearValue = m_clearColor,
 			};

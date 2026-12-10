@@ -42,6 +42,22 @@ namespace ax
 		std::uint32_t slot;
 	};
 
+	// Before the scene pass, with the frame's command encoder: a renderer with its own targets (a 3D scene) encodes its
+	// passes and composites the result into `target`. While anything is subscribed, the scene pass keeps that colour
+	// (loads rather than clears) and the 2D world and interface draw over it.
+	struct WindowSceneUnderlayEvent
+	{
+		double delta;
+		wgpu::CommandEncoder& encoder;
+		// The frame's colour target: `format`, `sampleCount` samples, `width` x `height`.
+		wgpu::TextureView target;
+		wgpu::TextureFormat format;
+		std::uint32_t sampleCount;
+		std::uint32_t width, height;
+		// Window::frame_pass_timing gives timestamp writes for these passes.
+		Window& window;
+	};
+
 	struct WindowUIEvent
 	{
 		double delta;

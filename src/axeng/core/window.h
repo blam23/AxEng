@@ -160,6 +160,13 @@ namespace ax
 			return m_postSceneRenderEventHandler;
 		}
 
+		// Fires before the scene pass with the frame's encoder, for renderers with their own targets (see
+		// WindowSceneUnderlayEvent and docs/3d.md).
+		using SceneUnderlayEventHandler = EventHandler<WindowSceneUnderlayEvent>;
+		SceneUnderlayEventHandler& get_scene_underlay_event_handler() { return m_sceneUnderlayEventHandler; }
+		// Timestamp writes for a pass timed with the frame's other passes (null without timestamp queries).
+		const wgpu::PassTimestampWrites* frame_pass_timing(const char* category) { return m_frameTimer.pass(category); }
+
 		// Fires in the pass that draws unlit world content after lighting has been applied (or, without lighting, at the
 		// end of the scene pass). Draws here are not darkened by the light map: additive effects and emissive particles.
 		// The pass has the surface format, sample_count() samples and depth_format() depth, like the scene pass.
@@ -437,6 +444,7 @@ namespace ax
 		PreRenderEventHandler m_prepareFrameEventHandler;
 		RenderEventHandler m_renderEventHandler;
 		RenderEventHandler m_postSceneRenderEventHandler;
+		SceneUnderlayEventHandler m_sceneUnderlayEventHandler;
 		RenderEventHandler m_postUnlitRenderEventHandler;
 		LightingDrawEventHandler m_lightMapDrawEventHandler;
 		LightingDrawEventHandler m_radianceOccluderDrawEventHandler;
