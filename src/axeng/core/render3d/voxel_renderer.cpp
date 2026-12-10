@@ -24,6 +24,7 @@ namespace
 	static_assert(sizeof(SectionGpu) == 80);
 
 	constexpr std::uint64_t s_initial_pool_quads{ 1u << 18 };	// 2 MiB
+	constexpr std::uint64_t s_cascade_stride{ 256 };	// uniform dynamic offsets are 256-byte aligned
 	constexpr std::uint64_t s_quad_bytes{ sizeof(ax::voxel::VoxelQuad) };
 
 	// True when the box (in local coordinates) is certainly outside the view: all eight corners beyond one clip plane.
@@ -142,6 +143,61 @@ namespace ax
 			desc.multisample.count = 1;
 			desc.fragment = &fragment;
 			(translucent ? m_translucentPipeline : m_opaquePipeline) = m_device.CreateRenderPipeline(&desc);
+		}
+
+		// Shadows: the same quads, depth only, through each cascade's matrix (a uniform at a dynamic offset per cascade).
+		{
+			wgpu::BindGroupLayoutEntry entry{};
+			entry.binding = 0;
+			entry.visibility = wgpu::ShaderStage::Vertex;
+			entry.buffer.type = wgpu::BufferBindingType::Uniform;
+			entry.buffer.hasDynamicOffset = true;
+			entry.buffer.minBindingSize = sizeof(glm::mat4);
+			wgpu::BindGroupLayoutDescriptor cascadeLayoutDesc{};
+			cascadeLayoutDesc.label = "VoxelCascade";
+			cascadeLayoutDesc.entryCount = 1;
+			cascadeLayoutDesc.entries = &entry;
+			m_cascadeLayout = m_device.CreateBindGroupLayout(&cascadeLayoutDesc);
+			wgpu::BufferDescriptor bufferDesc{};
+			bufferDesc.label = "VoxelCascade";
+			bufferDesc.size = s_cascade_stride * SceneRenderer::shadow_cascades;
+			bufferDesc.usage = wgpu::BufferUsage::Uniform | wgpu::BufferUsage::CopyDst;
+			m_cascadeBuffer = gpu::create_buffer(m_device, bufferDesc, "Voxels");
+			wgpu::BindGroupEntry groupEntry{};
+			groupEntry.binding = 0;
+			groupEntry.buffer = m_cascadeBuffer;
+			groupEntry.size = sizeof(glm::mat4);
+			wgpu::BindGroupDescriptor groupDesc{};
+			groupDesc.layout = m_cascadeLayout;
+			groupDesc.entryCount = 1;
+			groupDesc.entries = &groupEntry;
+			m_cascadeGroup = m_device.CreateBindGroup(&groupDesc);
+
+			const std::array<wgpu::BindGroupLayout, 3> shadowLayouts{ scene.shadow_frame_layout(), m_layout, m_cascadeLayout };
+			wgpu::PipelineLayoutDescriptor shadowLayoutDesc{};
+			shadowLayoutDesc.bindGroupLayoutCount = shadowLayouts.size();
+			shadowLayoutDesc.bindGroupLayouts = shadowLayouts.data();
+			wgpu::FragmentState fragment{};
+			fragment.module = shader;
+			fragment.entryPoint = "fs_voxel_shadow";
+			fragment.targetCount = 0;
+			wgpu::DepthStencilState depth{};
+			depth.format = SceneRenderer::shadow_format;
+			depth.depthWriteEnabled = wgpu::OptionalBool::True;
+			depth.depthCompare = wgpu::CompareFunction::Less;
+			depth.depthBias = 2;
+			depth.depthBiasSlopeScale = 1.5f;
+			wgpu::RenderPipelineDescriptor desc{};
+			desc.label = "VoxelsShadow";
+			desc.layout = m_device.CreatePipelineLayout(&shadowLayoutDesc);
+			desc.vertex.module = shader;
+			desc.vertex.entryPoint = "vs_voxel_shadow";
+			desc.primitive.topology = wgpu::PrimitiveTopology::TriangleList;
+			desc.primitive.cullMode = wgpu::CullMode::None;
+			desc.depthStencil = &depth;
+			desc.multisample.count = 1;
+			desc.fragment = &fragment;
+			m_shadowPipeline = m_device.CreateRenderPipeline(&desc);
 		}
 
 		wgpu::SamplerDescriptor samplerDesc{};
@@ -354,6 +410,7 @@ namespace ax
 	{
 		ZoneScopedN("VoxelRenderer::prepare");
 		m_visible.clear();
+		m_casters.clear();
 		std::vector<SectionGpu> sections{};
 		sections.reserve(m_draws.size());
 		const auto cameraTranslation{ glm::translate(glm::dmat4{ 1.0 }, -frame.camera.position) };
@@ -364,15 +421,19 @@ namespace ax
 			const auto found{ m_meshes.find(draw.mesh) };
 			if (found == m_meshes.end()) continue;
 			const glm::mat4 model{ cameraTranslation * draw.localToWorld };
+			const auto section{ static_cast<std::uint32_t>(sections.size()) };
+			sections.push_back({ .model = model, .quadOffset = static_cast<std::uint32_t>(found->second.offset), .pad = {} });
+			if (found->second.opaque > 0)
+				m_casters.push_back({ .section = section, .opaque = found->second.opaque, .model = model, .boundsMin = draw.boundsMin,
+					.boundsMax = draw.boundsMax });
 			if (outside_view(frame.viewProjection * model, draw.boundsMin, draw.boundsMax))
 			{
 				++culled;
 				continue;
 			}
 			const glm::vec3 centre{ model * glm::vec4{ (draw.boundsMin + draw.boundsMax) * 0.5f, 1.0f } };
-			m_visible.push_back({ .section = static_cast<std::uint32_t>(sections.size()), .opaque = found->second.opaque,
+			m_visible.push_back({ .section = section, .opaque = found->second.opaque,
 				.translucent = found->second.translucent, .distance = glm::dot(centre, centre) });
-			sections.push_back({ .model = model, .quadOffset = static_cast<std::uint32_t>(found->second.offset), .pad = {} });
 			quads += found->second.opaque + found->second.translucent;
 		}
 		m_stats = { .meshes = static_cast<std::uint32_t>(m_meshes.size()), .submitted = static_cast<std::uint32_t>(m_draws.size()),
@@ -391,6 +452,23 @@ namespace ax
 			rebuild_group();
 		}
 		m_queue.WriteBuffer(m_sections, 0, sections.data(), sections.size() * sizeof(SectionGpu));
+	}
+
+	void VoxelRenderer::draw_shadow(wgpu::RenderPassEncoder& pass, const SceneFrame& frame, const ShadowCascade& cascade)
+	{
+		if (m_casters.empty() || m_group == nullptr) return;
+		const auto offset{ static_cast<std::uint32_t>(cascade.index * s_cascade_stride) };
+		m_queue.WriteBuffer(m_cascadeBuffer, offset, &cascade.viewProjection, sizeof(glm::mat4));
+		pass.SetPipeline(m_shadowPipeline);
+		pass.SetBindGroup(0, frame.shadowFrameGroup);
+		pass.SetBindGroup(1, m_group);
+		pass.SetBindGroup(2, m_cascadeGroup, 1, &offset);
+		for (const auto& caster : m_casters)
+		{
+			// Orthographic: inside the cascade's box on every side (its depth runs from the sun to past the view).
+			if (outside_view(cascade.viewProjection * caster.model, caster.boundsMin, caster.boundsMax)) continue;
+			pass.Draw(caster.opaque * 6, 1, 0, caster.section);
+		}
 	}
 
 	void VoxelRenderer::draw_opaque(wgpu::RenderPassEncoder& pass, const SceneFrame& frame)

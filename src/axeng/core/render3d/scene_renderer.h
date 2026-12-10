@@ -10,6 +10,7 @@
 #include <glm/glm.hpp>
 #include <webgpu/webgpu_cpp.h>
 
+#include <array>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -58,7 +59,17 @@ namespace ax
 		float fogHeightFalloff{ 0.02f };
 		float fogHeight{ 64.0f };
 		float sunDiscSize{ 0.9995f };	// cosine of the sun disc's angular radius
+		// Sun shadows: cascaded shadow maps reaching this far from the camera (0 turns them off).
+		float shadowDistance{ 256.0f };
+		float shadowStrength{ 1.0f };
 		TonemapSettings tonemap{};
+	};
+
+	// One cascade of the sun's shadow map: what a layer draws into it, camera-relative like the scene.
+	struct ShadowCascade
+	{
+		glm::mat4 viewProjection;
+		std::uint32_t index;
 	};
 
 	// What a layer gets each frame.
@@ -69,6 +80,9 @@ namespace ax
 		std::uint32_t width, height;
 		// Group 0 of every scene pipeline: the frame uniforms (struct Frame in scene_common.wgsl).
 		const wgpu::BindGroup& frameGroup;
+		// Group 0 in shadow passes (SceneRenderer::shadow_frame_layout): the frame uniforms without the shadow map, which
+		// is being drawn.
+		const wgpu::BindGroup& shadowFrameGroup;
 		double time;
 	};
 
@@ -78,6 +92,8 @@ namespace ax
 		virtual ~SceneLayer() = default;
 		// Before the scene pass: uploads and compute work.
 		virtual void prepare(wgpu::CommandEncoder&, const SceneFrame&) {}
+		// In each shadow cascade's depth-only pass (shadow_format, Less, cleared to 1): what casts shadows.
+		virtual void draw_shadow(wgpu::RenderPassEncoder&, const SceneFrame&, const ShadowCascade&) {}
 		// In the scene pass, before the sky: opaque geometry writing depth.
 		virtual void draw_opaque(wgpu::RenderPassEncoder&, const SceneFrame&) {}
 		// In the scene pass, after the sky: blended geometry, depth tested but not written.
@@ -89,6 +105,9 @@ namespace ax
 	public:
 		static constexpr wgpu::TextureFormat hdr_format{ wgpu::TextureFormat::RGBA16Float };
 		static constexpr wgpu::TextureFormat depth_format{ wgpu::TextureFormat::Depth32Float };
+		static constexpr wgpu::TextureFormat shadow_format{ wgpu::TextureFormat::Depth32Float };
+		static constexpr std::uint32_t shadow_cascades{ 3 };
+		static constexpr std::uint32_t shadow_resolution{ 2048 };
 
 		bool init(const wgpu::Device&, const wgpu::Queue&);
 		void shutdown();
@@ -105,6 +124,8 @@ namespace ax
 		// For layers: the frame group's layout, and WGSL to put before their own source (struct Frame, its binding at
 		// group 0, fog and lighting helpers).
 		const wgpu::BindGroupLayout& frame_layout() const noexcept { return m_frameLayout; }
+		// Group 0 for shadow-pass pipelines: binding 0 (the frame uniforms) only.
+		const wgpu::BindGroupLayout& shadow_frame_layout() const noexcept { return m_shadowFrameLayout; }
 		static std::string_view common_shader_source() noexcept;
 		const wgpu::Device& device() const noexcept { return m_device; }
 		const wgpu::Queue& queue() const noexcept { return m_queue; }
@@ -135,7 +156,8 @@ namespace ax
 		SceneEnvironment m_environment{};
 		std::vector<SceneLayer*> m_layers{};
 
-		wgpu::BindGroupLayout m_frameLayout{};
+		wgpu::BindGroupLayout m_frameLayout{}, m_shadowFrameLayout{};
+		wgpu::BindGroup m_shadowFrameGroup{};
 		gpu::TrackedBuffer m_frameBuffer{};
 		wgpu::BindGroup m_frameGroup{};
 		wgpu::RenderPipeline m_skyPipeline{};
@@ -146,6 +168,14 @@ namespace ax
 		gpu::TrackedBuffer m_tonemapBuffer{};
 		std::vector<TonemapPipeline> m_tonemapPipelines{};
 		wgpu::BindGroup m_tonemapGroup{};
+
+		// The sun's shadow map: a depth layer per cascade, and a view of each to draw into.
+		gpu::TrackedTexture m_shadowMap{};
+		std::vector<wgpu::TextureView> m_shadowLayers{};
+		wgpu::TextureView m_shadowView{};
+		wgpu::Sampler m_shadowSampler{};
+		void build_frame_group();
+		std::array<glm::mat4, shadow_cascades> cascade_matrices(float aspect, const glm::vec3& sun, glm::vec4& splits, glm::vec4& texels) const;
 
 		gpu::TrackedTexture m_hdr{};
 		wgpu::TextureView m_hdrView{};

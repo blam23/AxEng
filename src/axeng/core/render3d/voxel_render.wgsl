@@ -31,8 +31,37 @@ const corners = array<vec2f, 4>(vec2f(0.0, 0.0), vec2f(1.0, 0.0), vec2f(1.0, 1.0
 const splitA = array<u32, 6>(0u, 1u, 2u, 0u, 2u, 3u);
 const splitB = array<u32, 6>(1u, 2u, 3u, 1u, 3u, 0u);
 
+// The cascade a shadow pass draws into (group 2, at a dynamic offset).
+struct Cascade
+{
+	viewProjection: mat4x4f,
+};
+@group(2) @binding(0) var<uniform> cascade: Cascade;
+
 @vertex
 fn vs_voxel(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> VoxelOut
+{
+	var out = expand(vertex, instance);
+	out.position = frame.viewProjection * vec4f(out.relative, 1.0);
+	return out;
+}
+
+@vertex
+fn vs_voxel_shadow(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> VoxelOut
+{
+	var out = expand(vertex, instance);
+	out.position = cascade.viewProjection * vec4f(out.relative, 1.0);
+	return out;
+}
+
+@fragment
+fn fs_voxel_shadow(in: VoxelOut)
+{
+	// Cut-out texels cast no shadow.
+	if (textureSampleLevel(blockTextures, blockSampler, in.uv, in.layer, 0.0).a < 0.5) { discard; }
+}
+
+fn expand(vertex: u32, instance: u32) -> VoxelOut
 {
 	let section = sections[instance];
 	let quad = quads[section.quadOffset + vertex / 6u];
@@ -76,7 +105,6 @@ fn vs_voxel(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instanc
 
 	let relative = section.model * vec4f(local, 1.0);
 	var out: VoxelOut;
-	out.position = frame.viewProjection * relative;
 	out.relative = relative.xyz;
 	out.normal = normalize((section.model * vec4f(normal, 0.0)).xyz);
 	out.uv = uv;
@@ -89,7 +117,9 @@ fn shade(in: VoxelOut, albedo: vec3f) -> vec3f
 {
 	let n = normalize(in.normal);
 	let sun = frame.sunDirection.xyz;
-	let direct = max(dot(n, sun), 0.0);
+	let facing = dot(n, sun);
+	var direct = max(facing, 0.0);
+	if (facing > 0.0) { direct *= sun_visibility(in.relative, n); }
 	let occlusion = 0.2 + 0.8 * in.ambient * in.ambient;
 	// Sky light from above, a little bounce from below.
 	let hemisphere = mix(0.45, 1.0, n.y * 0.5 + 0.5);

@@ -48,6 +48,7 @@ namespace ax
 		const VoxelRendererStats& stats() const noexcept { return m_stats; }
 
 		void prepare(wgpu::CommandEncoder&, const SceneFrame&) override;
+		void draw_shadow(wgpu::RenderPassEncoder&, const SceneFrame&, const ShadowCascade&) override;
 		void draw_opaque(wgpu::RenderPassEncoder&, const SceneFrame&) override;
 		void draw_translucent(wgpu::RenderPassEncoder&, const SceneFrame&) override;
 
@@ -69,6 +70,14 @@ namespace ax
 			std::uint32_t opaque, translucent;
 			float distance;
 		};
+		// Every draw this frame (seen or not: things out of view still cast shadows into it).
+		struct Caster
+		{
+			std::uint32_t section;
+			std::uint32_t opaque;
+			glm::mat4 model;
+			glm::vec3 boundsMin, boundsMax;
+		};
 
 		bool allocate(std::uint64_t quads, std::uint64_t& offset);
 		void free_range(std::uint64_t offset, std::uint64_t quads);
@@ -79,7 +88,11 @@ namespace ax
 		wgpu::Device m_device{};
 		wgpu::Queue m_queue{};
 		wgpu::BindGroupLayout m_layout{};
-		wgpu::RenderPipeline m_opaquePipeline{}, m_translucentPipeline{};
+		wgpu::RenderPipeline m_opaquePipeline{}, m_translucentPipeline{}, m_shadowPipeline{};
+		wgpu::BindGroupLayout m_cascadeLayout{};
+		gpu::TrackedBuffer m_cascadeBuffer{};
+		wgpu::BindGroup m_cascadeGroup{};
+		std::vector<Caster> m_casters{};
 		wgpu::Sampler m_sampler{};
 		gpu::TrackedTexture m_textures{};
 		wgpu::TextureView m_textureView{};

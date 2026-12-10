@@ -35,8 +35,11 @@ namespace
 		glm::vec4 fog;
 		glm::vec4 screen;
 		glm::vec4 time;
+		glm::mat4 shadowMatrices[3];
+		glm::vec4 shadowSplits;
+		glm::vec4 shadowTexels;
 	};
-	static_assert(sizeof(FrameGpu) == 2 * 64 + 9 * 16);
+	static_assert(sizeof(FrameGpu) == 5 * 64 + 11 * 16);
 
 	// struct Tonemap in scene_tonemap.wgsl.
 	struct TonemapGpu
@@ -95,16 +98,26 @@ namespace ax
 		m_queue = queue;
 
 		{
-			wgpu::BindGroupLayoutEntry entry{};
-			entry.binding = 0;
-			entry.visibility = wgpu::ShaderStage::Vertex | wgpu::ShaderStage::Fragment | wgpu::ShaderStage::Compute;
-			entry.buffer.type = wgpu::BufferBindingType::Uniform;
-			entry.buffer.minBindingSize = sizeof(FrameGpu);
+			std::array<wgpu::BindGroupLayoutEntry, 3> entries{};
+			entries[0].binding = 0;
+			entries[0].visibility = wgpu::ShaderStage::Vertex | wgpu::ShaderStage::Fragment | wgpu::ShaderStage::Compute;
+			entries[0].buffer.type = wgpu::BufferBindingType::Uniform;
+			entries[0].buffer.minBindingSize = sizeof(FrameGpu);
+			entries[1].binding = 1;
+			entries[1].visibility = wgpu::ShaderStage::Fragment;
+			entries[1].texture.sampleType = wgpu::TextureSampleType::Depth;
+			entries[1].texture.viewDimension = wgpu::TextureViewDimension::e2DArray;
+			entries[2].binding = 2;
+			entries[2].visibility = wgpu::ShaderStage::Fragment;
+			entries[2].sampler.type = wgpu::SamplerBindingType::Comparison;
 			wgpu::BindGroupLayoutDescriptor desc{};
 			desc.label = "SceneFrame";
-			desc.entryCount = 1;
-			desc.entries = &entry;
+			desc.entryCount = entries.size();
+			desc.entries = entries.data();
 			m_frameLayout = device.CreateBindGroupLayout(&desc);
+			desc.label = "SceneShadowFrame";
+			desc.entryCount = 1;
+			m_shadowFrameLayout = device.CreateBindGroupLayout(&desc);
 
 			wgpu::BufferDescriptor bufferDesc{};
 			bufferDesc.label = "SceneFrame";
@@ -112,15 +125,30 @@ namespace ax
 			bufferDesc.usage = wgpu::BufferUsage::Uniform | wgpu::BufferUsage::CopyDst;
 			m_frameBuffer = gpu::create_buffer(device, bufferDesc, "Scene3D");
 
-			wgpu::BindGroupEntry groupEntry{};
-			groupEntry.binding = 0;
-			groupEntry.buffer = m_frameBuffer;
-			groupEntry.size = sizeof(FrameGpu);
-			wgpu::BindGroupDescriptor groupDesc{};
-			groupDesc.layout = m_frameLayout;
-			groupDesc.entryCount = 1;
-			groupDesc.entries = &groupEntry;
-			m_frameGroup = device.CreateBindGroup(&groupDesc);
+			wgpu::TextureDescriptor shadowDesc{};
+			shadowDesc.label = "SceneShadows";
+			shadowDesc.size = { shadow_resolution, shadow_resolution, shadow_cascades };
+			shadowDesc.format = shadow_format;
+			shadowDesc.usage = wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::TextureBinding;
+			m_shadowMap = gpu::create_texture(device, shadowDesc, "Scene3D");
+			wgpu::TextureViewDescriptor arrayView{};
+			arrayView.dimension = wgpu::TextureViewDimension::e2DArray;
+			m_shadowView = m_shadowMap.CreateView(&arrayView);
+			for (std::uint32_t layer{}; layer < shadow_cascades; ++layer)
+			{
+				wgpu::TextureViewDescriptor layerView{};
+				layerView.dimension = wgpu::TextureViewDimension::e2D;
+				layerView.baseArrayLayer = layer;
+				layerView.arrayLayerCount = 1;
+				m_shadowLayers.push_back(m_shadowMap.CreateView(&layerView));
+			}
+			wgpu::SamplerDescriptor samplerDesc{};
+			samplerDesc.label = "SceneShadows";
+			samplerDesc.magFilter = wgpu::FilterMode::Linear;
+			samplerDesc.minFilter = wgpu::FilterMode::Linear;
+			samplerDesc.compare = wgpu::CompareFunction::LessEqual;
+			m_shadowSampler = device.CreateSampler(&samplerDesc);
+			build_frame_group();
 		}
 
 		{
@@ -189,6 +217,70 @@ namespace ax
 	void SceneRenderer::shutdown()
 	{
 		*this = {};
+	}
+
+	void SceneRenderer::build_frame_group()
+	{
+		std::array<wgpu::BindGroupEntry, 3> entries{};
+		entries[0].binding = 0;
+		entries[0].buffer = m_frameBuffer;
+		entries[0].size = sizeof(FrameGpu);
+		entries[1].binding = 1;
+		entries[1].textureView = m_shadowView;
+		entries[2].binding = 2;
+		entries[2].sampler = m_shadowSampler;
+		wgpu::BindGroupDescriptor groupDesc{};
+		groupDesc.layout = m_frameLayout;
+		groupDesc.entryCount = entries.size();
+		groupDesc.entries = entries.data();
+		m_frameGroup = m_device.CreateBindGroup(&groupDesc);
+		groupDesc.layout = m_shadowFrameLayout;
+		groupDesc.entryCount = 1;
+		m_shadowFrameGroup = m_device.CreateBindGroup(&groupDesc);
+	}
+
+	std::array<glm::mat4, SceneRenderer::shadow_cascades> SceneRenderer::cascade_matrices(float aspect, const glm::vec3& sun,
+		glm::vec4& splits, glm::vec4& texels) const
+	{
+		// Each cascade covers a slice of the view out to its split; a sphere round the slice is fitted with an
+		// orthographic box looking along the sun. The box is moved in whole texels in world terms, so shadows hold still
+		// as the camera moves.
+		const float far{ m_environment.shadowDistance };
+		const float edges[shadow_cascades + 1]{ m_camera.nearPlane, far * 0.08f, far * 0.3f, far };
+		splits = { edges[1], edges[2], edges[3], 0.0f };
+		const float tanY{ std::tan(m_camera.verticalFov * 0.5f) }, tanX{ tanY * aspect };
+		const auto forward{ m_camera.forward() };
+		const auto up{ std::abs(sun.y) > 0.99f ? glm::vec3{ 0.0f, 0.0f, 1.0f } : glm::vec3{ 0.0f, 1.0f, 0.0f } };
+		const auto lightRight{ glm::normalize(glm::cross(up, -sun)) };
+		const auto lightUp{ glm::cross(-sun, lightRight) };
+		std::array<glm::mat4, shadow_cascades> out{};
+		for (std::uint32_t index{}; index < shadow_cascades; ++index)
+		{
+			const float a{ edges[index] }, b{ edges[index + 1] };
+			const float middle{ (a + b) * 0.5f };
+			const auto centreRelative{ forward * middle };
+			// The farthest corner of the slice from its centre bounds the sphere.
+			const float radius{ glm::length(glm::vec3{ b * tanX, b * tanY, b - middle }) };
+			const float texel{ 2.0f * radius / static_cast<float>(shadow_resolution) };
+			// Snap the centre to texels in world space, in the light's axes.
+			const auto worldCentre{ m_camera.position + glm::dvec3{ centreRelative } };
+			const auto snap{ [texel](double v) { return std::floor(v / texel) * texel; } };
+			const glm::dvec3 lr{ lightRight }, lu{ lightUp }, ld{ -sun };
+			const auto snapped{ lr * snap(glm::dot(worldCentre, lr)) + lu * snap(glm::dot(worldCentre, lu)) + ld * glm::dot(worldCentre, ld) };
+			const glm::vec3 centre{ snapped - m_camera.position };
+			// Casters up to 300 blocks towards the sun from the slice still shadow it.
+			const float depthReach{ radius + 300.0f };
+			const auto view{ glm::lookAt(centre + sun * depthReach, centre, lightUp) };
+			glm::mat4 projection{ 1.0f };
+			projection[0][0] = 1.0f / radius;
+			projection[1][1] = 1.0f / radius;
+			projection[2][2] = -1.0f / (depthReach + radius);
+			projection[3][2] = 0.0f;
+			out[index] = projection * view;
+			splits[static_cast<int>(index)] = b;
+			texels[static_cast<int>(index)] = texel;
+		}
+		return out;
 	}
 
 	void SceneRenderer::add_layer(SceneLayer* layer)
@@ -283,7 +375,12 @@ namespace ax
 		const auto viewProjection{ m_camera.view_projection(aspect) };
 		const auto& env{ m_environment };
 		const auto sun{ glm::normalize(env.sunDirection) };
-		const FrameGpu frameData{
+		// No sun shadows with the sun below the horizon (or turned off).
+		const bool shadows{ env.shadowDistance > 0.0f && env.shadowStrength > 0.0f && sun.y > 0.02f };
+		glm::vec4 splits{}, texels{};
+		const auto cascades{ cascade_matrices(aspect, sun, splits, texels) };
+		splits.w = shadows ? env.shadowStrength : 0.0f;
+		FrameGpu frameData{
 			.viewProjection = viewProjection,
 			.inverseViewProjection = glm::inverse(viewProjection),
 			.sunDirection = { sun, env.sunDiscSize },
@@ -295,7 +392,11 @@ namespace ax
 			.fog = { env.fogDensity, env.fogHeightFalloff, static_cast<float>(env.fogHeight - m_camera.position.y), 0.0f },
 			.screen = { static_cast<float>(width), static_cast<float>(height), 1.0f / static_cast<float>(width), 1.0f / static_cast<float>(height) },
 			.time = { static_cast<float>(std::fmod(time, 3600.0)), 0.0f, 0.0f, 0.0f },
+			.shadowMatrices = {},
+			.shadowSplits = splits,
+			.shadowTexels = texels,
 		};
+		for (std::uint32_t index{}; index < shadow_cascades; ++index) frameData.shadowMatrices[index] = cascades[index];
 		m_queue.WriteBuffer(m_frameBuffer, 0, &frameData, sizeof(frameData));
 
 		const TonemapGpu tonemapData{
@@ -311,9 +412,28 @@ namespace ax
 		m_queue.WriteBuffer(m_tonemapBuffer, 0, &tonemapData, sizeof(tonemapData));
 
 		const SceneFrame frame{ .camera = m_camera, .viewProjection = viewProjection, .width = width, .height = height,
-			.frameGroup = m_frameGroup, .time = time };
+			.frameGroup = m_frameGroup, .shadowFrameGroup = m_shadowFrameGroup, .time = time };
 		for (auto* layer : m_layers)
 			layer->prepare(encoder, frame);
+
+		// The sun's shadow map, a cascade at a time (cleared even without shadows, so sampling finds it lit).
+		for (std::uint32_t index{}; index < shadow_cascades; ++index)
+		{
+			ZoneScopedN("SceneRenderer::shadow-pass");
+			wgpu::RenderPassDepthStencilAttachment depth{};
+			depth.view = m_shadowLayers[index];
+			depth.depthLoadOp = wgpu::LoadOp::Clear;
+			depth.depthStoreOp = wgpu::StoreOp::Store;
+			depth.depthClearValue = 1.0f;
+			wgpu::RenderPassDescriptor passDesc{};
+			passDesc.label = "SceneShadow";
+			passDesc.depthStencilAttachment = &depth;
+			auto pass{ encoder.BeginRenderPass(&passDesc) };
+			if (shadows)
+				for (auto* layer : m_layers)
+					layer->draw_shadow(pass, frame, { .viewProjection = cascades[index], .index = index });
+			pass.End();
+		}
 
 		{
 			ZoneScopedN("SceneRenderer::scene-pass");
