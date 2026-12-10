@@ -133,6 +133,9 @@ namespace ax::fixed
 	constexpr Angle atan2(std::int64_t y, std::int64_t x) noexcept
 	{
 		if (x == 0 && y == 0) return 0;
+		// Exact on the axes (CORDIC leaves a residual of a few units there).
+		if (y == 0) return x > 0 ? 0 : angle_half;
+		if (x == 0) return y > 0 ? angle_quarter : angle_quarter * 3;
 		Angle angle{};
 		if (x < 0)
 		{

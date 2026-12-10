@@ -82,6 +82,11 @@ TEST(Fixed, Atan2InvertsSineAndCosine)
 	// A unit of angle is 1/2^32 of a turn; the Q30 inputs limit this to a few hundred units (about 1e-7 rad).
 	EXPECT_LT(worst, 2048);
 	EXPECT_EQ(fx::atan2(0, 0), 0u);
+	// Exact on the axes.
+	EXPECT_EQ(fx::atan2(0, 12345), 0u);
+	EXPECT_EQ(fx::atan2(0, -7), angle_half);
+	EXPECT_EQ(fx::atan2(3, 0), angle_quarter);
+	EXPECT_EQ(fx::atan2(-3, 0), angle_quarter * 3);
 	EXPECT_LT(angle_distance(fx::atan2(5, 0), angle_quarter), 4);
 	EXPECT_LT(angle_distance(fx::atan2(0, -5), angle_half), 4);
 	EXPECT_LT(angle_distance(fx::atan2(-1'000'000'000'000, 0), angle_quarter * 3), 4);
