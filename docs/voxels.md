@@ -1,0 +1,48 @@
+# Voxels
+
+`src/axeng/core/voxel/` stores and meshes voxel chunks. It is generic: a block is a 16-bit id, and what each id
+looks like is the application's choice.
+
+## Chunks (`voxel_chunk.h`)
+
+- **Size and indexing:** a chunk is 32x32x32 voxels. `voxel_index(x, y, z)` puts x fastest, then z, then y. Id 0
+  (`empty_block`) is air.
+- **Palette compression:**
+  - Each voxel stores an index into the chunk's palette, 0, 1, 2, 4, 8 or 16 bits wide. Widths divide 64, so no index
+    straddles a word.
+  - `set` grows the palette and widens the indices as needed.
+  - `compact()` drops unused entries and narrows them again, keeping the entries' order.
+- **Deterministic** (no floating point, no unordered containers), so simulations can own chunks:
+  - `content_hash()` is a sum of per-voxel hashes, updated on every `set`. It depends only on which block is where,
+    not on the palette's layout or the history of edits, so lockstep peers can compare chunks cheaply.
+  - `write` / `read` serialise the palette and packed indices, little-endian. `read` refuses truncated or
+    inconsistent data, and leaves the chunk empty.
+  - `copy_from` builds the palette in first-appearance order.
+
+## Meshing (`voxel_mesher.h`)
+
+- **Input:** `gather_padded` builds the chunk plus a one-voxel border from its 26 neighbours. A missing neighbour reads
+  as a given block, air by default. `mesh_chunk` then turns that into quads.
+- **Face rules:** a face is emitted where a visible block meets a non-opaque one.
+  - Faces between two translucent blocks of the same `translucentGroup` are dropped, so there are no faces inside a
+    body of water.
+  - Opaque faces and translucent faces go to separate lists.
+- **Ambient occlusion:** baked per corner from the three voxels around it in the layer the face looks into. The
+  values run 0..3.
+- **Greedy merging:** within each slice, faces with the same texture layer, ambient occlusion and translucency merge
+  into rectangles of up to 32x32.
+- **`VoxelQuad`:** 8 bytes, holding the position, size, face, the four corners' occlusion and the texture layer (bit
+  layout in the header). The voxel renderer expands these on the GPU (see [3d.md](3d.md)).
+- **Determinism:** the same input always gives the same quads in the same order.
+
+## Tests
+
+`src/tests/core/test_voxel.cpp` covers:
+- palette growth and random edits
+- hash independence from history
+- compaction
+- serialisation round trips and malformed data
+- single blocks, full chunks and occlusion
+- translucent groups
+- neighbour borders
+- determinism
