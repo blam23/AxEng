@@ -1,0 +1,251 @@
+#include <gtest/gtest.h>
+
+#include "axeng/core/fixed/random.h"
+#include "axeng/core/voxel/voxel_chunk.h"
+#include "axeng/core/voxel/voxel_mesher.h"
+
+#include <memory>
+
+using namespace ax::voxel;
+
+namespace
+{
+	// Block 1 opaque stone, 2 opaque dirt, 3 water (translucent group 1), 4 glass (group 2).
+	std::vector<BlockAppearance> appearances()
+	{
+		std::vector<BlockAppearance> out(5);
+		out[1] = { .layers = { 1, 1, 1, 1, 1, 1 }, .visible = true, .opaque = true };
+		out[2] = { .layers = { 2, 2, 3, 2, 2, 2 }, .visible = true, .opaque = true };
+		out[3] = { .layers = { 4, 4, 4, 4, 4, 4 }, .visible = true, .opaque = false, .translucentGroup = 1 };
+		out[4] = { .layers = { 5, 5, 5, 5, 5, 5 }, .visible = true, .opaque = false, .translucentGroup = 2 };
+		return out;
+	}
+
+	VoxelMesh mesh_alone(const VoxelChunk& chunk)
+	{
+		std::array<const VoxelChunk*, 27> chunks{};
+		chunks[13] = &chunk;
+		auto padded{ std::make_unique<PaddedBlocks>() };
+		gather_padded(chunks, *padded);
+		const auto look{ appearances() };
+		VoxelMesh mesh{};
+		mesh_chunk(*padded, look, mesh);
+		return mesh;
+	}
+}
+
+TEST(VoxelChunk, SetGetAndPaletteGrowth)
+{
+	VoxelChunk chunk{};
+	EXPECT_TRUE(chunk.empty());
+	ax::fixed::Pcg32 rng{ 7 };
+	std::vector<BlockId> expected(chunk_volume, empty_block);
+	for (int i{}; i < 20'000; ++i)
+	{
+		const auto index{ static_cast<int>(rng.below(chunk_volume)) };
+		const auto block{ static_cast<BlockId>(rng.below(300)) };
+		const auto previous{ chunk.set_index(index, block) };
+		EXPECT_EQ(previous, expected[static_cast<std::size_t>(index)]);
+		expected[static_cast<std::size_t>(index)] = block;
+	}
+	std::int32_t solid{};
+	for (int index{}; index < chunk_volume; ++index)
+	{
+		EXPECT_EQ(chunk.get_index(index), expected[static_cast<std::size_t>(index)]);
+		solid += expected[static_cast<std::size_t>(index)] != empty_block ? 1 : 0;
+	}
+	EXPECT_EQ(chunk.solid_count(), solid);
+}
+
+TEST(VoxelChunk, HashDependsOnlyOnContents)
+{
+	VoxelChunk a{}, b{};
+	a.set(1, 2, 3, 5);
+	a.set(4, 5, 6, 9);
+	a.set(1, 2, 3, 7);
+	b.set(4, 5, 6, 9);
+	b.set(1, 2, 3, 7);
+	EXPECT_EQ(a.content_hash(), b.content_hash());
+	EXPECT_EQ(a, b);
+	a.compact();
+	EXPECT_EQ(a.content_hash(), b.content_hash());
+	b.set(1, 2, 3, empty_block);
+	EXPECT_NE(a.content_hash(), b.content_hash());
+	// Filling and clearing come back to the empty chunk's hash.
+	VoxelChunk c{ 3 };
+	c.fill(empty_block);
+	EXPECT_EQ(c.content_hash(), VoxelChunk{}.content_hash());
+	VoxelChunk d{};
+	for (int index{}; index < chunk_volume; ++index) d.set_index(index, 3);
+	EXPECT_EQ(d.content_hash(), VoxelChunk{ 3 }.content_hash());
+}
+
+TEST(VoxelChunk, CompactShrinksToUniform)
+{
+	VoxelChunk chunk{};
+	chunk.set(0, 0, 0, 4);
+	chunk.set(0, 0, 0, empty_block);
+	EXPECT_FALSE(chunk.uniform());
+	chunk.compact();
+	EXPECT_TRUE(chunk.uniform());
+	EXPECT_TRUE(chunk.empty());
+}
+
+TEST(VoxelChunk, SerialisationRoundTrips)
+{
+	ax::fixed::Pcg32 rng{ 11 };
+	for (int blocks : { 1, 2, 3, 17, 300 })
+	{
+		VoxelChunk chunk{};
+		for (int i{}; i < 5000; ++i)
+		{
+			const auto index{ static_cast<int>(rng.below(chunk_volume)) };
+			chunk.set_index(index, static_cast<BlockId>(rng.below(static_cast<std::uint32_t>(blocks))));
+		}
+		std::vector<std::uint8_t> bytes{};
+		chunk.write(bytes);
+		VoxelChunk back{};
+		std::size_t offset{};
+		ASSERT_TRUE(back.read(bytes, offset));
+		EXPECT_EQ(offset, bytes.size());
+		EXPECT_EQ(back, chunk);
+		// Writing again gives the same bytes.
+		std::vector<std::uint8_t> again{};
+		back.write(again);
+		EXPECT_EQ(again, bytes);
+	}
+}
+
+TEST(VoxelChunk, MalformedDataIsRefused)
+{
+	VoxelChunk chunk{};
+	chunk.set(3, 3, 3, 2);
+	std::vector<std::uint8_t> bytes{};
+	chunk.write(bytes);
+	for (std::size_t cut{}; cut < bytes.size(); cut += 97)
+	{
+		VoxelChunk back{ 5 };
+		std::size_t offset{};
+		EXPECT_FALSE(back.read(std::span{ bytes }.first(cut), offset));
+		EXPECT_TRUE(back.empty());
+	}
+	// An index past the palette.
+	VoxelChunk two{};
+	two.set(0, 0, 0, 1);
+	two.set(1, 0, 0, 2);
+	std::vector<std::uint8_t> three{};
+	two.write(three);
+	three[three.size() - 1] = 0xFF;
+	VoxelChunk back{};
+	std::size_t offset{};
+	EXPECT_FALSE(back.read(three, offset));
+}
+
+TEST(VoxelMesher, SingleBlockHasSixOpenFaces)
+{
+	VoxelChunk chunk{};
+	chunk.set(4, 5, 6, 1);
+	const auto mesh{ mesh_alone(chunk) };
+	ASSERT_EQ(mesh.opaque.size(), 6u);
+	EXPECT_TRUE(mesh.translucent.empty());
+	for (const auto& quad : mesh.opaque)
+	{
+		EXPECT_EQ(quad.x(), 4);
+		EXPECT_EQ(quad.y(), 5);
+		EXPECT_EQ(quad.z(), 6);
+		EXPECT_EQ(quad.width(), 1);
+		EXPECT_EQ(quad.height(), 1);
+		EXPECT_EQ(quad.ambient(), 0xFF);
+		EXPECT_EQ(quad.layer(), 1);
+	}
+}
+
+TEST(VoxelMesher, FullChunkMergesToSixQuads)
+{
+	const auto mesh{ mesh_alone(VoxelChunk{ 1 }) };
+	ASSERT_EQ(mesh.opaque.size(), 6u);
+	for (const auto& quad : mesh.opaque)
+	{
+		EXPECT_EQ(quad.width(), chunk_size);
+		EXPECT_EQ(quad.height(), chunk_size);
+	}
+}
+
+TEST(VoxelMesher, NeighboursHideFacesAndCastOcclusion)
+{
+	// A 3x3 floor with one block standing on its centre.
+	VoxelChunk chunk{};
+	for (int x{}; x < 3; ++x)
+		for (int z{}; z < 3; ++z)
+			chunk.set(x, 0, z, 1);
+	chunk.set(1, 1, 1, 2);
+	const auto mesh{ mesh_alone(chunk) };
+	int topFaces{}, darkened{};
+	for (const auto& quad : mesh.opaque)
+	{
+		if (quad.face() != Face::PosY || quad.y() != 0) continue;
+		topFaces += quad.width() * quad.height();
+		if (quad.ambient() != 0xFF) ++darkened;
+	}
+	// The centre's top is covered; the eight others are all next to the standing block.
+	EXPECT_EQ(topFaces, 8);
+	EXPECT_GT(darkened, 0);
+	// The standing block uses its top layer upwards.
+	bool sawTop{ false };
+	for (const auto& quad : mesh.opaque)
+		if (quad.face() == Face::PosY && quad.y() == 1)
+		{
+			EXPECT_EQ(quad.layer(), 3);
+			sawTop = true;
+		}
+	EXPECT_TRUE(sawTop);
+}
+
+TEST(VoxelMesher, TranslucentGroupsHideInnerFaces)
+{
+	VoxelChunk chunk{};
+	chunk.set(0, 0, 0, 3);
+	chunk.set(1, 0, 0, 3);
+	chunk.set(2, 0, 0, 4);
+	const auto mesh{ mesh_alone(chunk) };
+	EXPECT_TRUE(mesh.opaque.empty());
+	int waterGlass{}, waterWater{};
+	for (const auto& quad : mesh.translucent)
+	{
+		if (quad.face() == Face::PosX && quad.x() == 1) ++waterGlass;
+		if (quad.face() == Face::PosX && quad.x() == 0) ++waterWater;
+	}
+	EXPECT_EQ(waterGlass, 1);
+	EXPECT_EQ(waterWater, 0);
+}
+
+TEST(VoxelMesher, NeighbourChunksHideBorderFaces)
+{
+	VoxelChunk chunk{ 1 }, east{ 1 };
+	std::array<const VoxelChunk*, 27> chunks{};
+	chunks[13] = &chunk;
+	chunks[14] = &east;	// +X
+	auto padded{ std::make_unique<PaddedBlocks>() };
+	gather_padded(chunks, *padded);
+	const auto look{ appearances() };
+	VoxelMesh mesh{};
+	mesh_chunk(*padded, look, mesh);
+	EXPECT_EQ(mesh.opaque.size(), 5u);
+	for (const auto& quad : mesh.opaque)
+		EXPECT_NE(quad.face(), Face::PosX);
+}
+
+TEST(VoxelMesher, Deterministic)
+{
+	VoxelChunk chunk{};
+	ax::fixed::Pcg32 rng{ 3 };
+	for (int i{}; i < 8000; ++i)
+		chunk.set_index(static_cast<int>(rng.below(chunk_volume)), static_cast<BlockId>(rng.below(5)));
+	const auto a{ mesh_alone(chunk) }, b{ mesh_alone(chunk) };
+	EXPECT_EQ(a.opaque, b.opaque);
+	EXPECT_EQ(a.translucent, b.translucent);
+	std::uint64_t hash{ ax::fixed::fnv_basis };
+	hash = ax::fixed::fnv(hash, a.opaque.data(), a.opaque.size() * sizeof(VoxelQuad));
+	hash = ax::fixed::fnv(hash, a.translucent.data(), a.translucent.size() * sizeof(VoxelQuad));
+	EXPECT_NE(hash, ax::fixed::fnv_basis);
+}

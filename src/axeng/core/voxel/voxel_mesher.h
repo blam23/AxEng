@@ -1,0 +1,86 @@
+#pragma once
+
+// Builds a chunk's visible faces as greedily merged quads with per-corner ambient occlusion baked in. Each quad packs
+// into 8 bytes (VoxelQuad), which the voxel renderer reads from a storage buffer (vertex pulling), so a chunk's mesh
+// is small and quick to upload. See docs/voxels.md.
+
+#include "axeng/core/voxel/voxel_chunk.h"
+
+#include <array>
+#include <cstdint>
+#include <span>
+#include <vector>
+
+namespace ax::voxel
+{
+	// Faces: +X, -X, +Y, -Y, +Z, -Z.
+	enum class Face : std::uint8_t { PosX, NegX, PosY, NegY, PosZ, NegZ };
+	constexpr int face_count{ 6 };
+
+	// How a block looks to the mesher, indexed by block id.
+	struct BlockAppearance
+	{
+		// Texture array layer for each face (Face order).
+		std::array<std::uint16_t, face_count> layers{};
+		// Drawn at all (empty and invisible blocks are not).
+		bool visible{ false };
+		// Hides the faces of neighbours against it and casts ambient occlusion.
+		bool opaque{ false };
+		// Not opaque but drawn (glass, water, leaves): faces go to the translucent list, and faces between two blocks of
+		// the same non-zero group are dropped (no faces inside a body of water).
+		std::uint16_t translucentGroup{ 0 };
+	};
+
+	// Bits (little end first), in two 32-bit words:
+	//   lo: x 6, y 6, z 6 (the quad's minimum voxel), width - 1: 5, height - 1: 5, face 3
+	//   hi: ambient occlusion 8 (2 bits a corner, 0 darkest .. 3 open; corners (0,0) (1,0) (1,1) (0,1) in the face's
+	//       (u, v) axes), texture layer 16, spare 8.
+	// A face of axis d spans u = (d + 1) % 3 and v = (d + 2) % 3.
+	struct VoxelQuad
+	{
+		std::uint32_t lo{}, hi{};
+
+		static VoxelQuad pack(int x, int y, int z, int width, int height, Face face, std::uint8_t ambient, std::uint16_t layer) noexcept
+		{
+			return {
+				static_cast<std::uint32_t>(x) | static_cast<std::uint32_t>(y) << 6 | static_cast<std::uint32_t>(z) << 12
+					| static_cast<std::uint32_t>(width - 1) << 18 | static_cast<std::uint32_t>(height - 1) << 23
+					| static_cast<std::uint32_t>(face) << 28,
+				static_cast<std::uint32_t>(ambient) | static_cast<std::uint32_t>(layer) << 8,
+			};
+		}
+		int x() const noexcept { return static_cast<int>(lo & 63); }
+		int y() const noexcept { return static_cast<int>((lo >> 6) & 63); }
+		int z() const noexcept { return static_cast<int>((lo >> 12) & 63); }
+		int width() const noexcept { return static_cast<int>((lo >> 18) & 31) + 1; }
+		int height() const noexcept { return static_cast<int>((lo >> 23) & 31) + 1; }
+		Face face() const noexcept { return static_cast<Face>((lo >> 28) & 7); }
+		std::uint8_t ambient() const noexcept { return static_cast<std::uint8_t>(hi & 255); }
+		std::uint16_t layer() const noexcept { return static_cast<std::uint16_t>(hi >> 8); }
+		bool operator==(const VoxelQuad&) const noexcept = default;
+	};
+	static_assert(sizeof(VoxelQuad) == 8);
+
+	// The chunk's blocks with a one-voxel border from its neighbours: (chunk_size + 2)^3, x fastest, then z, then y,
+	// with (0, 0, 0) at the chunk's (-1, -1, -1).
+	constexpr int padded_size{ chunk_size + 2 };
+	constexpr int padded_volume{ padded_size * padded_size * padded_size };
+	constexpr int padded_index(int x, int y, int z) noexcept { return ((y + 1) * padded_size + (z + 1)) * padded_size + (x + 1); }
+	using PaddedBlocks = std::array<BlockId, padded_volume>;
+
+	// Fills `out` from a chunk and its 26 neighbours, indexed (dx + 1) + (dz + 1) * 3 + (dy + 1) * 9 for offsets in
+	// [-1, 1] (13 is the chunk itself). A missing neighbour (null) reads as `missing`.
+	void gather_padded(std::span<const VoxelChunk* const, 27> chunks, PaddedBlocks& out, BlockId missing = empty_block);
+
+	struct VoxelMesh
+	{
+		std::vector<VoxelQuad> opaque{};
+		std::vector<VoxelQuad> translucent{};
+		void clear() { opaque.clear(); translucent.clear(); }
+		bool empty() const noexcept { return opaque.empty() && translucent.empty(); }
+	};
+
+	// Meshes the chunk in `blocks`. Blocks beyond `appearance` are treated as invisible. Deterministic: the same input
+	// always gives the same quads in the same order.
+	void mesh_chunk(const PaddedBlocks& blocks, std::span<const BlockAppearance> appearance, VoxelMesh& out);
+}
