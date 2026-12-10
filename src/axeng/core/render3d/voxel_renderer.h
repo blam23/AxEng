@@ -51,6 +51,8 @@ namespace ax
 		void draw_shadow(wgpu::RenderPassEncoder&, const SceneFrame&, const ShadowCascade&) override;
 		void draw_opaque(wgpu::RenderPassEncoder&, const SceneFrame&) override;
 		void draw_translucent(wgpu::RenderPassEncoder&, const SceneFrame&) override;
+		void end_frame() override;
+		void forget_view(std::uint32_t view) override;
 
 	private:
 		struct Mesh
@@ -79,10 +81,24 @@ namespace ax
 			glm::vec3 boundsMin, boundsMax;
 		};
 
+		// What one view (SceneFrame::view) draws with: the frame's sections as it sees them, and its cascades.
+		struct View
+		{
+			gpu::TrackedBuffer sections{};
+			std::uint64_t sectionCapacity{};
+			wgpu::BindGroup group{};
+			gpu::TrackedBuffer cascadeBuffer{};
+			wgpu::BindGroup cascadeGroup{};
+			std::vector<Visible> visible{};
+			std::vector<Caster> casters{};
+		};
+		View& view(std::uint32_t);
+		void rebuild_group(View&);
+
 		bool allocate(std::uint64_t quads, std::uint64_t& offset);
 		void free_range(std::uint64_t offset, std::uint64_t quads);
 		bool grow_pool(std::uint64_t minimumQuads);
-		void rebuild_group();
+		void rebuild_groups();
 
 		SceneRenderer* m_scene{};
 		wgpu::Device m_device{};
@@ -90,9 +106,6 @@ namespace ax
 		wgpu::BindGroupLayout m_layout{};
 		wgpu::RenderPipeline m_opaquePipeline{}, m_translucentPipeline{}, m_shadowPipeline{};
 		wgpu::BindGroupLayout m_cascadeLayout{};
-		gpu::TrackedBuffer m_cascadeBuffer{};
-		wgpu::BindGroup m_cascadeGroup{};
-		std::vector<Caster> m_casters{};
 		wgpu::Sampler m_sampler{};
 		gpu::TrackedTexture m_textures{};
 		wgpu::TextureView m_textureView{};
@@ -101,14 +114,12 @@ namespace ax
 		std::uint64_t m_poolCapacity{};	// quads
 		std::uint64_t m_poolUsed{};
 		std::map<std::uint64_t, std::uint64_t> m_free{};	// offset -> length, in quads
-		gpu::TrackedBuffer m_sections{};
-		std::uint64_t m_sectionCapacity{};
-		wgpu::BindGroup m_group{};
+		std::map<std::uint32_t, View> m_views{};
 
 		std::map<VoxelMeshId, Mesh> m_meshes{};
 		VoxelMeshId m_nextId{ 1 };
+		// This frame's draws, for every view; cleared at the end of the frame.
 		std::vector<Draw> m_draws{};
-		std::vector<Visible> m_visible{};
 		VoxelRendererStats m_stats{};
 	};
 }

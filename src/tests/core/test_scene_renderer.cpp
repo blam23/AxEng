@@ -236,3 +236,57 @@ TEST_F(SceneRendererTest, ReleasedMeshSpaceIsReused)
 	render();
 	EXPECT_EQ(m_voxels.stats().poolQuads, 6u);
 }
+
+TEST_F(SceneRendererTest, InsetShowsItsOwnCameraInItsRectangle)
+{
+	// The main camera looks along -Z at sky; a block lies behind it, which an inset camera turned round sees.
+	const auto mesh{ red_block() };
+	ASSERT_NE(mesh, ax::invalid_voxel_mesh);
+	const auto behind{ glm::translate(glm::dmat4{ 1.0 }, glm::dvec3{ -0.5, -0.5, 2.5 }) };
+	const auto id{ m_scene.add_inset() };
+	auto* inset{ m_scene.inset(id) };
+	ASSERT_NE(inset, nullptr);
+	inset->camera.yaw = 3.14159265f;
+	inset->x = 80;
+	inset->y = 16;
+	inset->width = 32;
+	inset->height = 32;
+	m_voxels.draw(mesh, behind, glm::vec3{ 0.0f }, glm::vec3{ 1.0f });
+	const auto image{ render() };
+	// The block fills the inset's middle; outside it the main view's sky is untouched.
+	const auto inside{ image.at(96, 32) };
+	EXPECT_GT(inside[0], inside[2] + 40) << inside[0] << "," << inside[1] << "," << inside[2];
+	const auto sky{ image.at(64, 64) };
+	EXPECT_GT(sky[2], sky[0]);
+	const auto beside{ image.at(70, 32) };
+	EXPECT_GT(beside[2], beside[0]);
+	// The main view's statistics: the block is behind it.
+	EXPECT_EQ(m_voxels.stats().drawn, 0u);
+}
+
+TEST_F(SceneRendererTest, InsetsHangingOffTheFrameAreCutAndRemovedOnesGo)
+{
+	const auto mesh{ red_block() };
+	const auto inFront{ glm::translate(glm::dmat4{ 1.0 }, glm::dvec3{ -0.5, -0.5, -3.5 }) };
+	const auto id{ m_scene.add_inset() };
+	auto* inset{ m_scene.inset(id) };
+	ASSERT_NE(inset, nullptr);
+	// Mostly off the bottom right corner, with shadows off.
+	inset->x = 112;
+	inset->y = 112;
+	inset->width = 64;
+	inset->height = 64;
+	inset->shadows = false;
+	m_voxels.draw(mesh, inFront, glm::vec3{ 0.0f }, glm::vec3{ 1.0f });
+	auto image{ render() };
+	// The main view shows the block; the inset's visible corner shows sky (its camera looks above the block's edge).
+	EXPECT_GT(image.at(64, 64)[0], image.at(64, 64)[2] + 40);
+	EXPECT_GT(image.at(120, 120)[2], image.at(120, 120)[0]);
+
+	m_scene.remove_inset(id);
+	EXPECT_EQ(m_scene.inset(id), nullptr);
+	EXPECT_EQ(m_scene.inset_count(), 0u);
+	// Nothing was drawn this frame: the block is gone (draws last a frame).
+	image = render();
+	EXPECT_GT(image.at(64, 64)[2], image.at(64, 64)[0]);
+}

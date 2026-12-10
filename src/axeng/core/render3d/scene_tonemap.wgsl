@@ -8,8 +8,7 @@ struct Tonemap
 	white: f32,
 	contrast: f32,
 	saturation: f32,
-	pad0: f32,
-	pad1: f32,
+	offset: vec2f,	// where the view's top left is in the target (an inset's corner)
 };
 
 @group(0) @binding(0) var hdr: texture_2d<f32>;
@@ -109,7 +108,7 @@ fn linear_to_srgb(c: vec3f) -> vec3f
 @fragment
 fn fs_tonemap(in: Out) -> @location(0) vec4f
 {
-	var colour = textureLoad(hdr, vec2i(in.position.xy), 0).rgb * settings.exposure;
+	var colour = textureLoad(hdr, vec2i(in.position.xy - settings.offset), 0).rgb * settings.exposure;
 	switch (settings.op)
 	{
 		case 0u: { colour = aces_fitted(colour); }

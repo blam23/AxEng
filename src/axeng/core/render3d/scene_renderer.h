@@ -74,9 +74,12 @@ namespace ax
 		std::uint32_t index;
 	};
 
-	// What a layer gets each frame.
+	// What a layer gets each frame, once for each view drawn (the main view, then each visible inset).
 	struct SceneFrame
 	{
+		// 0 for the main view, an inset's id for an inset. Layers that keep per-frame GPU data (written with
+		// Queue::WriteBuffer, which lands before any of the frame's passes run) keep one set per view.
+		std::uint32_t view;
 		const Camera3D& camera;
 		glm::mat4 viewProjection;
 		std::uint32_t width, height;
@@ -100,7 +103,27 @@ namespace ax
 		virtual void draw_opaque(wgpu::RenderPassEncoder&, const SceneFrame&) {}
 		// In the scene pass, after the sky: blended geometry, depth tested but not written.
 		virtual void draw_translucent(wgpu::RenderPassEncoder&, const SceneFrame&) {}
+		// After every view of the frame is drawn.
+		virtual void end_frame() {}
+		// A view (an inset) is gone: drop anything kept for it.
+		virtual void forget_view(std::uint32_t) {}
 	};
+
+	// A picture in picture: the same scene from another camera, rendered at its own size and drawn over the frame in a
+	// rectangle (after the main view, before the interface). Insets cost a scene render each (and a shadow map of their
+	// own when they have shadows), so keep them small.
+	struct SceneInset
+	{
+		Camera3D camera{};
+		// Where it goes in the frame, in pixels from the top left. It may hang off the edges (that part is cut off);
+		// nothing is drawn while either size is 0.
+		std::int32_t x{}, y{};
+		std::uint32_t width{}, height{};
+		bool visible{ true };
+		// Sun shadows (from a smaller shadow map than the main view's).
+		bool shadows{ true };
+	};
+	using SceneInsetId = std::uint32_t;
 
 	class SceneRenderer
 	{
@@ -110,6 +133,7 @@ namespace ax
 		static constexpr wgpu::TextureFormat shadow_format{ wgpu::TextureFormat::Depth32Float };
 		static constexpr std::uint32_t shadow_cascades{ 3 };
 		static constexpr std::uint32_t shadow_resolution{ 2048 };
+		static constexpr std::uint32_t inset_shadow_resolution{ 1024 };
 
 		bool init(const wgpu::Device&, const wgpu::Queue&);
 		void shutdown();
@@ -139,9 +163,46 @@ namespace ax
 		void encode(const WindowSceneUnderlayEvent&, double time);
 
 		// The HDR colour of the last frame (for tests and debugging).
-		const wgpu::Texture& hdr_texture() const noexcept { return m_hdr; }
+		const wgpu::Texture& hdr_texture() const noexcept { return m_main.hdr; }
+
+		// Insets (picture in picture); ids start at 1 and are not reused. inset() is null for an unknown id.
+		SceneInsetId add_inset();
+		void remove_inset(SceneInsetId);
+		SceneInset* inset(SceneInsetId) noexcept;
+		std::size_t inset_count() const noexcept { return m_insets.size(); }
 
 	private:
+		// What one view renders with: its uniforms, shadow map and targets.
+		struct ViewTargets
+		{
+			gpu::TrackedBuffer frameBuffer{};
+			wgpu::BindGroup frameGroup{}, shadowFrameGroup{};
+			gpu::TrackedTexture shadowMap{};
+			std::vector<wgpu::TextureView> shadowLayers{};
+			wgpu::TextureView shadowView{};
+			std::uint32_t shadowResolution{};
+			gpu::TrackedBuffer tonemapBuffer{};
+			wgpu::BindGroup tonemapGroup{}, volumeGroup{};
+			gpu::TrackedTexture hdr{}, depth{};
+			wgpu::TextureView hdrView{}, depthView{};
+			std::uint32_t width{}, height{};
+		};
+		struct InsetSlot
+		{
+			SceneInsetId id;
+			SceneInset settings;
+			ViewTargets targets;
+		};
+
+		bool create_view(ViewTargets&, std::uint32_t shadowResolution, const char* label);
+		bool resize_view(ViewTargets&, std::uint32_t width, std::uint32_t height);
+		// Renders a view's scene into its HDR target.
+		void render_view(wgpu::CommandEncoder&, ViewTargets&, std::uint32_t view, const Camera3D&, bool shadowsWanted, double time,
+			const wgpu::PassTimestampWrites* sceneTiming);
+		// Tone maps a view into `target`: all of it (cleared first), or into the rectangle at x, y (kept to the target).
+		void tonemap_view(wgpu::CommandEncoder&, ViewTargets&, const wgpu::TextureView& target, wgpu::TextureFormat, std::uint32_t samples,
+			std::uint32_t targetWidth, std::uint32_t targetHeight, bool whole, std::int32_t x, std::int32_t y,
+			const wgpu::PassTimestampWrites* timing);
 		struct TonemapPipeline
 		{
 			wgpu::TextureFormat format;
@@ -149,7 +210,6 @@ namespace ax
 			wgpu::RenderPipeline pipeline;
 		};
 
-		bool resize(std::uint32_t width, std::uint32_t height);
 		const wgpu::RenderPipeline& tonemap_pipeline(wgpu::TextureFormat, std::uint32_t samples);
 
 		wgpu::Device m_device{};
@@ -159,34 +219,22 @@ namespace ax
 		std::vector<SceneLayer*> m_layers{};
 
 		wgpu::BindGroupLayout m_frameLayout{}, m_shadowFrameLayout{};
-		wgpu::BindGroup m_shadowFrameGroup{};
-		gpu::TrackedBuffer m_frameBuffer{};
-		wgpu::BindGroup m_frameGroup{};
 		wgpu::RenderPipeline m_skyPipeline{};
 		// Light shafts: a full-screen pass over the scene's depth, adding scattered sunlight.
 		wgpu::BindGroupLayout m_volumeLayout{};
 		wgpu::RenderPipeline m_volumePipeline{};
-		wgpu::BindGroup m_volumeGroup{};
 
 		wgpu::BindGroupLayout m_tonemapLayout{};
 		wgpu::PipelineLayout m_tonemapPipelineLayout{};
 		wgpu::ShaderModule m_tonemapShader{};
-		gpu::TrackedBuffer m_tonemapBuffer{};
 		std::vector<TonemapPipeline> m_tonemapPipelines{};
-		wgpu::BindGroup m_tonemapGroup{};
 
-		// The sun's shadow map: a depth layer per cascade, and a view of each to draw into.
-		gpu::TrackedTexture m_shadowMap{};
-		std::vector<wgpu::TextureView> m_shadowLayers{};
-		wgpu::TextureView m_shadowView{};
 		wgpu::Sampler m_shadowSampler{};
-		void build_frame_group();
-		std::array<glm::mat4, shadow_cascades> cascade_matrices(float aspect, const glm::vec3& sun, glm::vec4& splits, glm::vec4& texels) const;
+		std::array<glm::mat4, shadow_cascades> cascade_matrices(const Camera3D&, float aspect, const glm::vec3& sun, std::uint32_t resolution,
+			glm::vec4& splits, glm::vec4& texels) const;
 
-		gpu::TrackedTexture m_hdr{};
-		wgpu::TextureView m_hdrView{};
-		gpu::TrackedTexture m_depth{};
-		wgpu::TextureView m_depthView{};
-		std::uint32_t m_width{}, m_height{};
+		ViewTargets m_main{};
+		std::vector<InsetSlot> m_insets{};
+		SceneInsetId m_nextInset{ 1 };
 	};
 }

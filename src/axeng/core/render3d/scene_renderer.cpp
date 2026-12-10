@@ -53,8 +53,9 @@ namespace
 		float white;
 		float contrast;
 		float saturation;
-		float pad0;
-		float pad1;
+		// Where the view's top left lands in the target, in pixels (an inset's corner; 0 for the main view).
+		float offsetX;
+		float offsetY;
 	};
 	static_assert(sizeof(TonemapGpu) == 32);
 
@@ -122,36 +123,12 @@ namespace ax
 			desc.entryCount = 1;
 			m_shadowFrameLayout = device.CreateBindGroupLayout(&desc);
 
-			wgpu::BufferDescriptor bufferDesc{};
-			bufferDesc.label = "SceneFrame";
-			bufferDesc.size = sizeof(FrameGpu);
-			bufferDesc.usage = wgpu::BufferUsage::Uniform | wgpu::BufferUsage::CopyDst;
-			m_frameBuffer = gpu::create_buffer(device, bufferDesc, "Scene3D");
-
-			wgpu::TextureDescriptor shadowDesc{};
-			shadowDesc.label = "SceneShadows";
-			shadowDesc.size = { shadow_resolution, shadow_resolution, shadow_cascades };
-			shadowDesc.format = shadow_format;
-			shadowDesc.usage = wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::TextureBinding;
-			m_shadowMap = gpu::create_texture(device, shadowDesc, "Scene3D");
-			wgpu::TextureViewDescriptor arrayView{};
-			arrayView.dimension = wgpu::TextureViewDimension::e2DArray;
-			m_shadowView = m_shadowMap.CreateView(&arrayView);
-			for (std::uint32_t layer{}; layer < shadow_cascades; ++layer)
-			{
-				wgpu::TextureViewDescriptor layerView{};
-				layerView.dimension = wgpu::TextureViewDimension::e2D;
-				layerView.baseArrayLayer = layer;
-				layerView.arrayLayerCount = 1;
-				m_shadowLayers.push_back(m_shadowMap.CreateView(&layerView));
-			}
 			wgpu::SamplerDescriptor samplerDesc{};
 			samplerDesc.label = "SceneShadows";
 			samplerDesc.magFilter = wgpu::FilterMode::Linear;
 			samplerDesc.minFilter = wgpu::FilterMode::Linear;
 			samplerDesc.compare = wgpu::CompareFunction::LessEqual;
 			m_shadowSampler = device.CreateSampler(&samplerDesc);
-			build_frame_group();
 		}
 
 		{
@@ -247,14 +224,9 @@ namespace ax
 			m_tonemapPipelineLayout = device.CreatePipelineLayout(&layoutDesc);
 			m_tonemapShader = create_shader(device,
 				{ reinterpret_cast<const char*>(s_tonemap_shader), sizeof(s_tonemap_shader) }, "SceneTonemap");
-
-			wgpu::BufferDescriptor bufferDesc{};
-			bufferDesc.label = "SceneTonemap";
-			bufferDesc.size = sizeof(TonemapGpu);
-			bufferDesc.usage = wgpu::BufferUsage::Uniform | wgpu::BufferUsage::CopyDst;
-			m_tonemapBuffer = gpu::create_buffer(device, bufferDesc, "Scene3D");
 		}
-		return m_frameLayout != nullptr && m_skyPipeline != nullptr && m_tonemapShader != nullptr;
+		return m_frameLayout != nullptr && m_skyPipeline != nullptr && m_tonemapShader != nullptr
+			&& create_view(m_main, shadow_resolution, "Scene");
 	}
 
 	void SceneRenderer::shutdown()
@@ -262,37 +234,90 @@ namespace ax
 		*this = {};
 	}
 
-	void SceneRenderer::build_frame_group()
+	bool SceneRenderer::create_view(ViewTargets& view, std::uint32_t shadowResolution, const char* label)
 	{
+		view = {};
+		wgpu::BufferDescriptor bufferDesc{};
+		bufferDesc.label = label;
+		bufferDesc.size = sizeof(FrameGpu);
+		bufferDesc.usage = wgpu::BufferUsage::Uniform | wgpu::BufferUsage::CopyDst;
+		view.frameBuffer = gpu::create_buffer(m_device, bufferDesc, "Scene3D");
+		bufferDesc.size = sizeof(TonemapGpu);
+		view.tonemapBuffer = gpu::create_buffer(m_device, bufferDesc, "Scene3D");
+
+		// The sun's shadow map: a depth layer per cascade, and a view of each to draw into.
+		view.shadowResolution = shadowResolution;
+		wgpu::TextureDescriptor shadowDesc{};
+		shadowDesc.label = label;
+		shadowDesc.size = { shadowResolution, shadowResolution, shadow_cascades };
+		shadowDesc.format = shadow_format;
+		shadowDesc.usage = wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::TextureBinding;
+		view.shadowMap = gpu::create_texture(m_device, shadowDesc, "Scene3D");
+		wgpu::TextureViewDescriptor arrayView{};
+		arrayView.dimension = wgpu::TextureViewDimension::e2DArray;
+		view.shadowView = view.shadowMap.CreateView(&arrayView);
+		for (std::uint32_t layer{}; layer < shadow_cascades; ++layer)
+		{
+			wgpu::TextureViewDescriptor layerView{};
+			layerView.dimension = wgpu::TextureViewDimension::e2D;
+			layerView.baseArrayLayer = layer;
+			layerView.arrayLayerCount = 1;
+			view.shadowLayers.push_back(view.shadowMap.CreateView(&layerView));
+		}
+
 		std::array<wgpu::BindGroupEntry, 3> entries{};
 		entries[0].binding = 0;
-		entries[0].buffer = m_frameBuffer;
+		entries[0].buffer = view.frameBuffer;
 		entries[0].size = sizeof(FrameGpu);
 		entries[1].binding = 1;
-		entries[1].textureView = m_shadowView;
+		entries[1].textureView = view.shadowView;
 		entries[2].binding = 2;
 		entries[2].sampler = m_shadowSampler;
 		wgpu::BindGroupDescriptor groupDesc{};
 		groupDesc.layout = m_frameLayout;
 		groupDesc.entryCount = entries.size();
 		groupDesc.entries = entries.data();
-		m_frameGroup = m_device.CreateBindGroup(&groupDesc);
+		view.frameGroup = m_device.CreateBindGroup(&groupDesc);
 		groupDesc.layout = m_shadowFrameLayout;
 		groupDesc.entryCount = 1;
-		m_shadowFrameGroup = m_device.CreateBindGroup(&groupDesc);
+		view.shadowFrameGroup = m_device.CreateBindGroup(&groupDesc);
+		return view.frameGroup != nullptr && view.shadowFrameGroup != nullptr;
 	}
 
-	std::array<glm::mat4, SceneRenderer::shadow_cascades> SceneRenderer::cascade_matrices(float aspect, const glm::vec3& sun,
-		glm::vec4& splits, glm::vec4& texels) const
+	SceneInsetId SceneRenderer::add_inset()
+	{
+		InsetSlot slot{ .id = m_nextInset++, .settings = {}, .targets = {} };
+		if (ready()) create_view(slot.targets, inset_shadow_resolution, "SceneInset");
+		m_insets.push_back(std::move(slot));
+		return m_insets.back().id;
+	}
+
+	void SceneRenderer::remove_inset(SceneInsetId id)
+	{
+		const auto found{ std::find_if(m_insets.begin(), m_insets.end(), [id](const InsetSlot& slot) { return slot.id == id; }) };
+		if (found == m_insets.end()) return;
+		m_insets.erase(found);
+		for (auto* layer : m_layers) layer->forget_view(id);
+	}
+
+	SceneInset* SceneRenderer::inset(SceneInsetId id) noexcept
+	{
+		for (auto& slot : m_insets)
+			if (slot.id == id) return &slot.settings;
+		return nullptr;
+	}
+
+	std::array<glm::mat4, SceneRenderer::shadow_cascades> SceneRenderer::cascade_matrices(const Camera3D& camera, float aspect,
+		const glm::vec3& sun, std::uint32_t resolution, glm::vec4& splits, glm::vec4& texels) const
 	{
 		// Each cascade covers a slice of the view out to its split; a sphere round the slice is fitted with an
 		// orthographic box looking along the sun. The box is moved in whole texels in world terms, so shadows hold still
 		// as the camera moves.
 		const float far{ m_environment.shadowDistance };
-		const float edges[shadow_cascades + 1]{ m_camera.nearPlane, far * 0.08f, far * 0.3f, far };
+		const float edges[shadow_cascades + 1]{ camera.nearPlane, far * 0.08f, far * 0.3f, far };
 		splits = { edges[1], edges[2], edges[3], 0.0f };
-		const float tanY{ std::tan(m_camera.verticalFov * 0.5f) }, tanX{ tanY * aspect };
-		const auto forward{ m_camera.forward() };
+		const float tanY{ std::tan(camera.verticalFov * 0.5f) }, tanX{ tanY * aspect };
+		const auto forward{ camera.forward() };
 		const auto up{ std::abs(sun.y) > 0.99f ? glm::vec3{ 0.0f, 0.0f, 1.0f } : glm::vec3{ 0.0f, 1.0f, 0.0f } };
 		const auto lightRight{ glm::normalize(glm::cross(up, -sun)) };
 		const auto lightUp{ glm::cross(-sun, lightRight) };
@@ -304,13 +329,13 @@ namespace ax
 			const auto centreRelative{ forward * middle };
 			// The farthest corner of the slice from its centre bounds the sphere.
 			const float radius{ glm::length(glm::vec3{ b * tanX, b * tanY, b - middle }) };
-			const float texel{ 2.0f * radius / static_cast<float>(shadow_resolution) };
+			const float texel{ 2.0f * radius / static_cast<float>(resolution) };
 			// Snap the centre to texels in world space, in the light's axes.
-			const auto worldCentre{ m_camera.position + glm::dvec3{ centreRelative } };
+			const auto worldCentre{ camera.position + glm::dvec3{ centreRelative } };
 			const auto snap{ [texel](double v) { return std::floor(v / texel) * texel; } };
 			const glm::dvec3 lr{ lightRight }, lu{ lightUp }, ld{ -sun };
 			const auto snapped{ lr * snap(glm::dot(worldCentre, lr)) + lu * snap(glm::dot(worldCentre, lu)) + ld * glm::dot(worldCentre, ld) };
-			const glm::vec3 centre{ snapped - m_camera.position };
+			const glm::vec3 centre{ snapped - camera.position };
 			// Casters up to 300 blocks towards the sun from the slice still shadow it.
 			const float depthReach{ radius + 300.0f };
 			const auto view{ glm::lookAt(centre + sun * depthReach, centre, lightUp) };
@@ -337,52 +362,52 @@ namespace ax
 		std::erase(m_layers, layer);
 	}
 
-	bool SceneRenderer::resize(std::uint32_t width, std::uint32_t height)
+	bool SceneRenderer::resize_view(ViewTargets& view, std::uint32_t width, std::uint32_t height)
 	{
-		if (width == m_width && height == m_height && m_hdr != nullptr)
+		if (width == view.width && height == view.height && view.hdr != nullptr)
 			return true;
-		if (width == 0 || height == 0)
+		if (width == 0 || height == 0 || view.frameBuffer == nullptr)
 			return false;
-		m_width = width;
-		m_height = height;
+		view.width = width;
+		view.height = height;
 
 		wgpu::TextureDescriptor colourDesc{};
 		colourDesc.label = "SceneHdr";
 		colourDesc.size = { width, height };
 		colourDesc.format = hdr_format;
 		colourDesc.usage = wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::CopySrc;
-		m_hdr = gpu::create_texture(m_device, colourDesc, "Scene3D");
-		m_hdrView = m_hdr.CreateView();
+		view.hdr = gpu::create_texture(m_device, colourDesc, "Scene3D");
+		view.hdrView = view.hdr.CreateView();
 
 		wgpu::TextureDescriptor depthDesc{};
 		depthDesc.label = "SceneDepth";
 		depthDesc.size = { width, height };
 		depthDesc.format = depth_format;
 		depthDesc.usage = wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::TextureBinding;
-		m_depth = gpu::create_texture(m_device, depthDesc, "Scene3D");
-		m_depthView = m_depth.CreateView();
+		view.depth = gpu::create_texture(m_device, depthDesc, "Scene3D");
+		view.depthView = view.depth.CreateView();
 		{
 			wgpu::BindGroupEntry entry{};
 			entry.binding = 0;
-			entry.textureView = m_depthView;
+			entry.textureView = view.depthView;
 			wgpu::BindGroupDescriptor groupDesc{};
 			groupDesc.layout = m_volumeLayout;
 			groupDesc.entryCount = 1;
 			groupDesc.entries = &entry;
-			m_volumeGroup = m_device.CreateBindGroup(&groupDesc);
+			view.volumeGroup = m_device.CreateBindGroup(&groupDesc);
 		}
 
 		std::array<wgpu::BindGroupEntry, 2> entries{};
 		entries[0].binding = 0;
-		entries[0].textureView = m_hdrView;
+		entries[0].textureView = view.hdrView;
 		entries[1].binding = 1;
-		entries[1].buffer = m_tonemapBuffer;
+		entries[1].buffer = view.tonemapBuffer;
 		entries[1].size = sizeof(TonemapGpu);
 		wgpu::BindGroupDescriptor groupDesc{};
 		groupDesc.layout = m_tonemapLayout;
 		groupDesc.entryCount = entries.size();
 		groupDesc.entries = entries.data();
-		m_tonemapGroup = m_device.CreateBindGroup(&groupDesc);
+		view.tonemapGroup = m_device.CreateBindGroup(&groupDesc);
 		return true;
 	}
 
@@ -421,17 +446,42 @@ namespace ax
 		const wgpu::PassTimestampWrites* sceneTiming, const wgpu::PassTimestampWrites* tonemapTiming)
 	{
 		ZoneScopedN("SceneRenderer::encode");
-		if (!ready() || !resize(width, height))
+		if (!ready() || !resize_view(m_main, width, height))
 			return;
+		render_view(encoder, m_main, 0, m_camera, true, time, sceneTiming);
+		tonemap_view(encoder, m_main, target, targetFormat, targetSamples, width, height, true, 0, 0, tonemapTiming);
 
+		// Insets over it, in the order they were added.
+		for (auto& slot : m_insets)
+		{
+			const auto& inset{ slot.settings };
+			if (!inset.visible || inset.width == 0 || inset.height == 0) continue;
+			// Wholly off the frame: nothing to draw.
+			if (inset.x >= static_cast<std::int64_t>(width) || inset.y >= static_cast<std::int64_t>(height)
+				|| inset.x + static_cast<std::int64_t>(inset.width) <= 0 || inset.y + static_cast<std::int64_t>(inset.height) <= 0)
+				continue;
+			if (slot.targets.frameBuffer == nullptr && !create_view(slot.targets, inset_shadow_resolution, "SceneInset")) continue;
+			if (!resize_view(slot.targets, inset.width, inset.height)) continue;
+			ZoneScopedN("SceneRenderer::inset");
+			render_view(encoder, slot.targets, slot.id, inset.camera, inset.shadows, time, nullptr);
+			tonemap_view(encoder, slot.targets, target, targetFormat, targetSamples, width, height, false, inset.x, inset.y, nullptr);
+		}
+		for (auto* layer : m_layers)
+			layer->end_frame();
+	}
+
+	void SceneRenderer::render_view(wgpu::CommandEncoder& encoder, ViewTargets& view, std::uint32_t viewIndex, const Camera3D& camera,
+		bool shadowsWanted, double time, const wgpu::PassTimestampWrites* sceneTiming)
+	{
+		const auto width{ view.width }, height{ view.height };
 		const float aspect{ static_cast<float>(width) / static_cast<float>(height) };
-		const auto viewProjection{ m_camera.view_projection(aspect) };
+		const auto viewProjection{ camera.view_projection(aspect) };
 		const auto& env{ m_environment };
 		const auto sun{ glm::normalize(env.sunDirection) };
 		// No sun shadows with the sun below the horizon (or turned off).
-		const bool shadows{ env.shadowDistance > 0.0f && env.shadowStrength > 0.0f && sun.y > 0.02f };
+		const bool shadows{ shadowsWanted && env.shadowDistance > 0.0f && env.shadowStrength > 0.0f && sun.y > 0.02f };
 		glm::vec4 splits{}, texels{};
-		const auto cascades{ cascade_matrices(aspect, sun, splits, texels) };
+		const auto cascades{ cascade_matrices(camera, aspect, sun, view.shadowResolution, splits, texels) };
 		splits.w = shadows ? env.shadowStrength : 0.0f;
 		FrameGpu frameData{
 			.viewProjection = viewProjection,
@@ -442,7 +492,7 @@ namespace ax
 			.skyHorizon = { env.skyHorizon, 0.0f },
 			.groundColour = { env.groundColour, 0.0f },
 			.ambient = { env.ambient, 0.0f },
-			.fog = { env.fogDensity, env.fogHeightFalloff, static_cast<float>(env.fogHeight - m_camera.position.y), env.lightShafts },
+			.fog = { env.fogDensity, env.fogHeightFalloff, static_cast<float>(env.fogHeight - camera.position.y), env.lightShafts },
 			.screen = { static_cast<float>(width), static_cast<float>(height), 1.0f / static_cast<float>(width), 1.0f / static_cast<float>(height) },
 			.time = { static_cast<float>(std::fmod(time, 3600.0)), 0.0f, 0.0f, 0.0f },
 			.shadowMatrices = {},
@@ -450,22 +500,10 @@ namespace ax
 			.shadowTexels = texels,
 		};
 		for (std::uint32_t index{}; index < shadow_cascades; ++index) frameData.shadowMatrices[index] = cascades[index];
-		m_queue.WriteBuffer(m_frameBuffer, 0, &frameData, sizeof(frameData));
+		m_queue.WriteBuffer(view.frameBuffer, 0, &frameData, sizeof(frameData));
 
-		const TonemapGpu tonemapData{
-			.op = static_cast<std::uint32_t>(env.tonemap.op),
-			.encodeSrgb = is_srgb(targetFormat) ? 0u : 1u,
-			.exposure = std::exp2(env.tonemap.exposure),
-			.white = std::max(env.tonemap.white, 0.01f),
-			.contrast = env.tonemap.contrast,
-			.saturation = env.tonemap.saturation,
-			.pad0 = 0.0f,
-			.pad1 = 0.0f,
-		};
-		m_queue.WriteBuffer(m_tonemapBuffer, 0, &tonemapData, sizeof(tonemapData));
-
-		const SceneFrame frame{ .camera = m_camera, .viewProjection = viewProjection, .width = width, .height = height,
-			.frameGroup = m_frameGroup, .shadowFrameGroup = m_shadowFrameGroup, .time = time };
+		const SceneFrame frame{ .view = viewIndex, .camera = camera, .viewProjection = viewProjection, .width = width, .height = height,
+			.frameGroup = view.frameGroup, .shadowFrameGroup = view.shadowFrameGroup, .time = time };
 		for (auto* layer : m_layers)
 			layer->prepare(encoder, frame);
 
@@ -474,7 +512,7 @@ namespace ax
 		{
 			ZoneScopedN("SceneRenderer::shadow-pass");
 			wgpu::RenderPassDepthStencilAttachment depth{};
-			depth.view = m_shadowLayers[index];
+			depth.view = view.shadowLayers[index];
 			depth.depthLoadOp = wgpu::LoadOp::Clear;
 			depth.depthStoreOp = wgpu::StoreOp::Store;
 			depth.depthClearValue = 1.0f;
@@ -491,13 +529,13 @@ namespace ax
 		{
 			ZoneScopedN("SceneRenderer::scene-pass");
 			wgpu::RenderPassColorAttachment colour{};
-			colour.view = m_hdrView;
+			colour.view = view.hdrView;
 			colour.depthSlice = wgpu::kDepthSliceUndefined;
 			colour.loadOp = wgpu::LoadOp::Clear;
 			colour.storeOp = wgpu::StoreOp::Store;
 			colour.clearValue = { 0.0, 0.0, 0.0, 1.0 };
 			wgpu::RenderPassDepthStencilAttachment depth{};
-			depth.view = m_depthView;
+			depth.view = view.depthView;
 			depth.depthLoadOp = wgpu::LoadOp::Clear;
 			depth.depthStoreOp = wgpu::StoreOp::Store;
 			depth.depthClearValue = 0.0f;
@@ -511,7 +549,7 @@ namespace ax
 			for (auto* layer : m_layers)
 				layer->draw_opaque(pass, frame);
 			pass.SetPipeline(m_skyPipeline);
-			pass.SetBindGroup(0, m_frameGroup);
+			pass.SetBindGroup(0, view.frameGroup);
 			pass.Draw(3);
 			for (auto* layer : m_layers)
 				layer->draw_translucent(pass, frame);
@@ -522,7 +560,7 @@ namespace ax
 		{
 			ZoneScopedN("SceneRenderer::light-shafts");
 			wgpu::RenderPassColorAttachment colour{};
-			colour.view = m_hdrView;
+			colour.view = view.hdrView;
 			colour.depthSlice = wgpu::kDepthSliceUndefined;
 			colour.loadOp = wgpu::LoadOp::Load;
 			colour.storeOp = wgpu::StoreOp::Store;
@@ -532,30 +570,56 @@ namespace ax
 			passDesc.colorAttachments = &colour;
 			auto pass{ encoder.BeginRenderPass(&passDesc) };
 			pass.SetPipeline(m_volumePipeline);
-			pass.SetBindGroup(0, m_frameGroup);
-			pass.SetBindGroup(1, m_volumeGroup);
+			pass.SetBindGroup(0, view.frameGroup);
+			pass.SetBindGroup(1, view.volumeGroup);
 			pass.Draw(3);
 			pass.End();
 		}
+	}
 
+	void SceneRenderer::tonemap_view(wgpu::CommandEncoder& encoder, ViewTargets& view, const wgpu::TextureView& target,
+		wgpu::TextureFormat targetFormat, std::uint32_t targetSamples, std::uint32_t targetWidth, std::uint32_t targetHeight, bool whole,
+		std::int32_t x, std::int32_t y, const wgpu::PassTimestampWrites* timing)
+	{
+		ZoneScopedN("SceneRenderer::tonemap-pass");
+		const auto& env{ m_environment };
+		const TonemapGpu tonemapData{
+			.op = static_cast<std::uint32_t>(env.tonemap.op),
+			.encodeSrgb = is_srgb(targetFormat) ? 0u : 1u,
+			.exposure = std::exp2(env.tonemap.exposure),
+			.white = std::max(env.tonemap.white, 0.01f),
+			.contrast = env.tonemap.contrast,
+			.saturation = env.tonemap.saturation,
+			.offsetX = static_cast<float>(x),
+			.offsetY = static_cast<float>(y),
+		};
+		m_queue.WriteBuffer(view.tonemapBuffer, 0, &tonemapData, sizeof(tonemapData));
+
+		wgpu::RenderPassColorAttachment colour{};
+		colour.view = target;
+		colour.depthSlice = wgpu::kDepthSliceUndefined;
+		colour.loadOp = whole ? wgpu::LoadOp::Clear : wgpu::LoadOp::Load;
+		colour.storeOp = wgpu::StoreOp::Store;
+		colour.clearValue = { 0.0, 0.0, 0.0, 1.0 };
+		wgpu::RenderPassDescriptor passDesc{};
+		passDesc.label = whole ? "SceneTonemap" : "SceneInsetTonemap";
+		passDesc.colorAttachmentCount = 1;
+		passDesc.colorAttachments = &colour;
+		passDesc.timestampWrites = timing;
+		auto pass{ encoder.BeginRenderPass(&passDesc) };
+		pass.SetPipeline(tonemap_pipeline(targetFormat, targetSamples));
+		pass.SetBindGroup(0, view.tonemapGroup);
+		if (!whole)
 		{
-			ZoneScopedN("SceneRenderer::tonemap-pass");
-			wgpu::RenderPassColorAttachment colour{};
-			colour.view = target;
-			colour.depthSlice = wgpu::kDepthSliceUndefined;
-			colour.loadOp = wgpu::LoadOp::Clear;
-			colour.storeOp = wgpu::StoreOp::Store;
-			colour.clearValue = { 0.0, 0.0, 0.0, 1.0 };
-			wgpu::RenderPassDescriptor passDesc{};
-			passDesc.label = "SceneTonemap";
-			passDesc.colorAttachmentCount = 1;
-			passDesc.colorAttachments = &colour;
-			passDesc.timestampWrites = tonemapTiming;
-			auto pass{ encoder.BeginRenderPass(&passDesc) };
-			pass.SetPipeline(tonemap_pipeline(targetFormat, targetSamples));
-			pass.SetBindGroup(0, m_tonemapGroup);
-			pass.Draw(3);
-			pass.End();
+			// A full-target triangle cut to the inset's rectangle (within the target); the shader reads the inset's own
+			// pixels by taking off its corner.
+			const auto left{ std::clamp<std::int64_t>(x, 0, targetWidth) }, top{ std::clamp<std::int64_t>(y, 0, targetHeight) };
+			const auto right{ std::clamp<std::int64_t>(static_cast<std::int64_t>(x) + view.width, 0, targetWidth) };
+			const auto bottom{ std::clamp<std::int64_t>(static_cast<std::int64_t>(y) + view.height, 0, targetHeight) };
+			pass.SetScissorRect(static_cast<std::uint32_t>(left), static_cast<std::uint32_t>(top), static_cast<std::uint32_t>(right - left),
+				static_cast<std::uint32_t>(bottom - top));
 		}
+		pass.Draw(3);
+		pass.End();
 	}
 }
