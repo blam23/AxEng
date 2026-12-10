@@ -188,6 +188,7 @@ namespace ax
 					continue;
 				}
 			}
+			const bool freeRunning{ m_mode.load() == Mode::Free };
 			lock.unlock();
 			try
 			{
@@ -195,7 +196,15 @@ namespace ax
 				{
 					ZoneScopedN("Fixed rate tick");
 					m_tick();
+					std::lock_guard counted{ m_mutex };
 					m_ticks.fetch_add(1, std::memory_order_acq_rel);
+					// Switched to Requested mode while a free tick ran: that tick was not asked for, so it must not count
+					// towards a request, and the rest of the free batch is dropped.
+					if (freeRunning && m_mode.load() == Mode::Requested)
+					{
+						++m_requested;
+						break;
+					}
 				}
 			}
 			catch (...)
