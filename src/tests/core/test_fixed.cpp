@@ -164,5 +164,6 @@ TEST(Fixed, GoldenValues)
 	}
 	EXPECT_EQ(tableHash, 0x60a5f48f63756d6aull) << std::hex << tableHash;
 	EXPECT_EQ(atanHash, 0x5fd037b806e81a4bull) << std::hex << atanHash;
-	EXPECT_EQ(mixed, 0xa0c32c307370e718ull) << std::hex << mixed;
+	// Changed deliberately when FMat3 * FVec3 started rounding to nearest (to stop carried bodies drifting).
+	EXPECT_EQ(mixed, 0xfd68c785fee01557ull) << std::hex << mixed;
 }

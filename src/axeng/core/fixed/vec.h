@@ -89,13 +89,15 @@ namespace ax::fixed
 
 		static constexpr FMat3 identity() noexcept { return {}; }
 
+		// Rounds to nearest, so mapping into a frame and back again (as carrying a body on a moving one does every step)
+		// does not drift one way.
 		constexpr FVec3 operator*(const FVec3& v) const noexcept
 		{
 			FVec3 out{};
 			for (int row{}; row < 3; ++row)
 			{
 				const auto sum{ i128{ m[row][0] } * v.x.raw + i128{ m[row][1] } * v.y.raw + i128{ m[row][2] } * v.z.raw };
-				out[row] = Fixed::from_raw(static_cast<std::int64_t>(sum >> unit_bits));
+				out[row] = Fixed::from_raw(static_cast<std::int64_t>((sum + (i128{ 1 } << (unit_bits - 1))) >> unit_bits));
 			}
 			return out;
 		}
