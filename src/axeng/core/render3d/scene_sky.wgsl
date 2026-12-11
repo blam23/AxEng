@@ -90,7 +90,7 @@ fn star_layer(d: vec3f, pixel: f32, scale: f32, density: f32, size: f32, power: 
 	let offset = length(p - centre);
 	let radius = max(size, pixel * scale * 0.8);
 	let falloff = 1.0 - smoothstep(0.0, radius, offset);
-	let energy = min(1.0, (size * size) / (radius * radius));
+	let energy = min(1.0, size / radius) * 1.6;
 	let magnitude = bright * (0.1 + pow(h2.y, power) * 2.9);
 	let warmth = h2.z;
 	var tint = mix(vec3f(0.62, 0.75, 1.0), vec3f(1.0, 0.96, 0.9), smoothstep(0.0, 0.55, warmth));
@@ -207,10 +207,10 @@ fn fs_sky(in: SkyOut) -> SceneSurface
 		let d = rotate_about(direction, normalize(frame.starAxis.xyz), frame.starAxis.w);
 		let horizon = smoothstep(-0.02, 0.22, direction.y);
 		let band = galaxy_band(d);
-		var stars = star_layer(d, pixel, 22.0, 0.30, 0.16, 7.0, 1.6, 0.0, 1.0);
-		stars += star_layer(d, pixel, 58.0, 0.20, 0.18, 5.0, 0.55, 31.0, 1.0);
-		stars += star_layer(d, pixel, 140.0, 0.30, 0.2, 3.0, 0.3, 67.0, 0.7 + 2.5 * band);
-		stars += star_layer(d, pixel, 260.0, 0.25, 0.22, 2.0, 0.2, 101.0, 0.4 + 2.5 * band);
+		var stars = star_layer(d, pixel, 22.0, 0.30, 0.045, 7.0, 1.6, 0.0, 1.0);
+		stars += star_layer(d, pixel, 58.0, 0.20, 0.05, 5.0, 0.55, 31.0, 1.0);
+		stars += star_layer(d, pixel, 140.0, 0.30, 0.07, 3.0, 0.3, 67.0, 0.7 + 2.5 * band);
+		stars += star_layer(d, pixel, 260.0, 0.25, 0.08, 2.0, 0.2, 101.0, 0.4 + 2.5 * band);
 		let sky = stars * starLevel + galaxy(d) * frame.starParams.y;
 		colour += sky * horizon * moonWash;
 		colour += vec3f(0.85, 0.92, 1.0) * shooting_star(direction) * starLevel * horizon * moonWash;
