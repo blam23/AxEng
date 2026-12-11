@@ -703,3 +703,100 @@ TEST_F(SceneRendererTest, CrossBlocksSwayInTheWind)
 	m_voxels.draw(mesh, at, glm::vec3{ 0.0f }, glm::vec3{ 1.0f });
 	EXPECT_NE(count_red(render(0.35)), count_red(blown)) << "and moves with time";
 }
+
+TEST_F(SceneRendererTest, VolumetricCloudsRenderInSkyAndCastShadows)
+{
+	auto& env{ m_scene.environment() };
+	env.temporalAntiAliasing = false;
+	env.tonemap.autoExposure = false;
+	env.tonemap.bloom = false;
+	env.sunDirection = glm::normalize(glm::vec3{ 0.0f, 1.0f, 0.0f });
+	env.sunColour = { 2.5f, 2.5f, 2.5f };
+
+	// Look up into the sky: enabling clouds changes the rendered sky pixels.
+	m_scene.camera().pitch = 0.75f;
+	env.cloudCoverage = 0.0f;
+	const auto clearSky{ render(0.0) };
+	env.cloudCoverage = 0.9f;
+	env.cloudDensity = 1.4f;
+	env.cloudBase = 120.0f;
+	env.cloudThickness = 80.0f;
+	const auto cloudySky{ render(0.0) };
+	long long skyDiff{};
+	for (int y{}; y < 128; ++y)
+		for (int x{}; x < 128; ++x)
+			for (int c{}; c < 3; ++c)
+				skyDiff += std::abs(cloudySky.at(x, y)[c] - clearSky.at(x, y)[c]);
+	EXPECT_GT(skyDiff, 20000) << "volumetric clouds should visibly alter the sky";
+
+	// Look down at a sunlit block below the cloud deck: clouds cast shadows onto it.
+	const auto mesh{ red_block() };
+	m_scene.camera().position = { 0.5, 4.0, 0.5 };
+	m_scene.camera().pitch = -1.45f;
+	const auto at{ glm::dmat4{ 1.0 } };
+	env.shadowDistance = 0.0f;
+	env.cloudCoverage = 0.0f;
+	m_voxels.draw(mesh, at, glm::vec3{ 0.0f }, glm::vec3{ 1.0f });
+	const auto litBlock{ render(0.0) };
+
+	env.cloudCoverage = 0.98f;
+	env.cloudDensity = 1.8f;
+	env.cloudShadowStrength = 1.0f;
+	env.cloudBase = 100.0f;
+	env.cloudThickness = 80.0f;
+	m_voxels.draw(mesh, at, glm::vec3{ 0.0f }, glm::vec3{ 1.0f });
+	const auto shadowedBlock{ render(0.0) };
+	EXPECT_LT(shadowedBlock.at(64, 64)[0], litBlock.at(64, 64)[0] - 15) << "cloud shadow should darken surfaces below the deck";
+
+	// Above the cloud deck: the same block is unshadowed by clouds.
+	m_scene.camera().position = { 0.5, 254.0, 0.5 };
+	const auto highAt{ glm::translate(glm::dmat4{ 1.0 }, glm::dvec3{ 0.0, 250.0, 0.0 }) };
+	m_voxels.draw(mesh, highAt, glm::vec3{ 0.0f }, glm::vec3{ 1.0f });
+	const auto aboveClouds{ render(0.0) };
+	EXPECT_GE(aboveClouds.at(64, 64)[0], litBlock.at(64, 64)[0] - 4) << "surfaces above the cloud deck stay sunlit";
+}
+
+TEST_F(SceneRendererTest, PrecipitationAndLightningRender)
+{
+	auto& env{ m_scene.environment() };
+	env.temporalAntiAliasing = false;
+	env.tonemap.autoExposure = false;
+	env.tonemap.bloom = false;
+	env.skyZenith = { 0.01f, 0.015f, 0.03f };
+	env.skyHorizon = { 0.02f, 0.03f, 0.05f };
+	env.ambient = { 0.3f, 0.35f, 0.45f };
+	env.sunColour = { 0.2f, 0.2f, 0.25f };
+
+	const auto dry{ render(1.0) };
+
+	const auto total_luma{ [](const Image& image)
+	{
+		long long sum{};
+		for (int y{}; y < 128; ++y)
+			for (int x{}; x < 128; ++x)
+				sum += image.at(x, y)[0] + image.at(x, y)[1] + image.at(x, y)[2];
+		return sum;
+	} };
+
+	env.precipitation = 1.0f;
+	env.precipitationSnow = 0.0f;
+	const auto rain{ render(1.0) };
+	EXPECT_GT(total_luma(rain), total_luma(dry) + 500) << "rain streaks should render";
+
+	env.precipitationSnow = 1.0f;
+	const auto snow{ render(1.0) };
+	EXPECT_GT(total_luma(snow), total_luma(dry) + 500) << "snowflakes should render";
+
+	// A lightning bolt directly in front of the camera produces bright pixels.
+	env.precipitation = 0.0f;
+	env.lightningPosition = { 0.0, 60.0, -90.0 };
+	env.lightningGroundY = -40.0f;
+	env.lightningIntensity = 1.0f;
+	env.lightningSeed = 12345u;
+	const auto bolt{ render(1.0) };
+	int brightPixels{};
+	for (int y{}; y < 128; ++y)
+		for (int x{}; x < 128; ++x)
+			if (bolt.at(x, y)[2] > 180) ++brightPixels;
+	EXPECT_GT(brightPixels, 20) << "lightning bolt should render bright pixels";
+}

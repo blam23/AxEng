@@ -390,6 +390,7 @@ namespace ax
 		m_sampler = m_device.CreateSampler(&samplerDesc);
 		samplerDesc.label = "VoxelsSmooth";
 		samplerDesc.magFilter = wgpu::FilterMode::Linear;
+		samplerDesc.maxAnisotropy = 16;
 		m_linearSampler = m_device.CreateSampler(&samplerDesc);
 
 		// A plain white layer and default materials until they are set.

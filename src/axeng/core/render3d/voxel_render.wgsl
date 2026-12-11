@@ -338,15 +338,22 @@ fn surface_at(in: VoxelOut, n: vec3f) -> Surface
 {
 	let material = materials[in.layer];
 	var out: Surface;
-	out.albedo = textureSample(blockTextures, blockSampler, in.uv, in.layer);
+	// Keep crisp nearest-neighbour texels up close; blend to 16x anisotropic trilinear when minified at distance
+	// or grazing angles so far-away voxel terraces do not shimmer.
+	let uvGrad = max(length(dpdx(in.uv)), length(dpdy(in.uv)));
+	let farBlend = smoothstep(0.06, 0.14, uvGrad);
+	let albedoNearest = textureSample(blockTextures, blockSampler, in.uv, in.layer);
+	let albedoSmooth = textureSample(blockTextures, smoothSampler, in.uv, in.layer);
+	out.albedo = mix(albedoNearest, albedoSmooth, farBlend);
 	let detailNearest = textureSample(materialTextures, blockSampler, in.uv, in.layer);
 	let detailSmooth = textureSample(materialTextures, smoothSampler, in.uv, in.layer);
 	let useSmoothDetail = material.clear.y > 0.0 && material.clear.z <= 0.0;
-	let detail = select(detailNearest, detailSmooth, useSmoothDetail);
+	let detail = mix(detailNearest, detailSmooth, select(farBlend, 1.0, useSmoothDetail));
 	out.roughness = detail.b;
 	out.emission = detail.a;
 	out.height = 0.5;
-	var tilt = (detail.rg * 2.0 - 1.0) * material.surface.z;
+	let normalFade = 1.0 - smoothstep(40.0, 140.0, length(in.relative));
+	var tilt = (detail.rg * 2.0 - 1.0) * material.surface.z * normalFade;
 	// Where the world is, for waves (derivatives taken here, where every fragment of the quad runs).
 	let world = in.relative + frame.wrapped.xyz;
 	let p = select(vec2f(world.x + world.z, -world.y), world.xz, abs(n.y) >= 0.5);
@@ -409,7 +416,9 @@ fn sun_reach(in: VoxelOut, n: vec3f) -> f32
 	if (facing <= 0.0) { return 0.0; }
 	let texelUv = (floor(in.uv * 16.0) + 0.5) / 16.0;
 	let uvDelta = texelUv - in.uv;
-	let snappedRelative = in.relative + in.tangent * uvDelta.x + in.bitangent * uvDelta.y;
+	// Fade texel snapping out with distance so minified faces do not jump discontinuously across texels.
+	let snapWeight = 1.0 - smoothstep(16.0, 48.0, length(in.relative));
+	let snappedRelative = in.relative + (in.tangent * uvDelta.x + in.bitangent * uvDelta.y) * snapWeight;
 	return sun_visibility(snappedRelative, normalize(in.normal)) * smoothstep(0.05, 0.45, in.light.w);
 }
 

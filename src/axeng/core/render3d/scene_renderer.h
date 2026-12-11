@@ -96,6 +96,30 @@ namespace ax
 		// times its strength (about 1 is a breeze, 2 a gale), z is how gusty it is (0..1), w is 1 to move vertices at
 		// all (0 keeps everything still).
 		glm::vec4 wind{ 0.0f };
+		// Volumetric clouds: a raymarched layer between cloudBase and cloudBase + cloudThickness (world Y).
+		// cloudCoverage 0 disables clouds; 0.35..0.55 is fair weather, 0.75..0.95 overcast/storm.
+		bool clouds{ true };
+		float cloudCoverage{ 0.0f };
+		float cloudDensity{ 1.0f };
+		float cloudBase{ 240.0f };
+		float cloudThickness{ 90.0f };
+		// Shadow cast by clouds onto surfaces and light shafts (0 none .. 1 full).
+		float cloudShadowStrength{ 0.75f };
+		// How dark and heavy the cloud undersides are (0 bright cumulus .. 1 dark storm clouds).
+		float cloudDarkness{ 0.0f };
+		// Horizontal drift of the cloud field in world blocks.
+		glm::vec2 cloudOffset{ 0.0f };
+		// 3D precipitation around the camera: intensity (0 none .. 1 heavy), snowMix (0 rain .. 1 snow),
+		// and innerRadius (distance from camera where particles fade in, raised when sheltered under cover).
+		float precipitation{ 0.0f };
+		float precipitationSnow{ 0.0f };
+		float precipitationInnerRadius{ 1.5f };
+		// Lightning strike: top world position (in the cloud layer), ground Y, flash intensity (0 none .. 1+ peak),
+		// and bolt seed (0 for in-cloud sheet lightning only, non-zero for a jagged ground bolt).
+		glm::dvec3 lightningPosition{};
+		float lightningGroundY{ 64.0f };
+		float lightningIntensity{ 0.0f };
+		std::uint32_t lightningSeed{ 0 };
 		TonemapSettings tonemap{};
 	};
 
@@ -317,6 +341,10 @@ namespace ax
 
 		wgpu::BindGroupLayout m_frameLayout{}, m_shadowFrameLayout{}, m_sceneInputsLayout{};
 		wgpu::RenderPipeline m_skyPipeline{};
+		// Volumetric clouds: a full-screen raymarch blended over the sky and depth-occluded by geometry.
+		wgpu::RenderPipeline m_cloudPipeline{};
+		// 3D precipitation (rain/snow) and lightning bolts, depth-tested against the opaque scene.
+		wgpu::RenderPipeline m_precipPipeline{}, m_lightningPipeline{};
 		// Light shafts: a full-screen pass over the scene's depth, adding scattered sunlight.
 		wgpu::BindGroupLayout m_volumeLayout{};
 		wgpu::RenderPipeline m_volumePipeline{};

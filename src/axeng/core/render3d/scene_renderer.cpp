@@ -21,6 +21,12 @@ namespace
 	constexpr unsigned char s_sky_shader[] = {
 #embed "scene_sky.wgsl"
 	};
+	constexpr unsigned char s_clouds_shader[] = {
+#embed "scene_clouds.wgsl"
+	};
+	constexpr unsigned char s_weather_shader[] = {
+#embed "scene_weather.wgsl"
+	};
 	constexpr unsigned char s_volume_shader[] = {
 #embed "scene_volumetric.wgsl"
 	};
@@ -69,8 +75,13 @@ namespace
 		glm::vec4 shadowSplits;
 		glm::vec4 shadowTexels;
 		glm::vec4 wind;
+		glm::vec4 cloudParams;
+		glm::vec4 cloudStyle;
+		glm::vec4 weather;
+		glm::vec4 lightningPos;
+		glm::vec4 lightningExtra;
 	};
-	static_assert(sizeof(FrameGpu) == 10 * 64 + 16 * 16);
+	static_assert(sizeof(FrameGpu) == 10 * 64 + 21 * 16);
 
 	// struct PointLight in scene_common.wgsl.
 	struct PointLightGpu
@@ -131,7 +142,7 @@ namespace
 	constexpr std::uint32_t s_bloom_smallest{ 8 };
 	constexpr std::uint32_t s_bloom_levels{ 6 };
 	// The share of this frame blended into a still pixel's history.
-	constexpr float s_taa_blend{ 0.1f };
+	constexpr float s_taa_blend{ 0.05f };
 
 	wgpu::ShaderModule create_shader(const wgpu::Device& device, std::string_view source, const char* label)
 	{
@@ -259,6 +270,19 @@ namespace
 		blend.color = { .operation = wgpu::BlendOperation::Add, .srcFactor = wgpu::BlendFactor::One, .dstFactor = wgpu::BlendFactor::One };
 		blend.alpha = { .operation = wgpu::BlendOperation::Add, .srcFactor = wgpu::BlendFactor::Zero, .dstFactor = wgpu::BlendFactor::One };
 		return blend;
+	}
+
+	wgpu::BlendState premultiplied_blend()
+	{
+		wgpu::BlendState blend{};
+		blend.color = { .operation = wgpu::BlendOperation::Add, .srcFactor = wgpu::BlendFactor::One, .dstFactor = wgpu::BlendFactor::OneMinusSrcAlpha };
+		blend.alpha = { .operation = wgpu::BlendOperation::Add, .srcFactor = wgpu::BlendFactor::Zero, .dstFactor = wgpu::BlendFactor::One };
+		return blend;
+	}
+
+	double wrap_period(double value, double period)
+	{
+		return value - std::floor(value / period) * period;
 	}
 
 	// One colour attachment, cleared or loaded.
@@ -402,14 +426,55 @@ namespace ax
 		}
 
 		const auto additive{ additive_blend() };
+		const auto premultiplied{ premultiplied_blend() };
 		{
 			const std::array entries{ texture_entry(0, fragment, wgpu::TextureSampleType::Depth) };
 			m_volumeLayout = create_layout(device, "SceneVolume", entries);
 			const std::array layouts{ m_frameLayout, m_volumeLayout };
+			const auto pipelineLayout{ create_pipeline_layout(device, layouts) };
 			std::string source{ common_shader_source() };
 			source.append(text(s_volume_shader, sizeof(s_volume_shader)));
 			m_volumePipeline = create_fullscreen(device, "SceneVolume", create_shader(device, source, "SceneVolume"), "vs_volume", "fs_volume",
-				create_pipeline_layout(device, layouts), hdr_format, &additive);
+				pipelineLayout, hdr_format, &additive);
+
+			std::string cloudSource{ common_shader_source() };
+			cloudSource.append(text(s_clouds_shader, sizeof(s_clouds_shader)));
+			m_cloudPipeline = create_fullscreen(device, "SceneClouds", create_shader(device, cloudSource, "SceneClouds"), "vs_clouds", "fs_clouds",
+				pipelineLayout, hdr_format, &premultiplied);
+		}
+		{
+			std::string source{ common_shader_source() };
+			source.append(text(s_weather_shader, sizeof(s_weather_shader)));
+			const auto shader{ create_shader(device, source, "SceneWeather") };
+			const auto layout{ create_pipeline_layout(device, std::span{ &m_frameLayout, 1 }) };
+			wgpu::DepthStencilState depth{};
+			depth.format = depth_format;
+			depth.depthWriteEnabled = wgpu::OptionalBool::False;
+			depth.depthCompare = wgpu::CompareFunction::Greater;
+
+			const auto create_weather{ [&](const char* label, const char* vs, const char* fs, const wgpu::BlendState* blend)
+			{
+				wgpu::ColorTargetState target{};
+				target.format = hdr_format;
+				target.blend = blend;
+				wgpu::FragmentState frag{};
+				frag.module = shader;
+				frag.entryPoint = fs;
+				frag.targetCount = 1;
+				frag.targets = &target;
+				wgpu::RenderPipelineDescriptor desc{};
+				desc.label = label;
+				desc.layout = layout;
+				desc.vertex.module = shader;
+				desc.vertex.entryPoint = vs;
+				desc.primitive.topology = wgpu::PrimitiveTopology::TriangleList;
+				desc.depthStencil = &depth;
+				desc.multisample.count = 1;
+				desc.fragment = &frag;
+				return device.CreateRenderPipeline(&desc);
+			} };
+			m_precipPipeline = create_weather("ScenePrecip", "vs_precip", "fs_precip", &premultiplied);
+			m_lightningPipeline = create_weather("SceneLightning", "vs_lightning", "fs_lightning", &additive);
 		}
 		{
 			const std::array entries{ texture_entry(0, fragment, wgpu::TextureSampleType::UnfilterableFloat),
@@ -465,7 +530,8 @@ namespace ax
 			m_tonemapPipelineLayout = create_pipeline_layout(device, std::span{ &m_tonemapLayout, 1 });
 			m_tonemapShader = create_shader(device, text(s_tonemap_shader, sizeof(s_tonemap_shader)), "SceneTonemap");
 		}
-		return m_frameLayout != nullptr && m_skyPipeline != nullptr && m_tonemapShader != nullptr
+		return m_frameLayout != nullptr && m_skyPipeline != nullptr && m_cloudPipeline != nullptr
+			&& m_precipPipeline != nullptr && m_lightningPipeline != nullptr && m_tonemapShader != nullptr
 			&& create_view(m_main, shadow_resolution, "Scene");
 	}
 
@@ -776,11 +842,11 @@ namespace ax
 		const auto& env{ m_environment };
 		const bool taa{ env.temporalAntiAliasing };
 
-		// Temporal anti-aliasing moves the projection by a sub-pixel each frame (Halton 2, 3 over 8 frames).
+		// Temporal anti-aliasing moves the projection by a sub-pixel each frame (Halton 2, 3 over 16 frames).
 		Camera3D camera{ viewCamera };
 		if (taa)
 		{
-			const auto index{ static_cast<std::uint32_t>(view.frameIndex % 8) + 1 };
+			const auto index{ static_cast<std::uint32_t>(view.frameIndex % 16) + 1 };
 			camera.jitter = { (halton(index, 2) - 0.5f) * 2.0f / static_cast<float>(width),
 				(halton(index, 3) - 0.5f) * 2.0f / static_cast<float>(height) };
 		}
@@ -829,6 +895,12 @@ namespace ax
 
 		const glm::dvec3 wrapped{ glm::mod(camera.position, glm::dvec3{ 1024.0 }) };
 		const glm::vec3 moved{ camera.position - view.previousPosition };
+		constexpr double cloud_period{ 4096.0 };
+		const bool cloudsOn{ env.clouds && env.cloudCoverage > 0.001f && !env.cameraInVolume };
+		const double cloudOriginX{ wrap_period(camera.position.x - static_cast<double>(env.cloudOffset.x), cloud_period) };
+		const double cloudOriginZ{ wrap_period(camera.position.z - static_cast<double>(env.cloudOffset.y), cloud_period) };
+		const float precip{ env.cameraInVolume ? 0.0f : std::clamp(env.precipitation, 0.0f, 1.0f) };
+		const float lightning{ std::max(env.lightningIntensity, 0.0f) };
 		FrameGpu frameData{
 			.viewProjection = viewProjection,
 			.inverseViewProjection = glm::inverse(viewProjection),
@@ -852,6 +924,14 @@ namespace ax
 			.shadowSplits = splits,
 			.shadowTexels = texels,
 			.wind = env.wind,
+			.cloudParams = { cloudsOn ? std::clamp(env.cloudCoverage, 0.0f, 1.0f) : 0.0f, std::max(env.cloudDensity, 0.0f),
+				static_cast<float>(static_cast<double>(env.cloudBase) - camera.position.y), std::max(env.cloudThickness, 1.0f) },
+			.cloudStyle = { std::clamp(env.cloudShadowStrength, 0.0f, 1.0f), std::clamp(env.cloudDarkness, 0.0f, 1.0f),
+				static_cast<float>(cloudOriginX), static_cast<float>(cloudOriginZ) },
+			.weather = { precip, std::clamp(env.precipitationSnow, 0.0f, 1.0f), std::max(env.precipitationInnerRadius, 0.25f), lightning },
+			.lightningPos = { glm::vec3{ env.lightningPosition - camera.position },
+				static_cast<float>(static_cast<double>(env.lightningGroundY) - camera.position.y) },
+			.lightningExtra = { static_cast<float>(env.lightningSeed), 0.0f, 0.0f, 0.0f },
 		};
 		for (std::uint32_t index{}; index < shadow_cascades; ++index)
 		{
@@ -913,6 +993,23 @@ namespace ax
 			pass.End();
 		}
 
+		if (cloudsOn)
+		{
+			ZoneScopedN("SceneRenderer::clouds");
+			const auto colour{ attachment(view.hdrView, false) };
+			wgpu::RenderPassDescriptor passDesc{};
+			passDesc.label = "SceneClouds";
+			passDesc.colorAttachmentCount = 1;
+			passDesc.colorAttachments = &colour;
+			passDesc.timestampWrites = timing("GPU ms: 3D clouds");
+			auto pass{ encoder.BeginRenderPass(&passDesc) };
+			pass.SetPipeline(m_cloudPipeline);
+			pass.SetBindGroup(0, view.frameGroup);
+			pass.SetBindGroup(1, view.volumeGroup);
+			pass.Draw(3);
+			pass.End();
+		}
+
 		wgpu::TexelCopyTextureInfo copySource{};
 		copySource.texture = view.hdr;
 		wgpu::TexelCopyTextureInfo copyDestination{};
@@ -954,6 +1051,36 @@ namespace ax
 			auto pass{ encoder.BeginRenderPass(&passDesc) };
 			for (auto* layer : m_layers)
 				layer->draw_translucent(pass, frame);
+			pass.End();
+		}
+
+		if (precip > 0.001f || (lightning > 0.001f && env.lightningSeed != 0))
+		{
+			ZoneScopedN("SceneRenderer::weather");
+			const auto colour{ attachment(view.hdrView, false) };
+			wgpu::RenderPassDepthStencilAttachment depth{};
+			depth.view = view.depthView;
+			depth.depthReadOnly = true;
+			wgpu::RenderPassDescriptor passDesc{};
+			passDesc.label = "SceneWeather";
+			passDesc.colorAttachmentCount = 1;
+			passDesc.colorAttachments = &colour;
+			passDesc.depthStencilAttachment = &depth;
+			passDesc.timestampWrites = timing("GPU ms: 3D weather");
+			auto pass{ encoder.BeginRenderPass(&passDesc) };
+			if (precip > 0.001f)
+			{
+				const auto instances{ std::max<std::uint32_t>(1, static_cast<std::uint32_t>(4096.0f * precip)) };
+				pass.SetPipeline(m_precipPipeline);
+				pass.SetBindGroup(0, view.frameGroup);
+				pass.Draw(6, instances);
+			}
+			if (lightning > 0.001f && env.lightningSeed != 0)
+			{
+				pass.SetPipeline(m_lightningPipeline);
+				pass.SetBindGroup(0, view.frameGroup);
+				pass.Draw(6, 62);
+			}
 			pass.End();
 		}
 

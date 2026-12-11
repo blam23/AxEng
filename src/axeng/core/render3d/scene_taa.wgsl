@@ -111,9 +111,10 @@ fn fs_taa(in: TaaOut) -> @location(0) vec4f
 	let previousUv = uv - velocity;
 	if (any(previousUv < vec2f(0.0)) || any(previousUv > vec2f(1.0))) { return vec4f(centre, 1.0); }
 
-	// Moving pixels keep a tighter box and more of this frame, so moving things do not trail.
+	// Moving pixels keep a tighter box and more of this frame, so moving things do not trail; still pixels allow a
+	// wider neighbourhood box so thin distant edges converge without shimmering under jitter.
 	let speed = length(velocity * taa.size);
-	let gamma = mix(1.25, 0.75, clamp(speed / 4.0, 0.0, 1.0));
+	let gamma = mix(1.85, 0.80, clamp(speed / 3.0, 0.0, 1.0));
 	let lo = mean - sigma * gamma;
 	let hi = mean + sigma * gamma;
 	var history = to_ycocg(compress(sample_history(previousUv)));
@@ -123,7 +124,7 @@ fn fs_taa(in: TaaOut) -> @location(0) vec4f
 	let scale = max(abs(offset.x) / extent.x, max(abs(offset.y) / extent.y, abs(offset.z) / extent.z));
 	if (scale > 1.0) { history = mean + offset / scale; }
 
-	let blend = clamp(taa.blend + speed * 0.02, taa.blend, 0.5);
+	let blend = clamp(taa.blend + speed * 0.03, taa.blend, 0.5);
 	let now = to_ycocg(compress(centre));
 	let result = mix(history, now, blend);
 	return vec4f(uncompress(from_ycocg(result)), 1.0);

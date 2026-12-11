@@ -23,6 +23,11 @@ struct Frame
 	shadowSplits: vec4f,	// each cascade's far distance, then the shadow strength (0: none)
 	shadowTexels: vec4f,	// each cascade's texel size in blocks; w: how far from the older sun to the newer
 	wind: vec4f,	// xy: the wind's world x and z (direction times strength); z: gustiness; w: 1 with swaying vertices on
+	cloudParams: vec4f,	// x: coverage (0 off), y: density, z: base Y relative to camera, w: thickness
+	cloudStyle: vec4f,	// x: shadow strength, y: darkness, z: wrapped cloud origin X, w: wrapped cloud origin Z
+	weather: vec4f,	// x: precipitation intensity, y: snow mix, z: inner fade radius, w: lightning intensity
+	lightningPos: vec4f,	// xyz: camera-relative strike top position, w: camera-relative ground Y
+	lightningExtra: vec4f,	// x: bolt seed (0 for sheet only), yzw: unused
 };
 
 struct PointLight
@@ -120,13 +125,148 @@ fn shadow_slot(p: vec3f, slot: u32) -> f32
 	return shadow_filter(uv, slot, depth);
 }
 
+// Tileable 2D value noise for clouds, periodic in `period` cells so the 4096-block cloud domain wraps seamlessly.
+fn cloud_hash2(cell: vec2i, period: i32) -> f32
+{
+	let w = ((cell % period) + period) % period;
+	var h = u32(w.x) * 374761393u + u32(w.y) * 668265263u + u32(period) * 1442695041u;
+	h = (h ^ (h >> 13u)) * 1274126177u;
+	return f32((h ^ (h >> 16u)) & 0xFFFFu) / 65535.0;
+}
+
+fn cloud_noise2(p: vec2f, period: i32) -> f32
+{
+	let cell = vec2i(floor(p));
+	let f = fract(p);
+	let u = f * f * (3.0 - 2.0 * f);
+	let a = cloud_hash2(cell, period);
+	let b = cloud_hash2(cell + vec2i(1, 0), period);
+	let c = cloud_hash2(cell + vec2i(0, 1), period);
+	let d = cloud_hash2(cell + vec2i(1, 1), period);
+	return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+// 2D base cloud density at a wrapped cloud-space XZ coordinate (period 4096 blocks).
+fn cloud_base_density(cloudXZ: vec2f) -> f32
+{
+	let coverage = frame.cloudParams.x;
+	if (coverage <= 0.001) { return 0.0; }
+	// Four octaves, every one dividing 4096 blocks evenly (256, 128, 64, 32).
+	let n0 = cloud_noise2(cloudXZ * (1.0 / 256.0), 16);
+	let n1 = cloud_noise2(cloudXZ * (1.0 / 128.0) + vec2f(5.3, 1.7), 32);
+	let n2 = cloud_noise2(cloudXZ * (1.0 / 64.0) + vec2f(2.1, 8.9), 64);
+	let n3 = cloud_noise2(cloudXZ * (1.0 / 32.0) + vec2f(7.4, 3.2), 128);
+	// Billowy combination: broad weather banks shaped with cumulus clumps.
+	let fbm = n0 * 0.50 + n1 * 0.28 + n2 * 0.15 + n3 * 0.07;
+	let threshold = mix(0.66, 0.18, coverage);
+	let shaped = clamp((fbm - threshold) / max(1.0 - threshold, 0.16), 0.0, 1.0);
+	return shaped;
+}
+
+// Fast C0-continuous 2x2x2 tileable 3D Worley billow noise (1 at puff centres, 0 at ridges), periodic in `periodXZ`.
+fn cloud_hash3(cell: vec3i, periodXZ: i32) -> vec3f
+{
+	let wx = ((cell.x % periodXZ) + periodXZ) % periodXZ;
+	let wz = ((cell.z % periodXZ) + periodXZ) % periodXZ;
+	let wy = cell.y & 255;
+	var h = u32(wx) * 374761393u + u32(wy) * 668265263u + u32(wz) * 2147483647u + u32(periodXZ) * 1442695041u;
+	h = (h ^ (h >> 13u)) * 1274126177u;
+	let h2 = (h ^ (h >> 16u)) * 2246822519u;
+	let h3 = (h2 ^ (h2 >> 13u)) * 3266489917u;
+	return vec3f(f32(h & 0xFFFFu), f32(h2 & 0xFFFFu), f32(h3 & 0xFFFFu)) / 65535.0;
+}
+
+fn cloud_worley3(p: vec3f, periodXZ: i32) -> f32
+{
+	let base = vec3i(floor(p - 0.5));
+	var minD2 = 4.0;
+	for (var dz = 0; dz <= 1; dz++)
+	{
+		for (var dy = 0; dy <= 1; dy++)
+		{
+			for (var dx = 0; dx <= 1; dx++)
+			{
+				let cell = base + vec3i(dx, dy, dz);
+				// Feature point confined to [0.25, 0.75]^3 so the closest point is guaranteed in the 2x2x2 cube.
+				let pt = vec3f(cell) + 0.25 + 0.5 * cloud_hash3(cell, periodXZ);
+				let d = pt - p;
+				minD2 = min(minD2, dot(d, d));
+			}
+		}
+	}
+	return clamp(1.0 - sqrt(minD2) * 1.18, 0.0, 1.0);
+}
+
+// 3D volumetric cloud density at wrapped cloud-space XZ and normalised height hNorm in [0, 1].
+// `detailed` adds fine edge erosion for the primary raymarch (skipped during sun self-shadow marches for speed).
+fn cloud_density_3d_ex(cloudXZ: vec2f, hNorm: f32, detailed: bool) -> f32
+{
+	if (hNorm <= 0.0 || hNorm >= 1.0) { return 0.0; }
+	let base = cloud_base_density(cloudXZ);
+	if (base <= 0.001) { return 0.0; }
+	// Flat cumulus bottom, towering domed turrets where base density is thicker.
+	let bottomFade = smoothstep(0.0, 0.14, hNorm);
+	let topHeight = mix(0.38, 1.0, pow(base, 0.7));
+	let topFade = 1.0 - smoothstep(topHeight * 0.55, topHeight, hNorm);
+	let shape = base * bottomFade * topFade;
+	if (shape <= 0.001) { return 0.0; }
+
+	// Sculpted 3D Worley cauliflower lobes (period 64 -> 64 blocks/cell, 4096/64 = 64).
+	let yCoord = hNorm * (frame.cloudParams.w / 64.0);
+	let wLarge = cloud_worley3(vec3f(cloudXZ.x * (1.0 / 64.0), yCoord, cloudXZ.y * (1.0 / 64.0)), 64);
+	// Carve crisp billowy puffs out of the base shape (stronger erosion near cloud edges and tops).
+	var eroded = shape - (1.0 - wLarge) * 0.46 * (1.0 - shape * 0.45);
+	if (eroded <= 0.0) { return 0.0; }
+
+	if (detailed)
+	{
+		// Fine 3D cauliflower detail (period 128 -> 32 blocks/cell, 4096/32 = 128).
+		let wFine = cloud_worley3(vec3f(cloudXZ.x * (1.0 / 32.0) + 3.1, yCoord * 2.0 + 1.7, cloudXZ.y * (1.0 / 32.0) + 5.9), 128);
+		let fineErode = mix(0.28, 0.14, smoothstep(0.0, 0.35, hNorm));
+		eroded -= (1.0 - wFine) * fineErode;
+		if (eroded <= 0.0) { return 0.0; }
+	}
+
+	// Sharpen the cloud boundary so puffs read as crisp 3D volumes rather than soft smudges.
+	let crisp = clamp(eroded * 2.4, 0.0, 1.0);
+	return crisp * frame.cloudParams.y;
+}
+
+fn cloud_density_3d(cloudXZ: vec2f, hNorm: f32) -> f32
+{
+	return cloud_density_3d_ex(cloudXZ, hNorm, true);
+}
+
+// Fraction of direct sunlight passing through the cloud deck onto a camera-relative point (1 lit, <1 shadowed).
+fn cloud_shadow(relative: vec3f) -> f32
+{
+	let coverage = frame.cloudParams.x;
+	let shadowStrength = frame.cloudStyle.x;
+	if (coverage <= 0.001 || shadowStrength <= 0.001 || frame.sunDirection.y <= 0.02) { return 1.0; }
+	let baseY = frame.cloudParams.z;
+	let thickness = frame.cloudParams.w;
+	let topY = baseY + thickness;
+	if (relative.y >= topY) { return 1.0; }
+	let midY = baseY + thickness * 0.35;
+	let sun = frame.sunDirection.xyz;
+	let t = max(midY - relative.y, 0.0) / max(sun.y, 0.14);
+	let hitXZ = relative.xz + sun.xz * t + frame.cloudStyle.zw;
+	let d = cloud_base_density(hitXZ) * frame.cloudParams.y;
+	// Fade shadow smoothly if the surface rises into the cloud layer.
+	let belowFactor = clamp((topY - relative.y) / max(thickness * 0.5, 1.0), 0.0, 1.0);
+	let trans = exp(-d * 2.4);
+	let shadowed = mix(0.20, 1.0, trans);
+	return mix(1.0, shadowed, shadowStrength * belowFactor);
+}
+
 // How much of the sun reaches a camera-relative point with this surface normal (1 lit, 0 shadowed), from the cascaded
-// shadow maps.
+// shadow maps and the cloud deck overhead.
 fn sun_visibility(relative: vec3f, normal: vec3f) -> f32
 {
+	let cShadow = cloud_shadow(relative);
 	let strength = frame.shadowSplits.w;
 	let distance = length(relative);
-	if (strength <= 0.0 || distance >= frame.shadowSplits.z) { return 1.0; }
+	if (strength <= 0.0 || distance >= frame.shadowSplits.z) { return cShadow; }
 	var cascade = 2u;
 	if (distance < frame.shadowSplits.x) { cascade = 0u; }
 	else if (distance < frame.shadowSplits.y) { cascade = 1u; }
@@ -138,7 +278,7 @@ fn sun_visibility(relative: vec3f, normal: vec3f) -> f32
 	if (blend < 1.0) { lit = mix(shadow_slot(p, cascade + 3u), lit, blend); }
 	// Fades out towards the end of the last cascade, so there is no edge.
 	let fade = clamp((frame.shadowSplits.z - distance) / (frame.shadowSplits.z * 0.15), 0.0, 1.0);
-	return mix(1.0, lit, strength * fade);
+	return mix(1.0, lit, strength * fade) * cShadow;
 }
 
 // The sky's radiance looking along a normalised direction.
