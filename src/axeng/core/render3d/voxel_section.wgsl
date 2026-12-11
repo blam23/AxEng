@@ -9,5 +9,5 @@ struct Section
 	quadOffset: u32,
 	opaque: u32,	// quad counts
 	translucent: u32,
-	flags: u32,	// 1: has light
+	flags: u32,	// 1: has light, 2: no sway (scaled or rigid meshes)
 };

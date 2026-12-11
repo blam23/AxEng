@@ -68,8 +68,9 @@ namespace
 		glm::mat4 shadowMatrices[6];
 		glm::vec4 shadowSplits;
 		glm::vec4 shadowTexels;
+		glm::vec4 wind;
 	};
-	static_assert(sizeof(FrameGpu) == 10 * 64 + 15 * 16);
+	static_assert(sizeof(FrameGpu) == 10 * 64 + 16 * 16);
 
 	// struct PointLight in scene_common.wgsl.
 	struct PointLightGpu
@@ -850,6 +851,7 @@ namespace ax
 			.shadowMatrices = {},
 			.shadowSplits = splits,
 			.shadowTexels = texels,
+			.wind = env.wind,
 		};
 		for (std::uint32_t index{}; index < shadow_cascades; ++index)
 		{

@@ -83,9 +83,13 @@ namespace ax
 		// Draws a mesh this frame. `localToWorld` maps the mesh's voxel coordinates (0..32 for a chunk) into the world;
 		// meshes outside the view are culled using their local bounds (a chunk by default). Motion vectors (for temporal
 		// anti-aliasing) come from where the same `motionKey` was drawn last frame; with key 0, from where the same mesh
-		// was, if it was drawn just once. Give moving things that share a mesh keys of their own.
+		// was, if it was drawn just once. Give moving things that share a mesh keys of their own. With `sway` false the
+		// mesh's swaying vertices stay still (meshes drawn scaled, or rigid); with it true the culling bounds are padded by
+		// the most the wind can move a vertex (SceneEnvironment::wind).
+
 		void draw(VoxelMeshId, const glm::dmat4& localToWorld, const glm::vec3& boundsMin = glm::vec3{ 0.0f },
-			const glm::vec3& boundsMax = glm::vec3{ static_cast<float>(voxel::chunk_size) }, std::uint64_t motionKey = 0);
+			const glm::vec3& boundsMax = glm::vec3{ static_cast<float>(voxel::chunk_size) }, std::uint64_t motionKey = 0,
+			bool sway = true);
 
 		// Block textures: `layers` images of width x height RGBA8 (sRGB) pixels, packed one after another, and optionally
 		// as many material images (linear RGBA8: red and green the tangent-space normal's x and y, 128 flat; blue the
@@ -125,6 +129,7 @@ namespace ax
 			glm::dmat4 localToWorld;
 			glm::vec3 boundsMin, boundsMax;
 			std::uint64_t motionKey;
+			bool sway;
 		};
 		// A section drawn on the CPU path: its index (the instance) and quad counts.
 		struct Visible

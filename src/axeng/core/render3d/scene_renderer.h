@@ -92,6 +92,10 @@ namespace ax
 		bool temporalAntiAliasing{ true };
 		// The camera is inside a translucent body (under water): its surfaces are seen from within.
 		bool cameraInVolume{ false };
+		// Wind for blocks that sway (BlockAppearance::sway): x and y are the wind's direction along the world's x and z
+		// times its strength (about 1 is a breeze, 2 a gale), z is how gusty it is (0..1), w is 1 to move vertices at
+		// all (0 keeps everything still).
+		glm::vec4 wind{ 0.0f };
 		TonemapSettings tonemap{};
 	};
 

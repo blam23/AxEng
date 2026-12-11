@@ -120,6 +120,35 @@ fn unpack_light(value: u32) -> vec4f
 	return vec4f(f32(value & 15u), f32((value >> 4u) & 15u), f32((value >> 8u) & 15u), f32((value >> 12u) & 15u)) / 15.0;
 }
 
+// How far a vertex at `world` (the world position modulo 1024, so every frequency here completes whole cycles in 1024
+// blocks and in 3600 seconds) is blown at `time`. A smooth function of position and time only, so vertices shared by
+// unmerged faces move together and leave no cracks. `height` is 0 at a block's base and 1 at its top.
+fn sway_offset(world: vec3f, time: f32, height: f32, sway: u32) -> vec3f
+{
+	let tau = 6.2831853;
+	let wind = frame.wind.xy;
+	let strength = min(length(wind), 2.0);
+	let gust = frame.wind.z;
+	// Slow rolling gusts and quicker flutters, travelling with the wind.
+	let rolling = sin(tau * fract((world.x * 17.0 + world.z * 11.0) / 1024.0 - time * (150.0 / 3600.0)));
+	let flutter = sin(tau * fract((world.x * 53.0 + world.z * 31.0 + world.y * 23.0) / 1024.0 - time * (1800.0 / 3600.0)));
+	let wobble = sin(tau * fract((world.x * 29.0 - world.z * 41.0) / 1024.0 - time * (2700.0 / 3600.0)));
+	let bend = 0.22 + 0.18 * rolling * gust + 0.08 * flutter;
+	let direction = select(vec2f(0.0), wind / max(length(wind), 1e-4), strength > 1e-4);
+	if (sway == 1u)
+	{
+		// The top of the block leans with the wind and wobbles; its base stays anchored.
+		let lean = height * height * strength;
+		let side = vec2f(-direction.y, direction.x) * (0.08 * wobble * lean);
+		let along = direction * (bend * lean);
+		return vec3f(along.x + side.x, -0.04 * lean * abs(bend), along.y + side.y);
+	}
+	// Canopy: everything stirs a little.
+	let amount = 0.05 * (0.4 + strength);
+	return vec3f(flutter * amount + direction.x * bend * 0.12 * strength, wobble * amount * 0.5,
+		wobble * amount + direction.y * bend * 0.12 * strength);
+}
+
 fn expand(vertex: u32, instance: u32) -> VoxelOut
 {
 	let section = sections[instance];
@@ -131,37 +160,57 @@ fn expand(vertex: u32, instance: u32) -> VoxelOut
 	let size = vec2f(f32(((lo >> 18u) & 31u) + 1u), f32(((lo >> 23u) & 31u) + 1u));
 	let face = (lo >> 28u) & 7u;
 	let ambient = hi & 255u;
-	let layer = hi >> 8u;
+	let layer = (hi >> 8u) & 0xFFFFu;
+	let swayClass = (hi >> 24u) & 3u;
+	let back = ((hi >> 26u) & 1u) != 0u;
 
 	let axis = face / 2u;
 	let positive = (face & 1u) == 0u;
 	let u = (axis + 1u) % 3u;
 	let v = (axis + 2u) % 3u;
+	let isCross = face >= 6u;
 
 	let ao = vec4f(f32(ambient & 3u), f32((ambient >> 2u) & 3u), f32((ambient >> 4u) & 3u), f32((ambient >> 6u) & 3u));
 	let flip = ao.x + ao.z < ao.y + ao.w;
 	var slot = vertex % 6u;
-	if (!positive)
+	if (!positive || (isCross && back))
 	{
-		// Reverse the winding for faces looking down their axis.
+		// Reverse the winding for faces looking down their axis (and a cross plane's back side).
 		slot = array<u32, 6>(0u, 2u, 1u, 3u, 5u, 4u)[slot];
 	}
-	let cornerIndex = select(splitA[slot], splitB[slot], flip);
+	let cornerIndex = select(splitA[slot], splitB[slot], flip && !isCross);
 	let corner = corners[cornerIndex];
 
 	var local = base;
-	local[axis] += select(0.0, 1.0, positive);
-	local[u] += corner.x * size.x;
-	local[v] += corner.y * size.y;
-
 	var normal = vec3f(0.0);
-	normal[axis] = select(-1.0, 1.0, positive);
+	if (isCross)
+	{
+		// A diagonal plane, its normal tilted upwards so it takes light from every side.
+		let diagonal = select(vec3f(-0.7071, 0.0, 0.7071), vec3f(-0.7071, 0.0, -0.7071), face == 7u);
+		local.x += select(corner.x, 1.0 - corner.x, face == 7u);
+		local.z += corner.x;
+		local.y += corner.y;
+		normal = normalize(select(diagonal, -diagonal, back) * 0.45 + vec3f(0.0, 1.0, 0.0));
+	}
+	else
+	{
+		local[axis] += select(0.0, 1.0, positive);
+		local[u] += corner.x * size.x;
+		local[v] += corner.y * size.y;
+		normal[axis] = select(-1.0, 1.0, positive);
+	}
 
 	// Textures run along the world's vertical on side faces; the tangents follow the texture's u and v.
 	var uv: vec2f;
 	var tangent = vec3f(0.0);
 	var bitangent = vec3f(0.0);
-	if (axis == 1u)
+	if (isCross)
+	{
+		uv = vec2f(corner.x, -local.y);
+		tangent = select(vec3f(0.7071, 0.0, 0.7071), vec3f(-0.7071, 0.0, 0.7071), face == 7u);
+		bitangent = vec3f(0.0, -1.0, 0.0);
+	}
+	else if (axis == 1u)
 	{
 		uv = local.xz;
 		tangent = vec3f(1.0, 0.0, 0.0);
@@ -188,8 +237,20 @@ fn expand(vertex: u32, instance: u32) -> VoxelOut
 		light = unpack_light(select(word >> 16u, word & 0xFFFFu, cornerIndex % 2u == 0u));
 	}
 
-	let relative = section.model * vec4f(local, 1.0);
-	let previous = section.previousModel * vec4f(local, 1.0);
+	var relative = section.model * vec4f(local, 1.0);
+	var previous = section.previousModel * vec4f(local, 1.0);
+	if (swayClass != 0u && frame.wind.w > 0.5 && (section.flags & 2u) == 0u)
+	{
+		// Blown by the wind, fading out with distance; last frame's offset is taken at last frame's time, for motion vectors.
+		let fade = 1.0 - smoothstep(64.0, 96.0, length(relative.xyz));
+		if (fade > 0.0)
+		{
+			let world = relative.xyz + frame.wrapped.xyz;
+			let height = clamp(local.y - base.y, 0.0, 1.0);
+			relative = vec4f(relative.xyz + sway_offset(world, frame.time.x, height, swayClass) * fade, relative.w);
+			previous = vec4f(previous.xyz + sway_offset(world, frame.time.x - frame.time.y, height, swayClass) * fade, previous.w);
+		}
+	}
 	var out: VoxelOut;
 	out.relative = relative.xyz;
 	out.normal = normalize((section.model * vec4f(normal, 0.0)).xyz);

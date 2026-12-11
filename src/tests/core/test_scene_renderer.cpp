@@ -661,3 +661,45 @@ TEST_F(SceneRendererTest, ShadowEdgesHoldSteadyAsTheSunCreeps)
 	EXPECT_LE(jump, 8) << "flicker " << flicker;
 	EXPECT_LT(flicker, 2000) << flicker << " over " << shadowed << " shadowed pixels, red " << smallest << ".." << largest;
 }
+
+TEST_F(SceneRendererTest, CrossBlocksSwayInTheWind)
+{
+	const std::array<std::uint8_t, 8> layers{ 255, 255, 255, 255, 220, 30, 30, 255 };
+	ASSERT_TRUE(m_voxels.set_textures(1, 1, 2, layers));
+	ax::voxel::VoxelChunk chunk{};
+	chunk.set(0, 0, 0, 1);
+	std::array<const ax::voxel::VoxelChunk*, 27> chunks{};
+	chunks[13] = &chunk;
+	auto padded{ std::make_unique<ax::voxel::PaddedBlocks>() };
+	ax::voxel::gather_padded(chunks, *padded);
+	std::vector<ax::voxel::BlockAppearance> look(2);
+	look[1] = { .layers = { 1, 1, 1, 1, 1, 1 }, .visible = true, .cutout = true, .shape = ax::voxel::VoxelShape::Cross,
+		.sway = ax::voxel::VoxelSway::Tip };
+	ax::voxel::VoxelMesh voxelMesh{};
+	ax::voxel::mesh_chunk(*padded, look, voxelMesh);
+	EXPECT_EQ(voxelMesh.opaque.size(), 4u);
+	const auto mesh{ m_voxels.upload(voxelMesh) };
+	auto& env{ m_scene.environment() };
+	env.temporalAntiAliasing = false;
+	const auto at{ glm::translate(glm::dmat4{ 1.0 }, glm::dvec3{ -0.5, -0.5, -4.5 }) };
+	const auto count_red{ [](const Image& image)
+	{
+		long long sum{};
+		for (int y{}; y < 128; ++y)
+			for (int x{}; x < 128; ++x) sum += image.at(x, y)[0] > image.at(x, y)[2] + 40 ? x : 0;
+		return sum;
+	} };
+	m_voxels.draw(mesh, at, glm::vec3{ 0.0f }, glm::vec3{ 1.0f });
+	const auto still{ render(0.0) };
+	EXPECT_GT(count_red(still), 0) << "the cross shows";
+	// No wind: time changes nothing.
+	m_voxels.draw(mesh, at, glm::vec3{ 0.0f }, glm::vec3{ 1.0f });
+	EXPECT_EQ(count_red(render(0.7)), count_red(still));
+	env.wind = { 2.0f, 0.0f, 1.0f, 1.0f };
+	m_voxels.draw(mesh, at, glm::vec3{ 0.0f }, glm::vec3{ 1.0f });
+	const auto blown{ render(0.0) };
+	// The tip leans with the wind (towards +x, to the right of the image).
+	EXPECT_GT(count_red(blown), count_red(still));
+	m_voxels.draw(mesh, at, glm::vec3{ 0.0f }, glm::vec3{ 1.0f });
+	EXPECT_NE(count_red(render(0.35)), count_red(blown)) << "and moves with time";
+}

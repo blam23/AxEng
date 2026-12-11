@@ -572,10 +572,13 @@ namespace ax
 	}
 
 	void VoxelRenderer::draw(VoxelMeshId id, const glm::dmat4& localToWorld, const glm::vec3& boundsMin, const glm::vec3& boundsMax,
-		std::uint64_t motionKey)
+		std::uint64_t motionKey, bool sway)
 	{
 		if (id == invalid_voxel_mesh) return;
-		m_draws.push_back({ id, localToWorld, boundsMin, boundsMax, motionKey });
+		// The most the wind moves a vertex (voxel_render.wgsl sway_offset) is under this many blocks.
+		constexpr float max_sway{ 1.25f };
+		const glm::vec3 pad{ sway ? max_sway : 0.0f };
+		m_draws.push_back({ id, localToWorld, boundsMin - pad, boundsMax + pad, motionKey, sway });
 	}
 
 	VoxelRenderer::View& VoxelRenderer::view(std::uint32_t index)
@@ -775,7 +778,7 @@ namespace ax
 			const auto section{ static_cast<std::uint32_t>(sections.size()) };
 			sections.push_back({ .model = model, .previousModel = previousModel, .boundsMin = { draw.boundsMin, 0.0f },
 				.boundsMax = { draw.boundsMax, 0.0f }, .quadOffset = static_cast<std::uint32_t>(mesh.offset), .opaque = mesh.opaque,
-				.translucent = mesh.translucent, .flags = mesh.lit ? 1u : 0u });
+				.translucent = mesh.translucent, .flags = (mesh.lit ? 1u : 0u) | (draw.sway ? 0u : 2u) });
 			// The GPU path culls the opaque quads; translucent ones are culled here either way (they are drawn a section at
 			// a time, back to front).
 			if (v.gpu)

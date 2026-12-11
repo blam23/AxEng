@@ -22,6 +22,7 @@ struct Frame
 	shadowMatrices: array<mat4x4f, 6>,	// camera-relative to clip space: each cascade, newer sun then older
 	shadowSplits: vec4f,	// each cascade's far distance, then the shadow strength (0: none)
 	shadowTexels: vec4f,	// each cascade's texel size in blocks; w: how far from the older sun to the newer
+	wind: vec4f,	// xy: the wind's world x and z (direction times strength); z: gustiness; w: 1 with swaying vertices on
 };
 
 struct PointLight
