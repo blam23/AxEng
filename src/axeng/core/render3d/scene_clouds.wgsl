@@ -113,7 +113,8 @@ fn fs_clouds(in: CloudOut) -> @location(0) vec4f
 	let cosTheta = dot(rayDir, sunDir);
 	let phaseVal = cloud_phase(cosTheta);
 	let darkness = frame.cloudStyle.y;
-	let sunLift = smoothstep(-0.08, 0.22, sunDir.y);
+	// Sunlit right down to the horizon (and a little past it, for high clouds), so they catch a sunset.
+	let sunLift = smoothstep(-0.14, 0.03, sunDir.y);
 
 	// High-contrast cloud lighting: bright sunlit tops, deep cool sky-shadowed undersides.
 	let extinction = 0.14;
@@ -145,7 +146,8 @@ fn fs_clouds(in: CloudOut) -> @location(0) vec4f
 			// Sky ambient occlusion: sample density above to shadow deep cloud bellies from overhead sky light.
 			let aboveDensity = sample_cloud(p + vec3f(0.0, thickness * 0.22, 0.0), baseY, thickness, false);
 			let skyAo = exp(-aboveDensity * 1.4) * mix(0.45, 1.0, smoothstep(0.0, 0.75, hNorm));
-			let ambient = mix(ambientBottom, ambientTop, smoothstep(0.0, 0.85, hNorm)) * mix(0.45, 1.0, skyAo);
+			let ambient = mix(ambientBottom, ambientTop, smoothstep(0.0, 0.85, hNorm)) * mix(0.45, 1.0, skyAo)
+				+ twilight_glow(rayDir) * (0.5 - darkness * 0.4) * mix(0.5, 1.0, skyAo);
 
 			var sampleLight = direct + ambient;
 

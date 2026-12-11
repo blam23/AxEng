@@ -85,8 +85,9 @@ namespace
 		glm::vec4 moonDirection;
 		glm::vec4 moonColour;
 		glm::vec4 moonLight;
+		glm::vec4 twilight;
 	};
-	static_assert(sizeof(FrameGpu) == 10 * 64 + 26 * 16);
+	static_assert(sizeof(FrameGpu) == 10 * 64 + 27 * 16);
 
 	// struct PointLight in scene_common.wgsl.
 	struct PointLightGpu
@@ -946,6 +947,7 @@ namespace ax
 			.moonDirection = { glm::normalize(env.moonDirection), env.moonSize },
 			.moonColour = { env.moonColour, 0.0f },
 			.moonLight = { glm::normalize(env.moonLightDirection), 0.0f },
+			.twilight = { glm::normalize(env.twilightDirection), std::clamp(env.twilight, 0.0f, 1.0f) },
 		};
 		for (std::uint32_t index{}; index < shadow_cascades; ++index)
 		{

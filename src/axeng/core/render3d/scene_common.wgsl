@@ -33,6 +33,7 @@ struct Frame
 	moonDirection: vec4f,	// xyz: towards the moon; w: its disc cosine
 	moonColour: vec4f,	// rgb: radiance of its lit side (0: no moon)
 	moonLight: vec4f,	// xyz: towards what lights the moon (its phase)
+	twilight: vec4f,	// xyz: towards the sun, even below the horizon; w: the sunrise or sunset glow's strength (0 none)
 };
 
 struct PointLight
@@ -286,6 +287,29 @@ fn sun_visibility(relative: vec3f, normal: vec3f) -> f32
 	return mix(1.0, lit, strength * fade) * cShadow;
 }
 
+// The glow of a sunrise or sunset (SceneEnvironment::twilight): a hot band along the horizon, strongest towards the sun,
+// then pink and violet bands rising above it, a pale pink arch on the opposite side of the sky (the belt of Venus) and a
+// wide warm halo round the sun. Part of the sky's colour, so the fog takes it too.
+fn twilight_glow(direction: vec3f) -> vec3f
+{
+	let strength = frame.twilight.w;
+	if (strength <= 0.0) { return vec3f(0.0); }
+	let sun = frame.twilight.xyz;
+	let up = max(direction.y, 0.0);
+	let flatView = normalize(direction.xz + vec2f(1e-5, 0.0));
+	let flatSun = normalize(sun.xz + vec2f(1e-5, 0.0));
+	let facing = dot(flatView, flatSun) * 0.5 + 0.5;
+	let toward = facing * facing * facing;
+	let horizon = vec3f(1.0, 0.38, 0.1) * exp(-up * 7.0) * (0.15 + 2.5 * toward);
+	let pink = vec3f(1.0, 0.32, 0.42) * exp(-pow((up - 0.14) / 0.14, 2.0)) * (0.08 + 0.55 * toward);
+	let violet = vec3f(0.42, 0.22, 0.75) * exp(-pow((up - 0.34) / 0.26, 2.0)) * (0.04 + 0.3 * toward);
+	let venus = vec3f(0.95, 0.5, 0.62) * exp(-pow((up - 0.1) / 0.09, 2.0)) * (1.0 - facing) * 0.3;
+	let cosSun = max(dot(direction, sun), 0.0);
+	let halo = vec3f(1.0, 0.5, 0.18) * (pow(cosSun, 4.0) * 0.22 + pow(cosSun, 30.0) * 0.9);
+	// Only the sky above the horizon glows (fog rays that dip a little below it fade out).
+	return (horizon + pink + violet + venus + halo) * strength * smoothstep(-0.3, 0.0, direction.y) * 1.15;
+}
+
 // The sky's radiance looking along a normalised direction.
 fn sky_colour(direction: vec3f) -> vec3f
 {
@@ -303,6 +327,7 @@ fn sky_colour(direction: vec3f) -> vec3f
 	// A glow round the sun.
 	let towardsSun = max(dot(direction, frame.sunDirection.xyz), 0.0);
 	colour += frame.sunColour.rgb * (pow(towardsSun, 64.0) * 0.08 + pow(towardsSun, 8.0) * 0.03);
+	colour += twilight_glow(direction);
 	return colour;
 }
 

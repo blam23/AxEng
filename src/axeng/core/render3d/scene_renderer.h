@@ -137,6 +137,11 @@ namespace ax
 		glm::vec3 moonColour{ 0.0f };
 		float moonSize{ 0.99985f };
 		glm::vec3 moonLightDirection{ 0.0f, 1.0f, 0.0f };
+		// A sunrise or sunset: a glow of orange along the horizon, pink and violet above it, a pale arch opposite and a warm
+		// halo round the sun, towards twilightDirection (towards the sun, which may be below the horizon) and as strong as
+		// `twilight` (0 none, 1 full). It is part of the sky's colour, so the fog and reflections take it too.
+		glm::vec3 twilightDirection{ 0.0f, -1.0f, 0.0f };
+		float twilight{ 0.0f };
 		TonemapSettings tonemap{};
 	};
 
