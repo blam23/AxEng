@@ -24,9 +24,9 @@ fn vs_bloom(@builtin(vertex_index) index: u32) -> BloomOut
 
 fn tap(uv: vec2f) -> vec3f
 {
-	// Non-finite values (a NaN from anywhere upstream) would spread through the whole chain.
+	// Non-finite or negative values (from upstream translucent/HDR math) would poison bloom and karis_weight.
 	let c = textureSampleLevel(source, linearSampler, uv, 0.0).rgb;
-	return select(vec3f(0.0), min(c, vec3f(6.0e4)), c == c);
+	return select(vec3f(0.0), clamp(c, vec3f(0.0), vec3f(6.0e4)), c == c);
 }
 
 fn karis_weight(c: vec3f) -> f32

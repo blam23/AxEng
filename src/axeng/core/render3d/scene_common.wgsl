@@ -19,9 +19,9 @@ struct Frame
 	wrapped: vec4f,	// xyz: the camera's position modulo 1024 (for world-anchored patterns); w: 1 with the camera inside a body
 	lighting: vec4f,	// block light intensity, darkest sky light factor, reflections on (1) or off, reflection roughness cut-off
 	jitter: vec4f,	// xy: this frame's jitter in clip units; z: point light count; w: unused
-	shadowMatrices: array<mat4x4f, 3>,	// camera-relative to each cascade's clip space
+	shadowMatrices: array<mat4x4f, 6>,	// camera-relative to clip space: each cascade, newer sun then older
 	shadowSplits: vec4f,	// each cascade's far distance, then the shadow strength (0: none)
-	shadowTexels: vec4f,	// each cascade's texel size in blocks
+	shadowTexels: vec4f,	// each cascade's texel size in blocks; w: how far from the older sun to the newer
 };
 
 struct PointLight
@@ -84,8 +84,43 @@ fn sky_light_factor(sky: f32) -> f32
 	return max(frame.lighting.y, sky * sky);
 }
 
+// The share of a shadow map lit round uv, under a tent filter five texels across: nine bilinear comparisons, placed and
+// weighted so the result changes smoothly as the point moves within a texel (Castano's optimised PCF).
+fn shadow_filter(uv: vec2f, cascade: u32, depth: f32) -> f32
+{
+	let size = f32(textureDimensions(shadowMap).x);
+	let texels = uv * size;
+	let base = floor(texels + 0.5);
+	let part = texels + 0.5 - base;
+	let corner = base - 0.5;
+	let wx = vec3f(4.0 - 3.0 * part.x, 7.0, 1.0 + 3.0 * part.x);
+	let wy = vec3f(4.0 - 3.0 * part.y, 7.0, 1.0 + 3.0 * part.y);
+	let ox = vec3f((3.0 - 2.0 * part.x) / wx.x - 2.0, (3.0 + part.x) / wx.y, part.x / wx.z + 2.0);
+	let oy = vec3f((3.0 - 2.0 * part.y) / wy.x - 2.0, (3.0 + part.y) / wy.y, part.y / wy.z + 2.0);
+	var lit = 0.0;
+	for (var y = 0; y < 3; y++)
+	{
+		for (var x = 0; x < 3; x++)
+		{
+			let at = (corner + vec2f(ox[x], oy[y])) / size;
+			lit += wx[x] * wy[y] * textureSampleCompareLevel(shadowMap, shadowSampler, at, cascade, depth);
+		}
+	}
+	return lit / 144.0;
+}
+
+// How lit a camera-relative point is in one shadow map (1 outside it).
+fn shadow_slot(p: vec3f, slot: u32) -> f32
+{
+	let clip = frame.shadowMatrices[slot] * vec4f(p, 1.0);
+	let uv = vec2f(clip.x * 0.5 + 0.5, 0.5 - clip.y * 0.5);
+	let depth = clip.z - 0.0005;
+	if (any(uv < vec2f(0.0)) || any(uv > vec2f(1.0)) || depth > 1.0) { return 1.0; }
+	return shadow_filter(uv, slot, depth);
+}
+
 // How much of the sun reaches a camera-relative point with this surface normal (1 lit, 0 shadowed), from the cascaded
-// shadow maps, filtered over 3x3 texels.
+// shadow maps.
 fn sun_visibility(relative: vec3f, normal: vec3f) -> f32
 {
 	let strength = frame.shadowSplits.w;
@@ -97,20 +132,9 @@ fn sun_visibility(relative: vec3f, normal: vec3f) -> f32
 	let texel = frame.shadowTexels[cascade];
 	// Pushed out along the normal by a texel or two, so surfaces do not shadow themselves.
 	let p = relative + normal * (texel * 1.5);
-	let clip = frame.shadowMatrices[cascade] * vec4f(p, 1.0);
-	let uv = vec2f(clip.x * 0.5 + 0.5, 0.5 - clip.y * 0.5);
-	let depth = clip.z - 0.0005;
-	if (any(uv < vec2f(0.0)) || any(uv > vec2f(1.0)) || depth > 1.0) { return 1.0; }
-	let step = 1.0 / f32(textureDimensions(shadowMap).x);
-	var lit = 0.0;
-	for (var y = -1; y <= 1; y++)
-	{
-		for (var x = -1; x <= 1; x++)
-		{
-			lit += textureSampleCompareLevel(shadowMap, shadowSampler, uv + vec2f(f32(x), f32(y)) * step, cascade, depth);
-		}
-	}
-	lit /= 9.0;
+	var lit = shadow_slot(p, cascade);
+	let blend = frame.shadowTexels.w;
+	if (blend < 1.0) { lit = mix(shadow_slot(p, cascade + 3u), lit, blend); }
 	// Fades out towards the end of the last cascade, so there is no edge.
 	let fade = clamp((frame.shadowSplits.z - distance) / (frame.shadowSplits.z * 0.15), 0.0, 1.0);
 	return mix(1.0, lit, strength * fade);
@@ -175,13 +199,18 @@ fn fresnel_schlick_rough(cosine: f32, f0: vec3f, roughness: f32) -> vec3f
 // diffuse light given as albedo * radiance * n.l.
 fn ggx_specular(n: vec3f, v: vec3f, l: vec3f, roughness: f32, f0: vec3f) -> vec3f
 {
-	let h = normalize(v + l);
 	let nl = max(dot(n, l), 0.0);
+	if (nl <= 0.0) { return vec3f(0.0); }
+	let halfVec = v + l;
+	let halfLen = length(halfVec);
+	if (halfLen < 1e-4) { return vec3f(0.0); }
+	let h = halfVec / halfLen;
 	let nv = max(dot(n, v), 1e-4);
 	let nh = max(dot(n, h), 0.0);
-	let a = max(roughness * roughness, 0.002);
+	let a = max(roughness * roughness, 0.01);
 	let a2 = a * a;
-	let d = a2 / (pi * pow(nh * nh * (a2 - 1.0) + 1.0, 2.0));
+	let denom = nh * nh * (a2 - 1.0) + 1.0;
+	let d = a2 / (pi * denom * denom);
 	let k = a * 0.5;
 	let visibility = 1.0 / ((nl * (1.0 - k) + k) * (nv * (1.0 - k) + k) * 4.0);
 	return fresnel_schlick(max(dot(h, v), 0.0), f0) * (d * visibility * nl * pi);

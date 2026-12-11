@@ -211,12 +211,51 @@ struct Surface
 	roughness: f32,
 	emission: f32,	// the material texture's mask
 	tilt: vec2f,	// the tangent-space normal's x and y (refraction offsets)
+	height: f32,	// animated wave height (0..1, 0.5 at rest)
 };
 
-// One scale of scrolling waves: the material texture's normal at world position p over `scale` blocks.
-fn wave(p: vec2f, dx: vec2f, dy: vec2f, scale: f32, drift: vec2f, layer: u32) -> vec2f
+fn rotate_2d(v: vec2f, c: f32, s: f32) -> vec2f
 {
-	return textureSampleGrad(materialTextures, smoothSampler, p / scale + drift, layer, dx / scale, dy / scale).rg * 2.0 - 1.0;
+	return vec2f(v.x * c - v.y * s, v.x * s + v.y * c);
+}
+
+// One scale of scrolling waves rotated by `angle` so stacked octaves do not align into a repeating grid.
+fn wave(p: vec2f, dx: vec2f, dy: vec2f, scale: f32, drift: vec2f, angle: f32, layer: u32) -> vec2f
+{
+	let c = cos(angle);
+	let s = sin(angle);
+	let rp = rotate_2d(p, c, s);
+	let rdx = rotate_2d(dx, c, s);
+	let rdy = rotate_2d(dy, c, s);
+	let n = textureSampleGrad(materialTextures, smoothSampler, rp / scale + drift, layer, rdx / scale, rdy / scale).rg * 2.0 - 1.0;
+	return rotate_2d(n, c, -s);
+}
+
+// Multi-directional procedural swell: returns (slopeX, slopeY, height 0..1) for parallax displacement and wave normals.
+fn wave_swell(p: vec2f, t: f32, scale: f32) -> vec3f
+{
+	let tau = 6.2831853;
+	let d0 = vec2f(0.860, 0.510);
+	let d1 = vec2f(-0.420, 0.908);
+	let d2 = vec2f(0.280, -0.960);
+	let d3 = vec2f(-0.920, -0.392);
+
+	let k0 = tau / max(scale * 0.85, 1.0);
+	let k1 = tau / max(scale * 0.53, 1.0);
+	let k2 = tau / max(scale * 0.31, 1.0);
+	let k3 = tau / max(scale * 0.19, 1.0);
+
+	let p0 = dot(p, d0) * k0 + t * 1.35;
+	let p1 = dot(p, d1) * k1 + t * 1.75;
+	let p2 = dot(p, d2) * k2 + t * 2.15;
+	let p3 = dot(p, d3) * k3 + t * 2.65;
+
+	let h = 0.28 * sin(p0) + 0.22 * sin(p1) + 0.16 * sin(p2) + 0.11 * sin(p3);
+	let g = d0 * (0.28 * k0 * cos(p0))
+		+ d1 * (0.22 * k1 * cos(p1))
+		+ d2 * (0.16 * k2 * cos(p2))
+		+ d3 * (0.11 * k3 * cos(p3));
+	return vec3f(g * (scale * 0.045), clamp(0.5 + 0.5 * h, 0.0, 1.0));
 }
 
 // The surface at a fragment: its colour, and its normal from the material texture (scrolled waves for animated
@@ -226,9 +265,13 @@ fn surface_at(in: VoxelOut, n: vec3f) -> Surface
 	let material = materials[in.layer];
 	var out: Surface;
 	out.albedo = textureSample(blockTextures, blockSampler, in.uv, in.layer);
-	let detail = textureSample(materialTextures, blockSampler, in.uv, in.layer);
+	let detailNearest = textureSample(materialTextures, blockSampler, in.uv, in.layer);
+	let detailSmooth = textureSample(materialTextures, smoothSampler, in.uv, in.layer);
+	let useSmoothDetail = material.clear.y > 0.0 && material.clear.z <= 0.0;
+	let detail = select(detailNearest, detailSmooth, useSmoothDetail);
 	out.roughness = detail.b;
 	out.emission = detail.a;
+	out.height = 0.5;
 	var tilt = (detail.rg * 2.0 - 1.0) * material.surface.z;
 	// Where the world is, for waves (derivatives taken here, where every fragment of the quad runs).
 	let world = in.relative + frame.wrapped.xyz;
@@ -238,13 +281,27 @@ fn surface_at(in: VoxelOut, n: vec3f) -> Surface
 	let waves = material.clear.z;
 	if (waves > 0.0)
 	{
-		// Three scales of the texture's normals drifting across the world in different directions.
+		// Parallax heightfield displacement along the view ray, then four rotated wave octaves plus procedural swell.
 		let t = frame.time.x;
 		let scale = material.clear.w;
-		let a = wave(p, dx, dy, scale, vec2f(t * 0.021, t * 0.013), in.layer);
-		let b = wave(p, dx, dy, scale * 0.41, vec2f(-t * 0.017, t * 0.029), in.layer);
-		let c = wave(p, dx, dy, scale * 0.13, vec2f(t * 0.05, -t * 0.041), in.layer);
-		tilt = (a * 0.55 + b * 0.35 + c * 0.25) * waves;
+		let viewDir = normalize(in.relative);
+		let viewTangent = vec2f(dot(viewDir, in.tangent), dot(viewDir, in.bitangent));
+		let viewN = max(abs(dot(viewDir, n)), 0.25);
+		let dispFade = 1.0 - smoothstep(24.0, 96.0, length(in.relative));
+		let stepShift = (viewTangent / viewN) * (0.18 * waves * dispFade);
+		var pWave = p;
+		var swell = wave_swell(pWave, t, scale);
+		for (var i = 0; i < 4; i++)
+		{
+			pWave = p - (swell.z - 0.5) * stepShift;
+			swell = wave_swell(pWave, t, scale);
+		}
+		let a = wave(pWave, dx, dy, scale, vec2f(t * 0.021, t * 0.013), 0.27, in.layer);
+		let b = wave(pWave, dx, dy, scale * 0.43, vec2f(-t * 0.017, t * 0.029), 1.01, in.layer);
+		let c = wave(pWave, dx, dy, scale * 0.17, vec2f(t * 0.043, -t * 0.037), -0.64, in.layer);
+		let d = wave(pWave, dx, dy, scale * 0.07, vec2f(-t * 0.061, -t * 0.053), 1.82, in.layer);
+		tilt = (a * 0.40 + b * 0.32 + c * 0.24 + d * 0.16 + swell.xy * 0.45) * waves;
+		out.height = swell.z;
 	}
 	out.tilt = tilt;
 	out.normal = normalize(n + in.tangent * tilt.x + in.bitangent * tilt.y);
@@ -268,11 +325,15 @@ fn diffuse_light(in: VoxelOut, n: vec3f, occlusion: f32) -> vec3f
 }
 
 // The sun's direct light reaching a point (its shadow, and none where the sky cannot be seen).
+// Snapped to the 16x16 block-texture texel grid so every fragment in a texture pixel shares one shadow sample.
 fn sun_reach(in: VoxelOut, n: vec3f) -> f32
 {
 	let facing = dot(n, frame.sunDirection.xyz);
 	if (facing <= 0.0) { return 0.0; }
-	return sun_visibility(in.relative, normalize(in.normal)) * smoothstep(0.05, 0.45, in.light.w);
+	let texelUv = (floor(in.uv * 16.0) + 0.5) / 16.0;
+	let uvDelta = texelUv - in.uv;
+	let snappedRelative = in.relative + in.tangent * uvDelta.x + in.bitangent * uvDelta.y;
+	return sun_visibility(snappedRelative, normalize(in.normal)) * smoothstep(0.05, 0.45, in.light.w);
 }
 
 @fragment
@@ -353,19 +414,27 @@ fn fs_voxel_translucent(in: VoxelOut) -> @location(0) vec4f
 	var depth = min(distance * max(behindW / surfaceW - 1.0, 0.0), 64.0);
 	if (behind) { depth = min(distance, 64.0); }
 
-	// Refraction: the view behind pushed by the surface's tilt (more through deeper bodies), unless what is then seen is
-	// in front of the surface.
-	let bend = (n - geometric) * material.clear.y * clamp(depth, 0.25, 2.0);
-	let bentClip = frame.viewProjection * vec4f(in.relative + bend, 1.0);
-	var refractedUv = bentClip.xy / bentClip.w * vec2f(0.5, -0.5) + 0.5;
-	refractedUv = clamp(refractedUv, vec2f(0.0), vec2f(1.0));
-	var refractedW = scene_distance(refractedUv);
-	if (refractedW < surfaceW)
+	// Refraction: the view behind pushed by the surface's tilt (thin panes use a subtle pane-thickness offset so
+	// they do not emboss distant translucent water).
+	var refractedUv = uv;
+	var refractedW = behindW;
+	if (material.clear.y > 0.0)
 	{
-		refractedUv = uv;
-		refractedW = behindW;
+		let bendDepth = select(clamp(depth, 0.25, 2.0), 0.15, !volume);
+		let bend = (n - geometric) * material.clear.y * bendDepth;
+		let bentClip = frame.viewProjection * vec4f(in.relative + bend, 1.0);
+		if (bentClip.w > 1e-4)
+		{
+			let candidateUv = clamp(bentClip.xy / bentClip.w * vec2f(0.5, -0.5) + 0.5, vec2f(0.0), vec2f(1.0));
+			let candidateW = scene_distance(candidateUv);
+			if (candidateW >= surfaceW)
+			{
+				refractedUv = candidateUv;
+				refractedW = candidateW;
+			}
+		}
 	}
-	let refracted = scene_colour(refractedUv);
+	let refracted = select(straight, scene_colour(refractedUv), material.clear.y > 0.0);
 	var bodyDepth = min(distance * max(refractedW / surfaceW - 1.0, 0.0), 64.0);
 	if (behind) { bodyDepth = depth; }
 
@@ -394,8 +463,9 @@ fn fs_voxel_translucent(in: VoxelOut) -> @location(0) vec4f
 		+ frame.sunColour.rgb * reach * max(dot(n, sun), 0.0));
 	body = mix(body, coverColour, cover);
 
-	// Foam where the body is shallow, broken up by the waves.
-	let foamAmount = material.absorption.w * (1.0 - smoothstep(0.0, 0.6, depth)) * smoothstep(0.1, 0.5, s.tilt.x * 0.5 + 0.5 + (1.0 - smoothstep(0.0, 0.25, depth)));
+	// Foam where the body is shallow, broken up by the waves and lapping with the wave height.
+	let waveDepth = max(depth + (s.height - 0.5) * 0.14 * material.clear.z, 0.0);
+	let foamAmount = material.absorption.w * (1.0 - smoothstep(0.0, 0.6, waveDepth)) * smoothstep(0.1, 0.5, s.tilt.x * 0.5 + 0.5 + (1.0 - smoothstep(0.0, 0.25, waveDepth)));
 	body = mix(body, lightOnSurface * 0.85, clamp(foamAmount, 0.0, 1.0));
 
 	// Reflection: the scene where a ray finds it on screen, else the sky (dimmed where the sky cannot be seen).
@@ -404,17 +474,17 @@ fn fs_voxel_translucent(in: VoxelOut) -> @location(0) vec4f
 	if (frame.lighting.z > 0.5 && !behind)
 	{
 		let hit = trace_reflection(in.relative + geometric * 0.05, r, pixel_noise(in.position.xy));
-		reflection = mix(reflection, hit.rgb, hit.a);
+		reflection = mix(reflection, max(hit.rgb, vec3f(0.0)), hit.a);
 	}
-	let specular = ggx_specular(n, v, sun, roughness, vec3f(f0)) * frame.sunColour.rgb * reach;
+	let rawSpecular = ggx_specular(n, v, sun, roughness, vec3f(f0)) * frame.sunColour.rgb * reach * select(1.0, 0.5, behind);
+	let specular = rawSpecular / (1.0 + rawSpecular * 0.85);
 	let reflectAmount = select(fresnel, fresnel * 0.5, behind) * (1.0 - cover);
 
 	var colour = reflection * reflectAmount + body * (1.0 - reflectAmount) + specular * (1.0 - cover);
 	colour += s.albedo.rgb * s.emission * material.surface.w;
 	// The shore: the surface fades into what is behind it where the body is very shallow.
-	let edge = select(smoothstep(0.0, 0.12, depth), 1.0, behind || !volume);
-	colour = mix(straight, colour, edge);
-	colour = apply_fog(colour, in.relative);
+	let edge = select(smoothstep(0.0, 0.12, waveDepth), 1.0, behind || !volume);
+	colour = max(apply_fog(mix(straight, colour, edge), in.relative), vec3f(0.0));
 
 	// The share of the scene behind that shows through unrefracted (blended with the target), and the rest written
 	// out, so a target holding exactly the copied scene ends up as `colour`.

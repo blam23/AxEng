@@ -124,6 +124,7 @@ fn fs_tonemap(in: Out) -> @location(0) vec4f
 {
 	let local = in.position.xy - settings.offset;
 	var colour = textureLoad(hdr, vec2i(local), 0).rgb;
+	colour = select(vec3f(0.0), max(colour, vec3f(0.0)), colour == colour);
 	if (settings.bloom > 0.0)
 	{
 		let bloom = textureSampleLevel(bloomTexture, linearSampler, local / settings.size, 0.0).rgb / settings.bloomLevels;

@@ -108,6 +108,9 @@ namespace ax
 	{
 		glm::mat4 viewProjection;
 		std::uint32_t index;
+		// Which shadow map is being drawn: a cascade has one for each of the two sun directions being blended between, so a
+		// layer keeping data per draw keys it by this, and what it keeps per cascade (culling lists) by index.
+		std::uint32_t slot;
 	};
 
 	// What a layer gets each frame, once for each view drawn (the main view, then each visible inset).
@@ -176,6 +179,11 @@ namespace ax
 		static constexpr wgpu::TextureFormat depth_format{ wgpu::TextureFormat::Depth32Float };
 		static constexpr wgpu::TextureFormat shadow_format{ wgpu::TextureFormat::Depth32Float };
 		static constexpr std::uint32_t shadow_cascades{ 3 };
+		// Shadow maps per view: each cascade towards the newer sun direction, then each towards the older.
+		static constexpr std::uint32_t shadow_slots{ shadow_cascades * 2 };
+		// Shadows are cast from directions this far apart (radians), blending from one to the next as the sun moves. A map
+		// redrawn at a slightly different angle every frame has its edges step from texel to texel, which pulses.
+		static constexpr double shadow_sun_step{ 0.0087 };
 		static constexpr std::uint32_t shadow_resolution{ 2048 };
 		static constexpr std::uint32_t inset_shadow_resolution{ 1024 };
 		static constexpr std::uint32_t max_point_lights{ 64 };
@@ -295,6 +303,10 @@ namespace ax
 		wgpu::Queue m_queue{};
 		Camera3D m_camera{};
 		SceneEnvironment m_environment{};
+		// The two sun directions the shadows blend between, and how far across (1: all the newer).
+		glm::dvec3 m_shadowSunFrom{}, m_shadowSunTo{};
+		float m_shadowBlend{ 1.0f };
+		void update_shadow_sun();
 		std::vector<SceneLayer*> m_layers{};
 		std::vector<ScenePointLight> m_pointLights{};
 		PassTiming m_timing{};

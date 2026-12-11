@@ -604,3 +604,60 @@ TEST_F(SceneRendererTest, InsetsKeepTheirOwnHistoryAndSurviveResizing)
 	const auto sky{ image.at(64, 64) };
 	EXPECT_GT(sky[2], sky[0]);
 }
+
+TEST_F(SceneRendererTest, ShadowEdgesHoldSteadyAsTheSunCreeps)
+{
+	material_blocks();
+	auto& env{ m_scene.environment() };
+	env.temporalAntiAliasing = false;
+	env.lightShafts = 0.0f;
+	env.reflections = false;
+	env.tonemap.autoExposure = false;
+	env.tonemap.bloom = false;
+	// A floor with a wall standing on it, far from the origin, seen from above.
+	std::vector<std::pair<glm::ivec3, ax::voxel::BlockId>> blocks{};
+	for (int z{}; z < 32; ++z)
+		for (int x{}; x < 32; ++x) blocks.push_back({ { x, 0, z }, 1 });
+	for (int z{ 8 }; z < 24; ++z)
+		for (int y{ 1 }; y < 7; ++y) blocks.push_back({ { 14, y, z }, 1 });
+	const auto mesh{ material_mesh(blocks) };
+	const glm::dvec3 centre{ 3000.0, 64.0, -2000.0 };
+	m_scene.camera().position = centre + glm::dvec3{ 5.0, 9.0, 7.0 };
+	m_scene.camera().pitch = -0.9f;
+	const auto at{ glm::translate(glm::dmat4{ 1.0 }, centre - glm::dvec3{ 16.0, 1.0, 16.0 }) };
+	// The sun turning as it does from one tick of a twenty minute day to the next.
+	constexpr int frames{ 240 };
+	std::vector<Image> images{};
+	for (int frame{}; frame < frames; ++frame)
+	{
+		const float angle{ 0.8f + static_cast<float>(frame) * 8.7e-5f };
+		env.sunDirection = glm::normalize(glm::vec3{ -std::cos(angle) * 0.9f, std::sin(angle), 0.35f });
+		m_voxels.draw(mesh, at, glm::vec3{ 0.0f }, glm::vec3{ 32.0f });
+		images.push_back(render());
+	}
+	// Over four seconds the shadows barely move, so a pixel should change one way if at all: what it changes back and forth
+	// by is flicker.
+	long long flicker{};
+	// The most a pixel changes from one frame to the next: shadows that step along the shadow map's texels pulse.
+	int jump{};
+	int shadowed{}, largest{}, smallest{ 255 };
+	for (int y{}; y < 128; ++y)
+		for (int x{}; x < 128; ++x)
+		{
+			int travelled{};
+			for (int frame{ 1 }; frame < frames; ++frame)
+			{
+				const int change{ std::abs(images[frame].at(x, y)[0] - images[frame - 1].at(x, y)[0]) };
+				travelled += change;
+				jump = std::max(jump, change);
+			}
+			flicker += travelled - std::abs(images.back().at(x, y)[0] - images.front().at(x, y)[0]);
+			const int red{ images.front().at(x, y)[0] };
+			if (red < 150) ++shadowed;
+			largest = std::max(largest, red);
+			smallest = std::min(smallest, red);
+		}
+	EXPECT_GT(shadowed, 200);
+	EXPECT_LE(jump, 8) << "flicker " << flicker;
+	EXPECT_LT(flicker, 2000) << flicker << " over " << shadowed << " shadowed pixels, red " << smallest << ".." << largest;
+}

@@ -65,11 +65,11 @@ namespace
 		glm::vec4 wrapped;
 		glm::vec4 lighting;
 		glm::vec4 jitter;
-		glm::mat4 shadowMatrices[3];
+		glm::mat4 shadowMatrices[6];
 		glm::vec4 shadowSplits;
 		glm::vec4 shadowTexels;
 	};
-	static_assert(sizeof(FrameGpu) == 7 * 64 + 15 * 16);
+	static_assert(sizeof(FrameGpu) == 10 * 64 + 15 * 16);
 
 	// struct PointLight in scene_common.wgsl.
 	struct PointLightGpu
@@ -500,14 +500,14 @@ namespace ax
 		view.shadowResolution = shadowResolution;
 		wgpu::TextureDescriptor shadowDesc{};
 		shadowDesc.label = label;
-		shadowDesc.size = { shadowResolution, shadowResolution, shadow_cascades };
+		shadowDesc.size = { shadowResolution, shadowResolution, shadow_slots };
 		shadowDesc.format = shadow_format;
 		shadowDesc.usage = wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::TextureBinding;
 		view.shadowMap = gpu::create_texture(m_device, shadowDesc, "Scene3D");
 		wgpu::TextureViewDescriptor arrayView{};
 		arrayView.dimension = wgpu::TextureViewDimension::e2DArray;
 		view.shadowView = view.shadowMap.CreateView(&arrayView);
-		for (std::uint32_t layer{}; layer < shadow_cascades; ++layer)
+		for (std::uint32_t layer{}; layer < shadow_slots; ++layer)
 		{
 			wgpu::TextureViewDescriptor layerView{};
 			layerView.dimension = wgpu::TextureViewDimension::e2D;
@@ -549,6 +549,7 @@ namespace ax
 	std::array<glm::mat4, SceneRenderer::shadow_cascades> SceneRenderer::cascade_matrices(const Camera3D& camera, float aspect,
 		const glm::vec3& sun, std::uint32_t resolution, glm::vec4& splits, glm::vec4& texels) const
 	{
+		constexpr double shadow_anchor_spacing{ 32.0 };
 		// Each cascade covers a slice of the view out to its split; a sphere round the slice is fitted with an
 		// orthographic box looking along the sun. The box is moved in whole texels in world terms, so shadows hold still
 		// as the camera moves.
@@ -569,11 +570,15 @@ namespace ax
 			// The farthest corner of the slice from its centre bounds the sphere.
 			const float radius{ glm::length(glm::vec3{ b * tanX, b * tanY, b - middle }) };
 			const float texel{ 2.0f * radius / static_cast<float>(resolution) };
-			// Snap the centre to texels in world space, in the light's axes.
+			// Snap the centre to texels fixed in the world, in the light's axes. The texels are counted from a point near the
+			// camera, not the world's origin: the axes turn with the sun, and a grid turning about a far point would slide by
+			// whole texels each frame and set the shadows' edges flickering.
 			const auto worldCentre{ camera.position + glm::dvec3{ centreRelative } };
+			const auto anchor{ glm::round(camera.position / shadow_anchor_spacing) * shadow_anchor_spacing };
+			const auto offset{ worldCentre - anchor };
 			const auto snap{ [texel](double v) { return std::floor(v / texel) * texel; } };
 			const glm::dvec3 lr{ lightRight }, lu{ lightUp }, ld{ -sun };
-			const auto snapped{ lr * snap(glm::dot(worldCentre, lr)) + lu * snap(glm::dot(worldCentre, lu)) + ld * glm::dot(worldCentre, ld) };
+			const auto snapped{ anchor + lr * snap(glm::dot(offset, lr)) + lu * snap(glm::dot(offset, lu)) + ld * snap(glm::dot(offset, ld)) };
 			const glm::vec3 centre{ snapped - camera.position };
 			// Casters up to 300 blocks towards the sun from the slice still shadow it.
 			const float depthReach{ radius + 300.0f };
@@ -588,6 +593,23 @@ namespace ax
 			texels[static_cast<int>(index)] = texel;
 		}
 		return out;
+	}
+
+	void SceneRenderer::update_shadow_sun()
+	{
+		// The shadows trail the sun by up to a step: from the direction before last to the last, as far across as the sun
+		// has since moved towards the next. A sun that leaps (a change of time, the moon taking over) is followed at once.
+		const auto sun{ glm::normalize(glm::dvec3{ m_environment.sunDirection }) };
+		const auto angle{ [&sun](const glm::dvec3& from) { return std::atan2(glm::length(glm::cross(from, sun)), glm::dot(from, sun)); } };
+		if (m_shadowSunTo == glm::dvec3{} || angle(m_shadowSunTo) > shadow_sun_step * 2.0)
+			m_shadowSunFrom = m_shadowSunTo = sun;
+		else if (angle(m_shadowSunTo) >= shadow_sun_step)
+		{
+			m_shadowSunFrom = m_shadowSunTo;
+			m_shadowSunTo = sun;
+		}
+		m_shadowBlend = m_shadowSunFrom == m_shadowSunTo ? 1.0f
+			: static_cast<float>(std::clamp(angle(m_shadowSunTo) / shadow_sun_step, 0.0, 1.0));
 	}
 
 	void SceneRenderer::add_layer(SceneLayer* layer)
@@ -721,6 +743,7 @@ namespace ax
 		if (!ready() || !resize_view(m_main, width, height))
 			return;
 		m_timing = passTiming;
+		update_shadow_sun();
 		render_view(encoder, m_main, 0, m_camera, true, time);
 		tonemap_view(encoder, m_main, target, targetFormat, targetSamples, width, height, true, 0, 0);
 
@@ -777,7 +800,9 @@ namespace ax
 		// No sun shadows with the sun below the horizon (or turned off).
 		const bool shadows{ shadowsWanted && env.shadowDistance > 0.0f && env.shadowStrength > 0.0f && sun.y > 0.02f };
 		glm::vec4 splits{}, texels{};
-		const auto cascades{ cascade_matrices(camera, aspect, sun, view.shadowResolution, splits, texels) };
+		const auto cascades{ cascade_matrices(camera, aspect, glm::vec3{ m_shadowSunTo }, view.shadowResolution, splits, texels) };
+		const auto olderCascades{ cascade_matrices(camera, aspect, glm::vec3{ m_shadowSunFrom }, view.shadowResolution, splits, texels) };
+		texels.w = m_shadowBlend;
 		splits.w = shadows ? env.shadowStrength : 0.0f;
 
 		// The nearest point lights, camera-relative.
@@ -826,7 +851,11 @@ namespace ax
 			.shadowSplits = splits,
 			.shadowTexels = texels,
 		};
-		for (std::uint32_t index{}; index < shadow_cascades; ++index) frameData.shadowMatrices[index] = cascades[index];
+		for (std::uint32_t index{}; index < shadow_cascades; ++index)
+		{
+			frameData.shadowMatrices[index] = cascades[index];
+			frameData.shadowMatrices[shadow_cascades + index] = olderCascades[index];
+		}
 		m_queue.WriteBuffer(view.frameBuffer, 0, &frameData, sizeof(frameData));
 
 		const SceneFrame frame{ .view = viewIndex, .camera = camera, .viewProjection = viewProjection, .width = width, .height = height,
@@ -836,11 +865,14 @@ namespace ax
 			layer->prepare(encoder, frame);
 
 		// The sun's shadow map, a cascade at a time (cleared even without shadows, so sampling finds it lit).
-		for (std::uint32_t index{}; index < shadow_cascades; ++index)
+		// The older direction's maps only while they are blended in.
+		const auto slots{ shadows && m_shadowBlend < 1.0f ? shadow_slots : shadow_cascades };
+		for (std::uint32_t slot{}; slot < slots; ++slot)
 		{
 			ZoneScopedN("SceneRenderer::shadow-pass");
+			const auto index{ slot % shadow_cascades };
 			wgpu::RenderPassDepthStencilAttachment depth{};
-			depth.view = view.shadowLayers[index];
+			depth.view = view.shadowLayers[slot];
 			depth.depthLoadOp = wgpu::LoadOp::Clear;
 			depth.depthStoreOp = wgpu::StoreOp::Store;
 			depth.depthClearValue = 1.0f;
@@ -851,7 +883,7 @@ namespace ax
 			auto pass{ encoder.BeginRenderPass(&passDesc) };
 			if (shadows)
 				for (auto* layer : m_layers)
-					layer->draw_shadow(pass, frame, { .viewProjection = cascades[index], .index = index });
+					layer->draw_shadow(pass, frame, { .viewProjection = frameData.shadowMatrices[slot], .index = index, .slot = slot });
 			pass.End();
 		}
 

@@ -92,6 +92,6 @@ fn cs_cull(@builtin(global_invocation_id) id: vec3u)
 	if (batches == 0u || frame.shadowSplits.w <= 0.0) { return; }
 	for (var c = 0u; c < 3u; c++)
 	{
-		if (!outside(frame.shadowMatrices[c] * s.model, lo, hi)) { append(1u + c, i, batches); }
+		if (!outside(frame.shadowMatrices[c] * s.model, lo, hi) || !outside(frame.shadowMatrices[c + 3u] * s.model, lo, hi)) { append(1u + c, i, batches); }
 	}
 }

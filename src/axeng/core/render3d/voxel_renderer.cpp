@@ -585,7 +585,7 @@ namespace ax
 		{
 			wgpu::BufferDescriptor bufferDesc{};
 			bufferDesc.label = "VoxelCascade";
-			bufferDesc.size = s_cascade_stride * SceneRenderer::shadow_cascades;
+			bufferDesc.size = s_cascade_stride * SceneRenderer::shadow_slots;
 			bufferDesc.usage = wgpu::BufferUsage::Uniform | wgpu::BufferUsage::CopyDst;
 			v.cascadeBuffer = gpu::create_buffer(m_device, bufferDesc, "Voxels");
 			wgpu::BindGroupEntry groupEntry{};
@@ -899,7 +899,7 @@ namespace ax
 		const auto start{ std::chrono::steady_clock::now() };
 		auto& v{ view(frame.view) };
 		if (v.sectionCount == 0 || v.group == nullptr) return;
-		const auto offset{ static_cast<std::uint32_t>(cascade.index * s_cascade_stride) };
+		const auto offset{ static_cast<std::uint32_t>(cascade.slot * s_cascade_stride) };
 		m_queue.WriteBuffer(v.cascadeBuffer, offset, &cascade.viewProjection, sizeof(glm::mat4));
 		pass.SetPipeline(m_shadowPipeline);
 		pass.SetBindGroup(0, frame.shadowFrameGroup);
