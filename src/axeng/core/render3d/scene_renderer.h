@@ -120,6 +120,23 @@ namespace ax
 		float lightningGroundY{ 64.0f };
 		float lightningIntensity{ 0.0f };
 		std::uint32_t lightningSeed{ 0 };
+		// A night sky, drawn where the sky shows: hashed point stars (blue-white to orange, twinkling, fainter near the
+		// horizon), a faint galaxy band with dust lanes and tinted clouds of gas, and now and then a shooting star. They
+		// are fixed to a celestial sphere that turns about `skyAxis` by `skyAngle` radians, so they wheel across the night.
+		// 0 turns the stars off (by day, or under water); clouds and geometry cover them as they do the sky.
+		float starBrightness{ 0.0f };
+		float galaxyBrightness{ 0.0f };
+		// How often shooting stars come (0 none, 1 about one every few seconds).
+		float shootingStars{ 0.0f };
+		glm::vec3 skyAxis{ 0.2f, 0.9f, 0.4f };
+		float skyAngle{ 0.0f };
+		// The moon: a disc of the given colour (radiance of its lit side; black for no moon) and angular size (cosine of
+		// its radius) towards moonDirection, with surface markings, lit from `moonLightDirection` (towards the sun), so
+		// it shows its phase: full when the light comes from behind the viewer, a crescent when from beside it.
+		glm::vec3 moonDirection{ 0.0f, -1.0f, 0.0f };
+		glm::vec3 moonColour{ 0.0f };
+		float moonSize{ 0.99985f };
+		glm::vec3 moonLightDirection{ 0.0f, 1.0f, 0.0f };
 		TonemapSettings tonemap{};
 	};
 

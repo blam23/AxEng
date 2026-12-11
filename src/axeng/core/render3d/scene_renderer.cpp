@@ -80,8 +80,13 @@ namespace
 		glm::vec4 weather;
 		glm::vec4 lightningPos;
 		glm::vec4 lightningExtra;
+		glm::vec4 starParams;
+		glm::vec4 starAxis;
+		glm::vec4 moonDirection;
+		glm::vec4 moonColour;
+		glm::vec4 moonLight;
 	};
-	static_assert(sizeof(FrameGpu) == 10 * 64 + 21 * 16);
+	static_assert(sizeof(FrameGpu) == 10 * 64 + 26 * 16);
 
 	// struct PointLight in scene_common.wgsl.
 	struct PointLightGpu
@@ -932,6 +937,11 @@ namespace ax
 			.lightningPos = { glm::vec3{ env.lightningPosition - camera.position },
 				static_cast<float>(static_cast<double>(env.lightningGroundY) - camera.position.y) },
 			.lightningExtra = { static_cast<float>(env.lightningSeed), 0.0f, 0.0f, 0.0f },
+			.starParams = { std::max(env.starBrightness, 0.0f), std::max(env.galaxyBrightness, 0.0f), std::max(env.shootingStars, 0.0f), 0.0f },
+			.starAxis = { glm::normalize(env.skyAxis), env.skyAngle },
+			.moonDirection = { glm::normalize(env.moonDirection), env.moonSize },
+			.moonColour = { env.moonColour, 0.0f },
+			.moonLight = { glm::normalize(env.moonLightDirection), 0.0f },
 		};
 		for (std::uint32_t index{}; index < shadow_cascades; ++index)
 		{
