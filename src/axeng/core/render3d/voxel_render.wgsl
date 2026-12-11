@@ -559,7 +559,10 @@ fn fs_voxel_translucent(in: VoxelOut) -> @location(0) vec4f
 	var reflection = sky_colour(r) * skyLight;
 	if (frame.lighting.z > 0.5 && !behind)
 	{
-		let hit = trace_reflection(in.relative + geometric * 0.05, r);
+		// Water mirrors far islands too; other translucent surfaces (glass) only what is near.
+		var hit: vec4f;
+		if (volume) { hit = trace_reflection_far(in.relative + geometric * 0.05, r); }
+		else { hit = trace_reflection(in.relative + geometric * 0.05, r); }
 		reflection = mix(reflection, max(hit.rgb, vec3f(0.0)), hit.a);
 	}
 	let rawSpecular = ggx_specular(n, v, sun, roughness, vec3f(f0)) * frame.sunColour.rgb * reach * select(1.0, 0.5, behind);
