@@ -97,10 +97,10 @@ fn star_layer(d: vec3f, pixel: f32, scale: f32, density: f32, size: f32, power: 
 	var tint = mix(vec3f(0.35, 0.52, 1.0), vec3f(0.62, 0.8, 1.0), smoothstep(0.0, 0.2, warmth));
 	tint = mix(tint, vec3f(1.0, 0.97, 0.92), smoothstep(0.2, 0.42, warmth));
 	tint = mix(tint, vec3f(1.0, 0.88, 0.4), smoothstep(0.48, 0.68, warmth));
-	tint = mix(tint, vec3f(1.0, 0.55, 0.22), smoothstep(0.72, 0.88, warmth));
-	tint = mix(tint, vec3f(1.0, 0.28, 0.2), smoothstep(0.9, 1.0, warmth));
+	tint = mix(tint, vec3f(1.0, 0.55, 0.22), smoothstep(0.8, 0.93, warmth));
+	tint = mix(tint, vec3f(1.0, 0.28, 0.2), smoothstep(0.975, 1.0, warmth));
 	// Saturate, so the colour survives bright values being squeezed towards white by the tonemap.
-	tint = pow(tint, vec3f(2.6));
+	tint = pow(tint, vec3f(1.8));
 	tint = tint / max(max(tint.r, tint.g), tint.b);
 	let twinkle = 1.0 + 0.22 * sin(frame.time.x * (2.0 + 7.0 * h.x) + h.y * 40.0) * (0.4 + 0.6 * h.z);
 	return tint * falloff * falloff * energy * magnitude * twinkle;
