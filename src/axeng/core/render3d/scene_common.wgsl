@@ -16,7 +16,7 @@ struct Frame
 	screen: vec4f,	// width, height, 1 / width, 1 / height
 	time: vec4f,	// seconds (wrapping hourly), seconds since the last frame, frame number, unused
 	camera: vec4f,	// xyz: the camera's movement since last frame (now - then); w: near plane
-	wrapped: vec4f,	// xyz: the camera's position modulo 1024 (for world-anchored patterns); w: 1 with the camera inside a body
+	wrapped: vec4f,	// xyz: the camera position wrapped to +-32768, centred on zero (for world-anchored patterns); w: 1 with the camera inside a body
 	lighting: vec4f,	// block light intensity, darkest sky light factor, reflections on (1) or off, reflection roughness cut-off
 	jitter: vec4f,	// xy: this frame's jitter in clip units; z: point light count; w: unused
 	shadowMatrices: array<mat4x4f, 6>,	// camera-relative to clip space: each cascade, newer sun then older

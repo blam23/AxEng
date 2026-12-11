@@ -42,7 +42,7 @@ fn vs_precip(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instan
 	out.uv = corner;
 
 	// Split instances between a dense near volume (32^3) and a wider far volume (64^3).
-	// Both sizes divide 1024 evenly so wrapping with frame.wrapped.xyz is completely seamless.
+	// Both sizes divide 1024 (and so the 65536 wrap) evenly so wrapping with frame.wrapped.xyz is completely seamless.
 	let isFar = (instance & 3u) == 0u;
 	let boxSize = select(32.0, 64.0, isFar);
 

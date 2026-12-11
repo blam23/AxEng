@@ -898,7 +898,11 @@ namespace ax
 				m_queue.WriteBuffer(view.pointLightBuffer, 0, lights.data(), lights.size() * sizeof(PointLightGpu));
 		}
 
-		const glm::dvec3 wrapped{ glm::mod(camera.position, glm::dvec3{ 1024.0 }) };
+		// Centred on zero with a long period (a multiple of 1024), so nothing jumps as the camera crosses x, y or z = 0: waves
+		// and other patterns that are not periodic in the wrap would otherwise jump there. They only can, once, far out at
+		// 32768 blocks, where float precision (a few millimetres) is still fine.
+		constexpr double wrap_span{ 65536.0 };
+		const glm::dvec3 wrapped{ camera.position - glm::round(camera.position / wrap_span) * wrap_span };
 		const glm::vec3 moved{ camera.position - view.previousPosition };
 		constexpr double cloud_period{ 4096.0 };
 		const bool cloudsOn{ env.clouds && env.cloudCoverage > 0.001f && !env.cameraInVolume };
