@@ -292,8 +292,15 @@ fn wave(p: vec2f, dx: vec2f, dy: vec2f, scale: f32, drift: vec2f, angle: f32, la
 	return rotate_2d(n, c, -s);
 }
 
+// How much of a wave of this wave vector the pixel grid resolves: all of it under 1 radian of phase a pixel, none over
+// 2.5.
+fn wave_resolved(k: vec2f, dx: vec2f, dy: vec2f) -> f32
+{
+	return 1.0 - smoothstep(1.0, 2.5, abs(dot(dx, k)) + abs(dot(dy, k)));
+}
+
 // Multi-directional procedural swell: returns (slopeX, slopeY, height 0..1) for parallax displacement and wave normals.
-fn wave_swell(p: vec2f, t: f32, scale: f32) -> vec3f
+fn wave_swell(p: vec2f, dx: vec2f, dy: vec2f, t: f32, scale: f32) -> vec3f
 {
 	let tau = 6.2831853;
 	let d0 = vec2f(0.860, 0.510);
@@ -311,11 +318,17 @@ fn wave_swell(p: vec2f, t: f32, scale: f32) -> vec3f
 	let p2 = dot(p, d2) * k2 + t * 2.15;
 	let p3 = dot(p, d3) * k3 + t * 2.65;
 
-	let h = 0.28 * sin(p0) + 0.22 * sin(p1) + 0.16 * sin(p2) + 0.11 * sin(p3);
-	let g = d0 * (0.28 * k0 * cos(p0))
-		+ d1 * (0.22 * k1 * cos(p1))
-		+ d2 * (0.16 * k2 * cos(p2))
-		+ d3 * (0.11 * k3 * cos(p3));
+	// Each wave fades out as it shrinks towards a pixel across, where it would alias.
+	let a0 = 0.28 * wave_resolved(d0 * k0, dx, dy);
+	let a1 = 0.22 * wave_resolved(d1 * k1, dx, dy);
+	let a2 = 0.16 * wave_resolved(d2 * k2, dx, dy);
+	let a3 = 0.11 * wave_resolved(d3 * k3, dx, dy);
+
+	let h = a0 * sin(p0) + a1 * sin(p1) + a2 * sin(p2) + a3 * sin(p3);
+	let g = d0 * (a0 * k0 * cos(p0))
+		+ d1 * (a1 * k1 * cos(p1))
+		+ d2 * (a2 * k2 * cos(p2))
+		+ d3 * (a3 * k3 * cos(p3));
 	return vec3f(g * (scale * 0.045), clamp(0.5 + 0.5 * h, 0.0, 1.0));
 }
 
@@ -351,17 +364,20 @@ fn surface_at(in: VoxelOut, n: vec3f) -> Surface
 		let dispFade = 1.0 - smoothstep(24.0, 96.0, length(in.relative));
 		let stepShift = (viewTangent / viewN) * (0.18 * waves * dispFade);
 		var pWave = p;
-		var swell = wave_swell(pWave, t, scale);
+		var swell = wave_swell(pWave, dx, dy, t, scale);
 		for (var i = 0; i < 4; i++)
 		{
 			pWave = p - (swell.z - 0.5) * stepShift;
-			swell = wave_swell(pWave, t, scale);
+			swell = wave_swell(pWave, dx, dy, t, scale);
 		}
 		let a = wave(pWave, dx, dy, scale, vec2f(t * 0.021, t * 0.013), 0.27, in.layer);
 		let b = wave(pWave, dx, dy, scale * 0.43, vec2f(-t * 0.017, t * 0.029), 1.01, in.layer);
 		let c = wave(pWave, dx, dy, scale * 0.17, vec2f(t * 0.043, -t * 0.037), -0.64, in.layer);
 		let d = wave(pWave, dx, dy, scale * 0.07, vec2f(-t * 0.061, -t * 0.053), 1.82, in.layer);
 		tilt = (a * 0.40 + b * 0.32 + c * 0.24 + d * 0.16 + swell.xy * 0.45) * waves;
+		// Seen at a grazing angle, waves hide their own troughs and backs, so they look flatter. Left at full strength
+		// they would scatter flecks of far scenery over the distance.
+		tilt *= mix(0.25, 1.0, smoothstep(0.02, 0.35, abs(dot(viewDir, n))));
 		out.height = swell.z;
 	}
 	out.tilt = tilt;
@@ -534,7 +550,7 @@ fn fs_voxel_translucent(in: VoxelOut) -> @location(0) vec4f
 	var reflection = sky_colour(r) * skyLight;
 	if (frame.lighting.z > 0.5 && !behind)
 	{
-		let hit = trace_reflection(in.relative + geometric * 0.05, r, pixel_noise(in.position.xy));
+		let hit = trace_reflection(in.relative + geometric * 0.05, r);
 		reflection = mix(reflection, max(hit.rgb, vec3f(0.0)), hit.a);
 	}
 	let rawSpecular = ggx_specular(n, v, sun, roughness, vec3f(f0)) * frame.sunColour.rgb * reach * select(1.0, 0.5, behind);

@@ -36,7 +36,7 @@ fn fs_reflect(in: ReflectOut) -> @location(0) vec4f
 	let view = normalize(position);
 	if (dot(n, -view) <= 0.0) { return vec4f(0.0); }
 	let direction = reflect(view, n);
-	let hit = trace_reflection(position + n * 0.02, direction, pixel_noise(in.position.xy));
+	let hit = trace_reflection(position + n * 0.02, direction);
 	if (hit.a <= 0.0) { return vec4f(0.0); }
 	// What the surface's shader already reflected: the sky, dimmed by its sky light.
 	let sky = sky_colour(direction) * sky_light_factor(textureLoad(motionTexture, texel, 0).z);

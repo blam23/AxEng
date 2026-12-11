@@ -45,7 +45,7 @@ fn scene_colour(uv: vec2f) -> vec3f
 
 // Screen-space reflection: marches a camera-relative ray through the opaque scene's depth and returns the colour it hits
 // (rgb) and how much to trust it (a: 0 for a miss, fading at the screen's edges and the ray's end).
-fn trace_reflection(origin: vec3f, direction: vec3f, noise: f32) -> vec4f
+fn trace_reflection(origin: vec3f, direction: vec3f) -> vec4f
 {
 	let maxLength = 96.0;
 	let near = frame.camera.w;
@@ -64,33 +64,40 @@ fn trace_reflection(origin: vec3f, direction: vec3f, noise: f32) -> vec4f
 	// Enough steps to cross the screen in about 8-pixel strides, within limits.
 	let pixels = length(vec2f(b.xy - a.xy) * frame.screen.xy);
 	let steps = clamp(i32(pixels / 8.0), 8, 48);
+	// A hit is where the ray passes from in front of the scene to behind it, refined before its depth is judged, so it
+	// does not depend on where the steps happen to fall (which would speckle grazing reflections). Passing behind
+	// something nearer refines to its silhouette, deeper than the thickness, and the march carries on.
 	var previous = 0.0;
-	var hit = -1.0;
+	var wasBehind = false;
+	var hi = -1.0;
 	for (var i = 1; i <= steps; i++)
 	{
-		let t = (f32(i) - 1.0 + noise) / f32(steps);
+		let t = (f32(i) - 0.5) / f32(steps);
 		let p = mix(a, b, t);
 		if (any(p.xy < vec2f(0.0)) || any(p.xy > vec2f(1.0))) { break; }
-		let rayDistance = 1.0 / p.z;
-		let sceneW = scene_distance(p.xy);
-		let thickness = 0.4 + rayDistance * 0.04;
-		if (rayDistance > sceneW && rayDistance - sceneW < thickness)
+		let behind = 1.0 / p.z > scene_distance(p.xy);
+		if (behind && !wasBehind)
 		{
-			hit = t;
-			break;
+			var lo = previous;
+			var upper = t;
+			for (var j = 0; j < 6; j++)
+			{
+				let mid = (lo + upper) * 0.5;
+				let m = mix(a, b, mid);
+				if (1.0 / m.z > scene_distance(m.xy)) { upper = mid; } else { lo = mid; }
+			}
+			let found = mix(a, b, upper);
+			let rayDistance = 1.0 / found.z;
+			if (rayDistance - scene_distance(found.xy) < 0.4 + rayDistance * 0.04)
+			{
+				hi = upper;
+				break;
+			}
 		}
+		wasBehind = behind;
 		previous = t;
 	}
-	if (hit < 0.0) { return vec4f(0.0); }
-	// Refine between the last step in front and the hit.
-	var lo = previous;
-	var hi = hit;
-	for (var i = 0; i < 5; i++)
-	{
-		let mid = (lo + hi) * 0.5;
-		let p = mix(a, b, mid);
-		if (1.0 / p.z > scene_distance(p.xy)) { hi = mid; } else { lo = mid; }
-	}
+	if (hi < 0.0) { return vec4f(0.0); }
 	let p = mix(a, b, hi);
 	// Fade towards the screen's edges and the end of the ray, where what lies beyond is unknown.
 	let edge = min(min(p.x, 1.0 - p.x), min(p.y, 1.0 - p.y));
