@@ -38,6 +38,13 @@ looks like is the application's choice.
   each), each face corner gets the average of the open voxels round it in the face's layer (smooth lighting), stored
   per quad in `VoxelMesh::opaqueLight` / `translucentLight` (`VoxelQuadLight`), and faces only merge where their light
   matches. The application computes the light (a flood fill, say).
+- **Shapes:** `BlockAppearance::shape` is `Cube` or `Cross`. A cross block emits four unmerged quads (two diagonal
+  planes, `Face::CrossA` / `CrossB`, each drawn from both sides, the back side marked by the quad's `flipped` bit). It
+  is never culled against its neighbours and hides nothing.
+- **Sway:** `BlockAppearance::sway` (`None`, `Tip`, `Canopy`) is packed into the quad. Swaying faces never merge.
+  The GPU moves their vertices by a smooth function of world position and time (`SceneEnvironment::wind`, see
+  [3d.md](3d.md)), so shared vertices move together. `VoxelRenderer::draw(..., sway)` turns it off for meshes drawn
+  scaled or rigid, and pads culling bounds when it is on.
 - **Determinism:** the same input always gives the same quads in the same order.
 
 ## Tests

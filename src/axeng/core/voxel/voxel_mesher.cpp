@@ -9,6 +9,8 @@ namespace
 	using ax::voxel::BlockAppearance;
 	using ax::voxel::BlockId;
 	using ax::voxel::chunk_size;
+	using ax::voxel::VoxelShape;
+	using ax::voxel::VoxelSway;
 
 	const BlockAppearance s_invisible{};
 
@@ -110,7 +112,7 @@ namespace ax::voxel
 						auto& key{ keys[static_cast<std::size_t>(b * chunk_size + a)] };
 						key = 0;
 						const auto& self{ lookup.at(p[0], p[1], p[2]) };
-						if (!self.visible) continue;
+						if (!self.visible || self.shape == VoxelShape::Cross) continue;
 						int n[3]{ p[0], p[1], p[2] };
 						n[d] += sign;
 						const auto& neighbour{ lookup.at(n[0], n[1], n[2]) };
@@ -133,7 +135,8 @@ namespace ax::voxel
 						const auto ambient{ static_cast<std::uint64_t>(ao00 | ao10 << 2 | ao11 << 4 | ao01 << 6) };
 						const auto layer{ static_cast<std::uint64_t>(self.layers[static_cast<std::size_t>(faceIndex)]) };
 						const auto translucent{ static_cast<std::uint64_t>(self.opaque || self.cutout ? 0 : 1) };
-						key = 1 | ambient << 1 | layer << 9 | translucent << 25;
+						const auto sway{ static_cast<std::uint64_t>(self.sway) };
+						key = 1 | ambient << 1 | layer << 9 | translucent << 25 | sway << 26;
 						any = true;
 						if (light)
 						{
@@ -169,11 +172,14 @@ namespace ax::voxel
 						{
 							return keys[static_cast<std::size_t>(index)] == key && lights[static_cast<std::size_t>(index)] == lightKey;
 						} };
+						// Swaying faces stay single voxels: merged, a face would tilt as one rigid sheet and tear from its
+						// neighbours, where unmerged faces share vertices that move together.
+						const bool swaying{ ((key >> 26) & 3) != 0 };
 						int width{ 1 };
-						while (a + width < chunk_size && same(b * chunk_size + a + width))
+						while (!swaying && a + width < chunk_size && same(b * chunk_size + a + width))
 							++width;
 						int height{ 1 };
-						for (; b + height < chunk_size; ++height)
+						for (; !swaying && b + height < chunk_size; ++height)
 						{
 							bool rowMatches{ true };
 							for (int k{}; k < width && rowMatches; ++k)
@@ -188,7 +194,8 @@ namespace ax::voxel
 						p[u] = a;
 						p[v] = b;
 						const auto quad{ VoxelQuad::pack(p[0], p[1], p[2], width, height, face,
-							static_cast<std::uint8_t>((key >> 1) & 255), static_cast<std::uint16_t>((key >> 9) & 0xFFFF)) };
+							static_cast<std::uint8_t>((key >> 1) & 255), static_cast<std::uint16_t>((key >> 9) & 0xFFFF),
+							static_cast<VoxelSway>((key >> 26) & 3)) };
 						const bool isTranslucent{ ((key >> 25) & 1) != 0 };
 						(isTranslucent ? out.translucent : out.opaque).push_back(quad);
 						if (light)
@@ -198,5 +205,33 @@ namespace ax::voxel
 					}
 			}
 		}
+
+		// Crossed planes, a voxel at a time: each plane drawn from both sides, never culled, merged or occluded. Every
+		// corner takes the voxel's own light (nothing of it is lit from a side).
+		for (int y{}; y < chunk_size; ++y)
+			for (int z{}; z < chunk_size; ++z)
+				for (int x{}; x < chunk_size; ++x)
+				{
+					const auto& self{ lookup.at(x, y, z) };
+					if (!self.visible || self.shape != VoxelShape::Cross) continue;
+					const auto layer{ self.layers[0] };
+					const bool translucent{ !self.opaque && !self.cutout };
+					std::uint64_t lightKey{};
+					if (light)
+					{
+						const auto value{ static_cast<std::uint64_t>((*light)[static_cast<std::size_t>(padded_index(x, y, z))]) };
+						lightKey = value | value << 16 | value << 32 | value << 48;
+					}
+					for (int plane{}; plane < 2; ++plane)
+						for (int side{}; side < 2; ++side)
+						{
+							const auto quad{ VoxelQuad::pack(x, y, z, 1, 1, plane == 0 ? Face::CrossA : Face::CrossB, 255, layer, self.sway,
+								side == 1) };
+							(translucent ? out.translucent : out.opaque).push_back(quad);
+							if (light)
+								(translucent ? out.translucentLight : out.opaqueLight).push_back({ static_cast<std::uint32_t>(lightKey),
+									static_cast<std::uint32_t>(lightKey >> 32) });
+						}
+				}
 	}
 }

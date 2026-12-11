@@ -245,6 +245,86 @@ TEST(VoxelMesher, CutoutFacesGoWithTheOpaqueOnes)
 	EXPECT_EQ(stoneTowards, 1);
 }
 
+TEST(VoxelMesher, CrossBlocksEmitFourUnmergedQuads)
+{
+	auto look{ appearances() };
+	look.resize(6);
+	look[5] = { .layers = { 7, 7, 7, 7, 7, 7 }, .visible = true, .cutout = true, .shape = VoxelShape::Cross, .sway = VoxelSway::Tip };
+	VoxelChunk chunk{};
+	chunk.set(3, 0, 3, 5);
+	chunk.set(4, 0, 3, 5);
+	chunk.set(3, 0, 4, 1);	// stone beside them hides nothing of them
+	std::array<const VoxelChunk*, 27> chunks{};
+	chunks[13] = &chunk;
+	auto padded{ std::make_unique<PaddedBlocks>() };
+	gather_padded(chunks, *padded);
+	VoxelMesh mesh{};
+	mesh_chunk(*padded, look, mesh);
+	EXPECT_TRUE(mesh.translucent.empty());
+	int planesA{}, planesB{}, flippedCount{}, crossCount{};
+	for (const auto& quad : mesh.opaque)
+	{
+		if (quad.face() != Face::CrossA && quad.face() != Face::CrossB) continue;
+		++crossCount;
+		(quad.face() == Face::CrossA ? planesA : planesB) += 1;
+		flippedCount += quad.flipped() ? 1 : 0;
+		EXPECT_EQ(quad.width(), 1);
+		EXPECT_EQ(quad.height(), 1);
+		EXPECT_EQ(quad.layer(), 7);
+		EXPECT_EQ(quad.sway(), VoxelSway::Tip);
+	}
+	EXPECT_EQ(crossCount, 8);
+	EXPECT_EQ(planesA, 4);
+	EXPECT_EQ(planesB, 4);
+	EXPECT_EQ(flippedCount, 4);
+	// The stone still shows its face towards the cross block: it is not an occluder.
+	int stoneTowards{};
+	for (const auto& quad : mesh.opaque)
+		if (quad.face() == Face::NegZ && quad.x() == 3 && quad.z() == 4) ++stoneTowards;
+	EXPECT_EQ(stoneTowards, 1);
+}
+
+TEST(VoxelMesher, SwayingFacesNeverMerge)
+{
+	auto look{ appearances() };
+	look[1].sway = VoxelSway::Canopy;
+	VoxelChunk chunk{};
+	for (int x{}; x < 4; ++x)
+		for (int z{}; z < 4; ++z) chunk.set(x, 0, z, 1);
+	std::array<const VoxelChunk*, 27> chunks{};
+	chunks[13] = &chunk;
+	auto padded{ std::make_unique<PaddedBlocks>() };
+	gather_padded(chunks, *padded);
+	VoxelMesh mesh{};
+	mesh_chunk(*padded, look, mesh);
+	for (const auto& quad : mesh.opaque)
+	{
+		EXPECT_EQ(quad.width(), 1);
+		EXPECT_EQ(quad.height(), 1);
+		EXPECT_EQ(quad.sway(), VoxelSway::Canopy);
+	}
+	// The same blocks without sway merge into one top face.
+	look[1].sway = VoxelSway::None;
+	mesh_chunk(*padded, look, mesh);
+	EXPECT_LT(mesh.opaque.size(), 8u);
+}
+
+TEST(VoxelQuad, SwayAndFlipBitsRoundTrip)
+{
+	for (const auto sway : { VoxelSway::None, VoxelSway::Tip, VoxelSway::Canopy })
+		for (const bool flipped : { false, true })
+		{
+			const auto quad{ VoxelQuad::pack(5, 6, 7, 1, 1, Face::CrossB, 0xAB, 0xBEEF, sway, flipped) };
+			EXPECT_EQ(quad.sway(), sway);
+			EXPECT_EQ(quad.flipped(), flipped);
+			EXPECT_EQ(quad.layer(), 0xBEEF);
+			EXPECT_EQ(quad.ambient(), 0xAB);
+			EXPECT_EQ(quad.face(), Face::CrossB);
+			EXPECT_EQ(quad.x(), 5);
+			EXPECT_EQ(quad.z(), 7);
+		}
+}
+
 TEST(VoxelMesher, NeighbourChunksHideBorderFaces)
 {
 	VoxelChunk chunk{ 1 }, east{ 1 };

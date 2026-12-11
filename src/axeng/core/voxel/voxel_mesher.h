@@ -14,8 +14,15 @@
 namespace ax::voxel
 {
 	// Faces: +X, -X, +Y, -Y, +Z, -Z.
-	enum class Face : std::uint8_t { PosX, NegX, PosY, NegY, PosZ, NegZ };
+	enum class Face : std::uint8_t { PosX, NegX, PosY, NegY, PosZ, NegZ, CrossA, CrossB };
 	constexpr int face_count{ 6 };
+
+	// What a block's geometry is: a cube, or two crossed vertical planes through the voxel's diagonals (thin crossed sprites).
+	// A cross is drawn whatever its neighbours are (never culled against them, never merged) and hides nothing.
+	enum class VoxelShape : std::uint8_t { Cube, Cross };
+	// How a block's vertices move in the wind (see SceneEnvironment::wind): not at all, the top of the block moving
+	// while its base stays anchored, or every vertex moving a little.
+	enum class VoxelSway : std::uint8_t { None, Tip, Canopy };
 
 	// How a block looks to the mesher, indexed by block id.
 	struct BlockAppearance
@@ -32,24 +39,29 @@ namespace ax::voxel
 		// Not opaque, but drawn with the opaque faces (depth written, back faces culled) with its texture's clear texels cut
 		// away (leaves, grates): no blending, so it sorts correctly however it is seen.
 		bool cutout{ false };
+		VoxelShape shape{ VoxelShape::Cube };
+		VoxelSway sway{ VoxelSway::None };
 	};
 
 	// Bits (little end first), in two 32-bit words:
 	//   lo: x 6, y 6, z 6 (the quad's minimum voxel), width - 1: 5, height - 1: 5, face 3
 	//   hi: ambient occlusion 8 (2 bits a corner, 0 darkest .. 3 open; corners (0,0) (1,0) (1,1) (0,1) in the face's
-	//       (u, v) axes), texture layer 16, spare 8.
-	// A face of axis d spans u = (d + 1) % 3 and v = (d + 2) % 3.
+	//       (u, v) axes), texture layer 16, sway 2 (VoxelSway), flipped 1 (a cross plane's back side), spare 5.
+	// A face of axis d spans u = (d + 1) % 3 and v = (d + 2) % 3. Faces 6 and 7 (CrossA, CrossB) are a voxel's two
+	// diagonal planes, one voxel wide and high: A from (0, 0) to (1, 1) in x and z, B from (1, 0) to (0, 1).
 	struct VoxelQuad
 	{
 		std::uint32_t lo{}, hi{};
 
-		static VoxelQuad pack(int x, int y, int z, int width, int height, Face face, std::uint8_t ambient, std::uint16_t layer) noexcept
+		static VoxelQuad pack(int x, int y, int z, int width, int height, Face face, std::uint8_t ambient, std::uint16_t layer,
+			VoxelSway sway = VoxelSway::None, bool flipped = false) noexcept
 		{
 			return {
 				static_cast<std::uint32_t>(x) | static_cast<std::uint32_t>(y) << 6 | static_cast<std::uint32_t>(z) << 12
 					| static_cast<std::uint32_t>(width - 1) << 18 | static_cast<std::uint32_t>(height - 1) << 23
 					| static_cast<std::uint32_t>(face) << 28,
-				static_cast<std::uint32_t>(ambient) | static_cast<std::uint32_t>(layer) << 8,
+				static_cast<std::uint32_t>(ambient) | static_cast<std::uint32_t>(layer) << 8
+					| static_cast<std::uint32_t>(sway) << 24 | (flipped ? 1u << 26 : 0u),
 			};
 		}
 		int x() const noexcept { return static_cast<int>(lo & 63); }
@@ -59,7 +71,9 @@ namespace ax::voxel
 		int height() const noexcept { return static_cast<int>((lo >> 23) & 31) + 1; }
 		Face face() const noexcept { return static_cast<Face>((lo >> 28) & 7); }
 		std::uint8_t ambient() const noexcept { return static_cast<std::uint8_t>(hi & 255); }
-		std::uint16_t layer() const noexcept { return static_cast<std::uint16_t>(hi >> 8); }
+		std::uint16_t layer() const noexcept { return static_cast<std::uint16_t>((hi >> 8) & 0xFFFF); }
+		VoxelSway sway() const noexcept { return static_cast<VoxelSway>((hi >> 24) & 3); }
+		bool flipped() const noexcept { return ((hi >> 26) & 1) != 0; }
 		bool operator==(const VoxelQuad&) const noexcept = default;
 	};
 	static_assert(sizeof(VoxelQuad) == 8);
