@@ -613,11 +613,15 @@ namespace ax
 
 		// The sun's shadow map: a depth layer per cascade, and a view of each to draw into.
 		view.shadowResolution = shadowResolution;
+		view.shadowDrawn = {};
+		view.lastShadowsValid = false;
+		view.olderShadowsValid = false;
 		wgpu::TextureDescriptor shadowDesc{};
 		shadowDesc.label = label;
 		shadowDesc.size = { shadowResolution, shadowResolution, shadow_slots };
 		shadowDesc.format = shadow_format;
-		shadowDesc.usage = wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::TextureBinding;
+		shadowDesc.usage = wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::CopySrc
+			| wgpu::TextureUsage::CopyDst;
 		view.shadowMap = gpu::create_texture(m_device, shadowDesc, "Scene3D");
 		wgpu::TextureViewDescriptor arrayView{};
 		arrayView.dimension = wgpu::TextureViewDimension::e2DArray;
@@ -717,11 +721,17 @@ namespace ax
 		const auto sun{ glm::normalize(glm::dvec3{ m_environment.sunDirection }) };
 		const auto angle{ [&sun](const glm::dvec3& from) { return std::atan2(glm::length(glm::cross(from, sun)), glm::dot(from, sun)); } };
 		if (m_shadowSunTo == glm::dvec3{} || angle(m_shadowSunTo) > shadow_sun_step * 2.0)
+		{
 			m_shadowSunFrom = m_shadowSunTo = sun;
+			++m_shadowStep;
+			m_shadowStepSmooth = false;
+		}
 		else if (angle(m_shadowSunTo) >= shadow_sun_step)
 		{
 			m_shadowSunFrom = m_shadowSunTo;
 			m_shadowSunTo = sun;
+			++m_shadowStep;
+			m_shadowStepSmooth = true;
 		}
 		m_shadowBlend = m_shadowSunFrom == m_shadowSunTo ? 1.0f
 			: static_cast<float>(std::clamp(angle(m_shadowSunTo) / shadow_sun_step, 0.0, 1.0));
@@ -944,6 +954,30 @@ namespace ax
 		texels.w = m_shadowBlend;
 		splits.w = shadows ? env.shadowStrength : 0.0f;
 
+		// The older direction's maps: kept from when they were drawn, in the main view (the others redraw them, as they
+		// may not be drawn every frame). When the sun has just stepped, last frame's newer maps are the older direction's.
+		const bool blending{ shadows && m_shadowBlend < 1.0f };
+		const bool keepOlder{ viewIndex == 0 };
+		bool olderInPlace{ false };
+		if (keepOlder && view.shadowStepSeen != m_shadowStep)
+		{
+			if (view.shadowStepSeen + 1 == m_shadowStep && m_shadowStepSmooth && view.lastShadowsValid && blending)
+			{
+				wgpu::TexelCopyTextureInfo source{}, destination{};
+				source.texture = view.shadowMap;
+				destination.texture = view.shadowMap;
+				destination.origin.z = shadow_cascades;
+				const wgpu::Extent3D size{ view.shadowResolution, view.shadowResolution, shadow_cascades };
+				encoder.CopyTextureToTexture(&source, &destination, &size);
+				view.olderShadowMatrices = view.lastShadowMatrices;
+				view.olderShadowsValid = true;
+			}
+			else
+				view.olderShadowsValid = false;
+			view.shadowStepSeen = m_shadowStep;
+		}
+		if (keepOlder && blending) olderInPlace = view.olderShadowsValid;
+
 		// The nearest point lights, camera-relative.
 		std::vector<PointLightGpu> lights{};
 		{
@@ -1020,7 +1054,7 @@ namespace ax
 		for (std::uint32_t index{}; index < shadow_cascades; ++index)
 		{
 			frameData.shadowMatrices[index] = cascades[index];
-			frameData.shadowMatrices[shadow_cascades + index] = olderCascades[index];
+			frameData.shadowMatrices[shadow_cascades + index] = olderInPlace ? view.olderShadowMatrices[index] : olderCascades[index];
 		}
 		m_queue.WriteBuffer(view.frameBuffer, 0, &frameData, sizeof(frameData));
 
@@ -1032,11 +1066,21 @@ namespace ax
 
 		// The sun's shadow map, a cascade at a time (cleared even without shadows, so sampling finds it lit).
 		// The older direction's maps only while they are blended in.
-		const auto slots{ shadows && m_shadowBlend < 1.0f ? shadow_slots : shadow_cascades };
+		const auto slots{ blending && !olderInPlace ? shadow_slots : shadow_cascades };
 		for (std::uint32_t slot{}; slot < slots; ++slot)
 		{
-			ZoneScopedN("SceneRenderer::shadow-pass");
 			const auto index{ slot % shadow_cascades };
+			// A newer cascade that has not changed keeps its map, apart from now and then: the nearest every frame.
+			if (slot < shadow_cascades)
+			{
+				static constexpr std::array<std::uint32_t, shadow_cascades> periods{ 1, 2, 4 };
+				const bool unchanged{ shadows && view.shadowDrawn[slot] && view.drawnShadowMatrices[slot] == frameData.shadowMatrices[slot] };
+				if (unchanged && ++view.shadowAge[slot] < periods[slot]) continue;
+				view.shadowDrawn[slot] = shadows;
+				view.drawnShadowMatrices[slot] = frameData.shadowMatrices[slot];
+				view.shadowAge[slot] = 0;
+			}
+			ZoneScopedN("SceneRenderer::shadow-pass");
 			wgpu::RenderPassDepthStencilAttachment depth{};
 			depth.view = view.shadowLayers[slot];
 			depth.depthLoadOp = wgpu::LoadOp::Clear;
@@ -1045,13 +1089,27 @@ namespace ax
 			wgpu::RenderPassDescriptor passDesc{};
 			passDesc.label = "SceneShadow";
 			passDesc.depthStencilAttachment = &depth;
-			passDesc.timestampWrites = shadows ? timing("GPU ms: 3D shadows") : nullptr;
+			static constexpr std::array<const char*, shadow_slots> shadow_names{ "GPU ms: 3D shadows near", "GPU ms: 3D shadows mid",
+				"GPU ms: 3D shadows far", "GPU ms: 3D shadows old near", "GPU ms: 3D shadows old mid", "GPU ms: 3D shadows old far" };
+			passDesc.timestampWrites = shadows ? timing(shadow_names[slot]) : nullptr;
 			auto pass{ encoder.BeginRenderPass(&passDesc) };
 			if (shadows)
 				for (auto* layer : m_layers)
 					layer->draw_shadow(pass, frame, { .viewProjection = frameData.shadowMatrices[slot], .index = index, .slot = slot });
 			pass.End();
 		}
+		if (keepOlder)
+		{
+			if (blending && !olderInPlace)
+			{
+				view.olderShadowMatrices = olderCascades;
+				view.olderShadowsValid = true;
+			}
+			else if (!blending)
+				view.olderShadowsValid = false;
+		}
+		view.lastShadowMatrices = cascades;
+		view.lastShadowsValid = shadows;
 
 		{
 			ZoneScopedN("SceneRenderer::opaque-pass");

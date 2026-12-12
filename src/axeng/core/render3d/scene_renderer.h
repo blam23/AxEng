@@ -299,6 +299,18 @@ namespace ax
 			std::vector<wgpu::TextureView> shadowLayers{};
 			wgpu::TextureView shadowView{};
 			std::uint32_t shadowResolution{};
+			// The older direction's maps (slots shadow_cascades and up) are drawn once, not every frame: when the sun steps
+			// they are copied from the newer direction's, which were last frame's. `older` are the matrices they were drawn
+			// with; `last` the newer set's, drawn last frame (and `lastValid` that they were); `stepSeen` the sun step
+			// this view has caught up with.
+			std::array<glm::mat4, shadow_cascades> lastShadowMatrices{}, olderShadowMatrices{};
+			bool lastShadowsValid{ false }, olderShadowsValid{ false };
+			std::uint64_t shadowStepSeen{};
+			// What each cascade's map was last drawn with, and how many frames ago: a farther cascade whose matrix has not
+			// changed (the camera has not moved a texel, the sun has not stepped) is only redrawn every few frames.
+			std::array<glm::mat4, shadow_cascades> drawnShadowMatrices{};
+			std::array<std::uint32_t, shadow_cascades> shadowAge{};
+			std::array<bool, shadow_cascades> shadowDrawn{};
 			gpu::TrackedBuffer tonemapBuffer{}, taaBuffer{};
 			gpu::TrackedBuffer histogram{}, exposure{}, exposureSettings{};
 
@@ -372,6 +384,9 @@ namespace ax
 		// The two sun directions the shadows blend between, and how far across (1: all the newer).
 		glm::dvec3 m_shadowSunFrom{}, m_shadowSunTo{};
 		float m_shadowBlend{ 1.0f };
+		// Counts the changes of the shadows' sun directions; whether the latest was a step to the next direction (not a leap).
+		std::uint64_t m_shadowStep{};
+		bool m_shadowStepSmooth{ false };
 		void update_shadow_sun();
 		std::vector<SceneLayer*> m_layers{};
 		std::vector<ScenePointLight> m_pointLights{};
