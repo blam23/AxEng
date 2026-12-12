@@ -31,8 +31,8 @@ fn phase(cosine: f32, g: f32) -> f32
 fn fs_volume(in: VolumeOut) -> @location(0) vec4f
 {
 	if (frame.shadowSplits.w <= 0.0) { return vec4f(0.0); }
-	// Drawn at half size: the depth of the full-size pixel at the target pixel's corner.
-	let depth = textureLoad(sceneDepth, vec2i(in.position.xy) * 2, 0);
+	// Drawn smaller than the scene: the depth of the scene pixel at this pixel's top left.
+	let depth = textureLoad(sceneDepth, min(vec2i(vec2f(in.ndc.x * 0.5 + 0.5, 0.5 - in.ndc.y * 0.5) * vec2f(textureDimensions(sceneDepth))), vec2i(textureDimensions(sceneDepth)) - 1), 0);
 	// Reverse depth: 0 is the sky. Far points use the shadow map's reach.
 	let farPoint = frame.inverseViewProjection * vec4f(in.ndc, max(depth, 1e-7), 1.0);
 	let end = farPoint.xyz / farPoint.w;

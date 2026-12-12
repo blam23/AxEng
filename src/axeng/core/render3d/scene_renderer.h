@@ -99,6 +99,9 @@ namespace ax
 		// Volumetric clouds: a raymarched layer between cloudBase and cloudBase + cloudThickness (world Y).
 		// cloudCoverage 0 disables clouds; 0.35..0.55 is fair weather, 0.75..0.95 overcast/storm.
 		bool clouds{ true };
+		// The clouds and light shafts are drawn at 1/this of the scene's size in each direction (1 to 8), then upsampled:
+		// both are soft and costly per pixel.
+		std::uint32_t volumetricDivisor{ 3 };
 		float cloudCoverage{ 0.0f };
 		float cloudDensity{ 1.0f };
 		float cloudBase{ 240.0f };
@@ -314,7 +317,7 @@ namespace ax
 			std::vector<wgpu::BindGroup> bloomDownGroups{}, bloomUpGroups{};
 			// Indexed by source (0 the HDR colour, 1 and 2 the history images).
 			std::array<wgpu::BindGroup, s_sources> tonemapGroups{}, exposureGroups{}, bloomFirstGroups{};
-			std::uint32_t width{}, height{};
+			std::uint32_t width{}, height{}, divisor{};
 
 			// Carried between frames.
 			glm::mat4 previousViewProjection{ 1.0f };
@@ -335,7 +338,7 @@ namespace ax
 		};
 
 		bool create_view(ViewTargets&, std::uint32_t shadowResolution, const char* label);
-		bool resize_view(ViewTargets&, std::uint32_t width, std::uint32_t height);
+		bool resize_view(ViewTargets&, std::uint32_t width, std::uint32_t height, std::uint32_t divisor);
 		// Renders a view's scene into its HDR target and post-processes it (anti-aliasing, exposure, bloom).
 		void render_view(wgpu::CommandEncoder&, ViewTargets&, std::uint32_t view, const Camera3D&, bool shadowsWanted, double time);
 		void post_process(wgpu::CommandEncoder&, ViewTargets&, double delta);

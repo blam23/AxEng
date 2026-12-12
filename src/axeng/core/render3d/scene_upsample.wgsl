@@ -1,4 +1,4 @@
-// Upsamples a half-size image (clouds, light shafts) to the scene's size. A bilinear blend of the four nearest texels,
+// Upsamples a smaller image (clouds, light shafts) to the scene's size. A bilinear blend of the four nearest texels,
 // each weighted by how closely the depth it was drawn at matches the full-size pixel's, so it does not bleed across the
 // edges of geometry. Reverse depth: 0 is the sky.
 
@@ -34,9 +34,10 @@ fn fs_upsample(in: UpsampleOut) -> @location(0) vec4f
 {
 	let fullSize = vec2i(textureDimensions(sceneDepth));
 	let halfSize = vec2i(textureDimensions(halfImage));
+	let scale = vec2f(fullSize) / vec2f(halfSize);
 	let pixel = vec2i(in.position.xy);
 	let fullDepth = textureLoad(sceneDepth, pixel, 0);
-	let position = in.position.xy * 0.5 - 0.5;
+	let position = in.position.xy / scale - 0.5;
 	let base = vec2i(floor(position));
 	let f = position - floor(position);
 	var sum = vec4f(0.0);
@@ -46,7 +47,7 @@ fn fs_upsample(in: UpsampleOut) -> @location(0) vec4f
 		let offset = vec2i(i & 1, i >> 1);
 		let tap = clamp(base + offset, vec2i(0), halfSize - 1);
 		let bilinear = select(1.0 - f.x, f.x, offset.x == 1) * select(1.0 - f.y, f.y, offset.y == 1);
-		let tapDepth = textureLoad(sceneDepth, min(tap * 2, fullSize - 1), 0);
+		let tapDepth = textureLoad(sceneDepth, min(vec2i((vec2f(tap) + 0.5) * scale), fullSize - 1), 0);
 		let weight = bilinear * depth_similarity(tapDepth, fullDepth) + 1e-4;
 		sum += textureLoad(halfImage, tap, 0) * weight;
 		total += weight;

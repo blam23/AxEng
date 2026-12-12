@@ -713,14 +713,15 @@ namespace ax
 		return source == 0 ? view.hdrView : view.historyViews[source - 1];
 	}
 
-	bool SceneRenderer::resize_view(ViewTargets& view, std::uint32_t width, std::uint32_t height)
+	bool SceneRenderer::resize_view(ViewTargets& view, std::uint32_t width, std::uint32_t height, std::uint32_t divisor)
 	{
-		if (width == view.width && height == view.height && view.hdr != nullptr)
+		if (width == view.width && height == view.height && divisor == view.divisor && view.hdr != nullptr)
 			return true;
 		if (width == 0 || height == 0 || view.frameBuffer == nullptr)
 			return false;
 		view.width = width;
 		view.height = height;
+		view.divisor = divisor;
 		// Last frame's images are gone: start the history (and the motion) afresh.
 		view.historyValid = false;
 		view.hasPrevious = false;
@@ -743,7 +744,7 @@ namespace ax
 			view.historyViews[index] = view.history[index].CreateView();
 		}
 
-		const auto halfWidth{ std::max(width / 2, 1u) }, halfHeight{ std::max(height / 2, 1u) };
+		const auto halfWidth{ std::max(width / divisor, 1u) }, halfHeight{ std::max(height / divisor, 1u) };
 		view.cloudImage = create_target(m_device, "SceneCloudImage", halfWidth, halfHeight, hdr_format, attach);
 		view.cloudImageView = view.cloudImage.CreateView();
 		view.shaftImage = create_target(m_device, "SceneShaftImage", halfWidth, halfHeight, hdr_format, attach);
@@ -832,7 +833,7 @@ namespace ax
 		std::uint32_t targetSamples, std::uint32_t width, std::uint32_t height, double time, const PassTiming& passTiming)
 	{
 		ZoneScopedN("SceneRenderer::encode");
-		if (!ready() || !resize_view(m_main, width, height))
+		if (!ready() || !resize_view(m_main, width, height, std::clamp(m_environment.volumetricDivisor, 1u, 8u)))
 			return;
 		m_timing = passTiming;
 		update_shadow_sun();
@@ -849,7 +850,7 @@ namespace ax
 				|| inset.x + static_cast<std::int64_t>(inset.width) <= 0 || inset.y + static_cast<std::int64_t>(inset.height) <= 0)
 				continue;
 			if (slot.targets.frameBuffer == nullptr && !create_view(slot.targets, inset_shadow_resolution, "SceneInset")) continue;
-			if (!resize_view(slot.targets, inset.width, inset.height)) continue;
+			if (!resize_view(slot.targets, inset.width, inset.height, std::clamp(m_environment.volumetricDivisor, 1u, 8u))) continue;
 			ZoneScopedN("SceneRenderer::inset");
 			render_view(encoder, slot.targets, slot.id, inset.camera, inset.shadows, time);
 			tonemap_view(encoder, slot.targets, target, targetFormat, targetSamples, width, height, false, inset.x, inset.y);
