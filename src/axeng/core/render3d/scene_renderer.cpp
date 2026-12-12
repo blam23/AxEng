@@ -24,6 +24,9 @@ namespace
 	constexpr unsigned char s_clouds_shader[] = {
 #embed "scene_clouds.wgsl"
 	};
+	constexpr unsigned char s_upsample_shader[] = {
+#embed "scene_upsample.wgsl"
+	};
 	constexpr unsigned char s_weather_shader[] = {
 #embed "scene_weather.wgsl"
 	};
@@ -441,12 +444,21 @@ namespace ax
 			std::string source{ common_shader_source() };
 			source.append(text(s_volume_shader, sizeof(s_volume_shader)));
 			m_volumePipeline = create_fullscreen(device, "SceneVolume", create_shader(device, source, "SceneVolume"), "vs_volume", "fs_volume",
-				pipelineLayout, hdr_format, &additive);
+				pipelineLayout, hdr_format, nullptr);
 
 			std::string cloudSource{ common_shader_source() };
 			cloudSource.append(text(s_clouds_shader, sizeof(s_clouds_shader)));
 			m_cloudPipeline = create_fullscreen(device, "SceneClouds", create_shader(device, cloudSource, "SceneClouds"), "vs_clouds", "fs_clouds",
-				pipelineLayout, hdr_format, &premultiplied);
+				pipelineLayout, hdr_format, nullptr);
+
+			const std::array upsampleEntries{ texture_entry(0, fragment, wgpu::TextureSampleType::Depth), texture_entry(1, fragment) };
+			m_upsampleLayout = create_layout(device, "SceneUpsample", upsampleEntries);
+			const auto upsampleLayout{ create_pipeline_layout(device, std::span{ &m_upsampleLayout, 1 }) };
+			const auto upsampleShader{ create_shader(device, text(s_upsample_shader, sizeof(s_upsample_shader)), "SceneUpsample") };
+			m_cloudUpsamplePipeline = create_fullscreen(device, "SceneCloudUpsample", upsampleShader, "vs_upsample", "fs_upsample",
+				upsampleLayout, hdr_format, &premultiplied);
+			m_shaftUpsamplePipeline = create_fullscreen(device, "SceneShaftUpsample", upsampleShader, "vs_upsample", "fs_upsample",
+				upsampleLayout, hdr_format, &additive);
 		}
 		{
 			std::string source{ common_shader_source() };
@@ -731,6 +743,13 @@ namespace ax
 			view.historyViews[index] = view.history[index].CreateView();
 		}
 
+		const auto halfWidth{ std::max(width / 2, 1u) }, halfHeight{ std::max(height / 2, 1u) };
+		view.cloudImage = create_target(m_device, "SceneCloudImage", halfWidth, halfHeight, hdr_format, attach);
+		view.cloudImageView = view.cloudImage.CreateView();
+		view.shaftImage = create_target(m_device, "SceneShaftImage", halfWidth, halfHeight, hdr_format, attach);
+		view.shaftImageView = view.shaftImage.CreateView();
+		view.cloudUpsampleGroup = create_group(m_device, m_upsampleLayout, std::array{ bind(0, view.depthView), bind(1, view.cloudImageView) });
+		view.shaftUpsampleGroup = create_group(m_device, m_upsampleLayout, std::array{ bind(0, view.depthView), bind(1, view.shaftImageView) });
 		view.volumeGroup = create_group(m_device, m_volumeLayout, std::array{ bind(0, view.depthView) });
 		view.sceneInputsGroup = create_group(m_device, m_sceneInputsLayout,
 			std::array{ bind(0, view.sceneColourView), bind(1, view.depthView), bind(2, m_linearSampler) });
@@ -1012,16 +1031,29 @@ namespace ax
 		if (cloudsOn)
 		{
 			ZoneScopedN("SceneRenderer::clouds");
+			{
+				const auto colour{ attachment(view.cloudImageView, true, { 0.0, 0.0, 0.0, 0.0 }) };
+				wgpu::RenderPassDescriptor passDesc{};
+				passDesc.label = "SceneClouds";
+				passDesc.colorAttachmentCount = 1;
+				passDesc.colorAttachments = &colour;
+				passDesc.timestampWrites = timing("GPU ms: 3D clouds");
+				auto pass{ encoder.BeginRenderPass(&passDesc) };
+				pass.SetPipeline(m_cloudPipeline);
+				pass.SetBindGroup(0, view.frameGroup);
+				pass.SetBindGroup(1, view.volumeGroup);
+				pass.Draw(3);
+				pass.End();
+			}
 			const auto colour{ attachment(view.hdrView, false) };
 			wgpu::RenderPassDescriptor passDesc{};
-			passDesc.label = "SceneClouds";
+			passDesc.label = "SceneCloudUpsample";
 			passDesc.colorAttachmentCount = 1;
 			passDesc.colorAttachments = &colour;
-			passDesc.timestampWrites = timing("GPU ms: 3D clouds");
+			passDesc.timestampWrites = timing("GPU ms: 3D cloud upsample");
 			auto pass{ encoder.BeginRenderPass(&passDesc) };
-			pass.SetPipeline(m_cloudPipeline);
-			pass.SetBindGroup(0, view.frameGroup);
-			pass.SetBindGroup(1, view.volumeGroup);
+			pass.SetPipeline(m_cloudUpsamplePipeline);
+			pass.SetBindGroup(0, view.cloudUpsampleGroup);
 			pass.Draw(3);
 			pass.End();
 		}
@@ -1103,16 +1135,29 @@ namespace ax
 		if (shadows && env.lightShafts > 0.0f)
 		{
 			ZoneScopedN("SceneRenderer::light-shafts");
+			{
+				const auto colour{ attachment(view.shaftImageView, true, { 0.0, 0.0, 0.0, 0.0 }) };
+				wgpu::RenderPassDescriptor passDesc{};
+				passDesc.label = "SceneLightShafts";
+				passDesc.colorAttachmentCount = 1;
+				passDesc.colorAttachments = &colour;
+				passDesc.timestampWrites = timing("GPU ms: 3D light shafts");
+				auto pass{ encoder.BeginRenderPass(&passDesc) };
+				pass.SetPipeline(m_volumePipeline);
+				pass.SetBindGroup(0, view.frameGroup);
+				pass.SetBindGroup(1, view.volumeGroup);
+				pass.Draw(3);
+				pass.End();
+			}
 			const auto colour{ attachment(view.hdrView, false) };
 			wgpu::RenderPassDescriptor passDesc{};
-			passDesc.label = "SceneLightShafts";
+			passDesc.label = "SceneShaftUpsample";
 			passDesc.colorAttachmentCount = 1;
 			passDesc.colorAttachments = &colour;
-			passDesc.timestampWrites = timing("GPU ms: 3D light shafts");
+			passDesc.timestampWrites = timing("GPU ms: 3D shaft upsample");
 			auto pass{ encoder.BeginRenderPass(&passDesc) };
-			pass.SetPipeline(m_volumePipeline);
-			pass.SetBindGroup(0, view.frameGroup);
-			pass.SetBindGroup(1, view.volumeGroup);
+			pass.SetPipeline(m_shaftUpsamplePipeline);
+			pass.SetBindGroup(0, view.shaftUpsampleGroup);
 			pass.Draw(3);
 			pass.End();
 		}

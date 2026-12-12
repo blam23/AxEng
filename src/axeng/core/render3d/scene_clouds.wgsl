@@ -75,7 +75,8 @@ fn fs_clouds(in: CloudOut) -> @location(0) vec4f
 	let thickness = frame.cloudParams.w;
 	if (coverage <= 0.001 || thickness <= 0.5) { return vec4f(0.0); }
 
-	let depth = textureLoad(sceneDepth, vec2i(in.position.xy), 0);
+	// Drawn at half size: the depth of the full-size pixel at the target pixel's corner.
+	let depth = textureLoad(sceneDepth, vec2i(in.position.xy) * 2, 0);
 	let farPoint = frame.inverseViewProjection * vec4f(in.ndc, max(depth, 1e-7), 1.0);
 	let endPos = farPoint.xyz / farPoint.w;
 	let rayDir = normalize(endPos);

@@ -301,6 +301,10 @@ namespace ax
 
 			gpu::TrackedTexture hdr{}, depth{}, surface{}, motion{}, sceneColour{};
 			wgpu::TextureView hdrView{}, depthView{}, surfaceView{}, motionView{}, sceneColourView{};
+			// The clouds and light shafts are drawn at half size, then upsampled over the scene.
+			gpu::TrackedTexture cloudImage{}, shaftImage{};
+			wgpu::TextureView cloudImageView{}, shaftImageView{};
+			wgpu::BindGroup cloudUpsampleGroup{}, shaftUpsampleGroup{};
 			std::array<gpu::TrackedTexture, 2> history{};
 			std::array<wgpu::TextureView, 2> historyViews{};
 			std::vector<gpu::TrackedTexture> bloom{};
@@ -370,6 +374,9 @@ namespace ax
 		// Light shafts: a full-screen pass over the scene's depth, adding scattered sunlight.
 		wgpu::BindGroupLayout m_volumeLayout{};
 		wgpu::RenderPipeline m_volumePipeline{};
+		// Puts the half-size clouds (premultiplied) and light shafts (additive) over the scene.
+		wgpu::BindGroupLayout m_upsampleLayout{};
+		wgpu::RenderPipeline m_cloudUpsamplePipeline{}, m_shaftUpsamplePipeline{};
 		// Screen-space reflections on opaque surfaces.
 		wgpu::BindGroupLayout m_reflectLayout{};
 		wgpu::RenderPipeline m_reflectPipeline{};
