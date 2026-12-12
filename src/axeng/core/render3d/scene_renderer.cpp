@@ -27,6 +27,9 @@ namespace
 	constexpr unsigned char s_upsample_shader[] = {
 #embed "scene_upsample.wgsl"
 	};
+	constexpr unsigned char s_cloud_upsample_shader[] = {
+#embed "scene_cloud_upsample.wgsl"
+	};
 	constexpr unsigned char s_cloud_resolve_shader[] = {
 #embed "scene_cloud_resolve.wgsl"
 	};
@@ -459,10 +462,28 @@ namespace ax
 			m_volumePipeline = create_fullscreen(device, "SceneVolume", create_shader(device, source, "SceneVolume"), "vs_volume", "fs_volume",
 				pipelineLayout, hdr_format, nullptr);
 
-			std::string cloudSource{ common_shader_source() };
-			cloudSource.append(text(s_clouds_shader, sizeof(s_clouds_shader)));
-			m_cloudPipeline = create_fullscreen(device, "SceneClouds", create_shader(device, cloudSource, "SceneClouds"), "vs_clouds", "fs_clouds",
-				pipelineLayout, hdr_format, nullptr);
+			{
+				std::string cloudSource{ common_shader_source() };
+				cloudSource.append(text(s_clouds_shader, sizeof(s_clouds_shader)));
+				const auto cloudShader{ create_shader(device, cloudSource, "SceneClouds") };
+				std::array<wgpu::ColorTargetState, 2> cloudTargets{};
+				cloudTargets[0].format = cloud_format;
+				cloudTargets[1].format = wgpu::TextureFormat::R32Float;
+				wgpu::FragmentState cloudFragment{};
+				cloudFragment.module = cloudShader;
+				cloudFragment.entryPoint = "fs_clouds";
+				cloudFragment.targetCount = cloudTargets.size();
+				cloudFragment.targets = cloudTargets.data();
+				wgpu::RenderPipelineDescriptor cloudDesc{};
+				cloudDesc.label = "SceneClouds";
+				cloudDesc.layout = pipelineLayout;
+				cloudDesc.vertex.module = cloudShader;
+				cloudDesc.vertex.entryPoint = "vs_clouds";
+				cloudDesc.primitive.topology = wgpu::PrimitiveTopology::TriangleList;
+				cloudDesc.multisample.count = 1;
+				cloudDesc.fragment = &cloudFragment;
+				m_cloudPipeline = device.CreateRenderPipeline(&cloudDesc);
+			}
 
 			{
 				std::string shadowSource{ common_shader_source() };
@@ -475,34 +496,28 @@ namespace ax
 			m_upsampleLayout = create_layout(device, "SceneUpsample", upsampleEntries);
 			const auto upsampleLayout{ create_pipeline_layout(device, std::span{ &m_upsampleLayout, 1 }) };
 			const auto upsampleShader{ create_shader(device, text(s_upsample_shader, sizeof(s_upsample_shader)), "SceneUpsample") };
-			m_cloudUpsamplePipeline = create_fullscreen(device, "SceneCloudUpsample", upsampleShader, "vs_upsample", "fs_upsample",
-				upsampleLayout, hdr_format, &premultiplied);
+			{
+				const std::array cloudUpsampleEntries{ texture_entry(0, fragment, wgpu::TextureSampleType::Depth), texture_entry(1, fragment),
+					texture_entry(2, fragment, wgpu::TextureSampleType::UnfilterableFloat), sampler_entry(3, fragment) };
+				m_cloudUpsampleLayout = create_layout(device, "SceneCloudUpsample", cloudUpsampleEntries);
+				const std::array cloudUpsampleLayouts{ m_frameLayout, m_cloudUpsampleLayout };
+				std::string cloudUpsampleSource{ common_shader_source() };
+				cloudUpsampleSource.append(text(s_cloud_upsample_shader, sizeof(s_cloud_upsample_shader)));
+				m_cloudUpsamplePipeline = create_fullscreen(device, "SceneCloudUpsample",
+					create_shader(device, cloudUpsampleSource, "SceneCloudUpsample"), "vs_cloud_upsample", "fs_cloud_upsample",
+					create_pipeline_layout(device, cloudUpsampleLayouts), hdr_format, &premultiplied);
+			}
 			{
 				const std::array resolveEntries{ texture_entry(0, fragment), texture_entry(1, fragment),
 					texture_entry(2, fragment, wgpu::TextureSampleType::UnfilterableFloat),
-					texture_entry(3, fragment, wgpu::TextureSampleType::Depth) };
+					texture_entry(3, fragment, wgpu::TextureSampleType::UnfilterableFloat) };
 				m_cloudResolveLayout = create_layout(device, "SceneCloudResolve", resolveEntries);
 				const std::array resolveLayouts{ m_frameLayout, m_cloudResolveLayout };
 				std::string resolveSource{ common_shader_source() };
 				resolveSource.append(text(s_cloud_resolve_shader, sizeof(s_cloud_resolve_shader)));
-				const auto resolveShader{ create_shader(device, resolveSource, "SceneCloudResolve") };
-				std::array<wgpu::ColorTargetState, 2> resolveTargets{};
-				resolveTargets[0].format = hdr_format;
-				resolveTargets[1].format = wgpu::TextureFormat::R32Float;
-				wgpu::FragmentState resolveFragment{};
-				resolveFragment.module = resolveShader;
-				resolveFragment.entryPoint = "fs_resolve";
-				resolveFragment.targetCount = resolveTargets.size();
-				resolveFragment.targets = resolveTargets.data();
-				wgpu::RenderPipelineDescriptor resolveDesc{};
-				resolveDesc.label = "SceneCloudResolve";
-				resolveDesc.layout = create_pipeline_layout(device, resolveLayouts);
-				resolveDesc.vertex.module = resolveShader;
-				resolveDesc.vertex.entryPoint = "vs_resolve";
-				resolveDesc.primitive.topology = wgpu::PrimitiveTopology::TriangleList;
-				resolveDesc.multisample.count = 1;
-				resolveDesc.fragment = &resolveFragment;
-				m_cloudResolvePipeline = device.CreateRenderPipeline(&resolveDesc);
+				m_cloudResolvePipeline = create_fullscreen(device, "SceneCloudResolve",
+					create_shader(device, resolveSource, "SceneCloudResolve"), "vs_resolve", "fs_resolve",
+					create_pipeline_layout(device, resolveLayouts), cloud_format, nullptr);
 			}
 			m_shaftUpsamplePipeline = create_fullscreen(device, "SceneShaftUpsample", upsampleShader, "vs_upsample", "fs_upsample",
 				upsampleLayout, hdr_format, &additive);
@@ -806,13 +821,13 @@ namespace ax
 		}
 
 		const auto halfWidth{ std::max(width / divisor, 1u) }, halfHeight{ std::max(height / divisor, 1u) };
-		view.cloudImage = create_target(m_device, "SceneCloudImage", halfWidth, halfHeight, hdr_format, attach);
+		view.cloudImage = create_target(m_device, "SceneCloudImage", halfWidth, halfHeight, cloud_format, attach);
 		view.cloudImageView = view.cloudImage.CreateView();
 		view.shaftImage = create_target(m_device, "SceneShaftImage", halfWidth, halfHeight, hdr_format, attach);
 		view.shaftImageView = view.shaftImage.CreateView();
 		for (std::size_t index{}; index < 2; ++index)
 		{
-			view.cloudHistory[index] = create_target(m_device, "SceneCloudHistory", halfWidth, halfHeight, hdr_format, attach);
+			view.cloudHistory[index] = create_target(m_device, "SceneCloudHistory", halfWidth, halfHeight, cloud_format, attach);
 			view.cloudHistoryViews[index] = view.cloudHistory[index].CreateView();
 			view.cloudDepthHistory[index] = create_target(m_device, "SceneCloudDepthHistory", halfWidth, halfHeight,
 				wgpu::TextureFormat::R32Float, attach);
@@ -822,9 +837,10 @@ namespace ax
 		{
 			view.cloudResolveGroups[index] = create_group(m_device, m_cloudResolveLayout,
 				std::array{ bind(0, view.cloudImageView), bind(1, view.cloudHistoryViews[1 - index]),
-					bind(2, view.cloudDepthHistoryViews[1 - index]), bind(3, view.depthView) });
-			view.cloudUpsampleGroups[index] = create_group(m_device, m_upsampleLayout,
-				std::array{ bind(0, view.depthView), bind(1, view.cloudHistoryViews[index]) });
+					bind(2, view.cloudDepthHistoryViews[1 - index]), bind(3, view.cloudDepthHistoryViews[index]) });
+			view.cloudUpsampleGroups[index] = create_group(m_device, m_cloudUpsampleLayout,
+				std::array{ bind(0, view.depthView), bind(1, view.cloudHistoryViews[index]), bind(2, view.cloudDepthHistoryViews[index]),
+					bind(3, m_linearSampler) });
 		}
 		view.cloudHistoryValid = false;
 		view.shaftUpsampleGroup = create_group(m_device, m_upsampleLayout, std::array{ bind(0, view.depthView), bind(1, view.shaftImageView) });
@@ -1118,7 +1134,7 @@ namespace ax
 			// A newer cascade that has not changed keeps its map, apart from now and then: the nearest every frame.
 			if (slot < shadow_cascades)
 			{
-				static constexpr std::array<std::uint32_t, shadow_cascades> periods{ 1, 2, 4 };
+				static constexpr std::array<std::uint32_t, shadow_cascades> periods{ 1, 4, 8 };
 				const bool unchanged{ shadows && view.shadowDrawn[slot] && view.drawnShadowMatrices[slot] == frameData.shadowMatrices[slot] };
 				if (unchanged && ++view.shadowAge[slot] < periods[slot]) continue;
 				view.shadowDrawn[slot] = shadows;
@@ -1185,12 +1201,14 @@ namespace ax
 		if (cloudsOn)
 		{
 			ZoneScopedN("SceneRenderer::clouds");
+			const auto written{ view.cloudHistoryIndex };
 			{
-				const auto colour{ attachment(view.cloudImageView, true, { 0.0, 0.0, 0.0, 0.0 }) };
+				const std::array cloudAttachments{ attachment(view.cloudImageView, true, { 0.0, 0.0, 0.0, 0.0 }),
+					attachment(view.cloudDepthHistoryViews[written], true, { 0.0, 0.0, 0.0, 0.0 }) };
 				wgpu::RenderPassDescriptor passDesc{};
 				passDesc.label = "SceneClouds";
-				passDesc.colorAttachmentCount = 1;
-				passDesc.colorAttachments = &colour;
+				passDesc.colorAttachmentCount = cloudAttachments.size();
+				passDesc.colorAttachments = cloudAttachments.data();
 				passDesc.timestampWrites = timing("GPU ms: 3D clouds");
 				auto pass{ encoder.BeginRenderPass(&passDesc) };
 				pass.SetPipeline(m_cloudPipeline);
@@ -1200,14 +1218,12 @@ namespace ax
 				pass.End();
 			}
 			// Blend with last frame's clouds into the other history image.
-			const auto written{ view.cloudHistoryIndex };
 			{
-				const std::array resolved{ attachment(view.cloudHistoryViews[written], true, { 0.0, 0.0, 0.0, 0.0 }),
-					attachment(view.cloudDepthHistoryViews[written], true, { 0.0, 0.0, 0.0, 0.0 }) };
+				const auto resolved{ attachment(view.cloudHistoryViews[written], true, { 0.0, 0.0, 0.0, 0.0 }) };
 				wgpu::RenderPassDescriptor passDesc{};
 				passDesc.label = "SceneCloudResolve";
-				passDesc.colorAttachmentCount = resolved.size();
-				passDesc.colorAttachments = resolved.data();
+				passDesc.colorAttachmentCount = 1;
+				passDesc.colorAttachments = &resolved;
 				passDesc.timestampWrites = timing("GPU ms: 3D cloud resolve");
 				auto pass{ encoder.BeginRenderPass(&passDesc) };
 				pass.SetPipeline(m_cloudResolvePipeline);
@@ -1226,7 +1242,8 @@ namespace ax
 			passDesc.timestampWrites = timing("GPU ms: 3D cloud upsample");
 			auto pass{ encoder.BeginRenderPass(&passDesc) };
 			pass.SetPipeline(m_cloudUpsamplePipeline);
-			pass.SetBindGroup(0, view.cloudUpsampleGroups[written]);
+			pass.SetBindGroup(0, view.frameGroup);
+			pass.SetBindGroup(1, view.cloudUpsampleGroups[written]);
 			pass.Draw(3);
 			pass.End();
 		}
@@ -1390,7 +1407,7 @@ namespace ax
 			if (tonemap.autoExposure)
 			{
 				pass.SetPipeline(m_histogramPipeline);
-				pass.DispatchWorkgroups((view.width / 2 + 15) / 16, (view.height / 2 + 15) / 16);
+				pass.DispatchWorkgroups((view.width + 63) / 64, (view.height + 63) / 64);
 			}
 			pass.SetPipeline(m_averagePipeline);
 			pass.DispatchWorkgroups(1);

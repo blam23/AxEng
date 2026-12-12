@@ -23,17 +23,15 @@ fn vs_clouds(@builtin(vertex_index) index: u32) -> CloudOut
 	return out;
 }
 
-// Dual-lobe Henyey-Greenstein phase function: bright forward silver-lining around the sun plus soft back-scatter.
-fn cloud_phase(cosTheta: f32) -> f32
+struct CloudTargets
 {
-	let g1 = 0.78;
-	let g2 = -0.25;
-	let p1 = (1.0 - g1 * g1) / (4.0 * pi * pow(max(1.0 + g1 * g1 - 2.0 * g1 * cosTheta, 1e-4), 1.5));
-	let p2 = (1.0 - g2 * g2) / (4.0 * pi * pow(max(1.0 + g2 * g2 - 2.0 * g2 * cosTheta, 1e-4), 1.5));
-	return mix(p2, p1, 0.68);
-}
+	@location(0) colour: vec4f,
+	@location(1) depth: f32,
+};
 
 // Evaluate cloud density at a camera-relative 3D point, with gentle horizon curvature so distant decks meet the horizon.
+// Reuses the precomputed 2D base density in cloudShadowMap (6-block cells, finer than the 32-block noise octave) inside
+// its 6,144-block footprint instead of re-evaluating 4 octaves of 2D value noise on every raymarch and shadow step.
 fn sample_cloud(p: vec3f, baseY: f32, thickness: f32, detailed: bool) -> f32
 {
 	let horizDist2 = dot(p.xz, p.xz);
@@ -42,28 +40,58 @@ fn sample_cloud(p: vec3f, baseY: f32, thickness: f32, detailed: bool) -> f32
 	let hNorm = (curvedY - baseY) / thickness;
 	if (hNorm <= 0.0 || hNorm >= 1.0) { return 0.0; }
 	let noiseXZ = p.xz + frame.cloudStyle.zw;
-	// Empty sky costs one lookup in the coarse density map instead of the noise's four octaves (a cloud smaller than a
-	// cell of the map could be missed, which is nothing next to the clouds' own size).
 	let mapUv = (noiseXZ - cloud_shadow_origin()) / (cloud_shadow_cell * cloud_shadow_texels) + 0.5;
-	if (all(mapUv > vec2f(0.0)) && all(mapUv < vec2f(1.0)) && textureSampleLevel(cloudShadowMap, cloudShadowSampler, mapUv, 0.0).r <= 0.0)
+	if (all(mapUv > vec2f(0.0)) && all(mapUv < vec2f(1.0)))
 	{
-		return 0.0;
+		let raw = textureSampleLevel(cloudShadowMap, cloudShadowSampler, mapUv, 0.0).r;
+		if (raw <= 0.001) { return 0.0; }
+		let detailWeight = select(0.0, 1.0 - smoothstep(450.0, 1200.0, sqrt(horizDist2)), detailed);
+		let base = clamp(raw / max(frame.cloudParams.y, 0.01), 0.0, 1.0);
+		return cloud_density_from_base(base, noiseXZ, hNorm, detailWeight);
 	}
-	return cloud_density_3d_ex(noiseXZ, hNorm, detailed);
+	let detailWeight = select(0.0, 1.0 - smoothstep(450.0, 1200.0, sqrt(horizDist2)), detailed);
+	return cloud_density_3d_weighted(noiseXZ, hNorm, detailWeight);
 }
 
-// 6-step exponentially-spaced sun march for crisp local crevice self-shadowing AND deep whole-cloud shadows.
+// Fast coarse density for distant whole-cloud self-shadowing steps (base map + vertical profile, no 3D Worley).
+fn sample_cloud_coarse(p: vec3f, baseY: f32, thickness: f32) -> f32
+{
+	let horizDist2 = dot(p.xz, p.xz);
+	let curvedY = p.y + horizDist2 * 0.0000045;
+	let hNorm = (curvedY - baseY) / thickness;
+	if (hNorm <= 0.0 || hNorm >= 1.0) { return 0.0; }
+	let noiseXZ = p.xz + frame.cloudStyle.zw;
+	let mapUv = (noiseXZ - cloud_shadow_origin()) / (cloud_shadow_cell * cloud_shadow_texels) + 0.5;
+	var base = 0.0;
+	if (all(mapUv > vec2f(0.0)) && all(mapUv < vec2f(1.0)))
+	{
+		base = clamp(textureSampleLevel(cloudShadowMap, cloudShadowSampler, mapUv, 0.0).r / max(frame.cloudParams.y, 0.01), 0.0, 1.0);
+	}
+	else
+	{
+		base = cloud_base_density(noiseXZ);
+	}
+	if (base <= 0.001) { return 0.0; }
+	let bottomFade = smoothstep(0.0, 0.14, hNorm);
+	let topHeight = mix(0.38, 1.0, sqrt(base));
+	let topFade = 1.0 - smoothstep(topHeight * 0.55, topHeight, hNorm);
+	return max(base * bottomFade * topFade - 0.12, 0.0) * 1.6 * frame.cloudParams.y;
+}
+
+// 4-step exponentially-spaced sun march for local crevice self-shadowing AND deep whole-cloud shadows.
 // Uses a 3-octave multi-scattering Beer-Lambert approximation (Hillaire/Wrenninge) so thick bellies turn deeply
 // shadowed while sunlit ridges stay bright and luminous.
 fn cloud_sun_energy(p: vec3f, sunDir: vec3f, baseY: f32, thickness: f32, extinction: f32, phaseVal: f32) -> f32
 {
-	const offsets = array<f32, 6>(0.05, 0.13, 0.26, 0.46, 0.78, 1.25);
-	const weights = array<f32, 6>(0.07, 0.10, 0.16, 0.24, 0.36, 0.55);
+	const offsets = array<f32, 4>(0.07, 0.22, 0.52, 1.05);
+	const weights = array<f32, 4>(0.11, 0.21, 0.36, 0.68);
 	var optical = 0.0;
-	for (var i = 0; i < 6; i++)
+	for (var i = 0; i < 4; i++)
 	{
 		let sp = p + sunDir * (offsets[i] * thickness);
-		let d = sample_cloud(sp, baseY, thickness, i < 2);
+		var d = 0.0;
+		if (i < 2) { d = sample_cloud(sp, baseY, thickness, i == 0); }
+		else { d = sample_cloud_coarse(sp, baseY, thickness); }
 		optical += d * (weights[i] * thickness * extinction);
 	}
 	// Multi-scattering octaves: sharp direct Beer-Lambert + softer deeper bounces.
@@ -76,16 +104,40 @@ fn cloud_sun_energy(p: vec3f, sunDir: vec3f, baseY: f32, thickness: f32, extinct
 }
 
 @fragment
-fn fs_clouds(in: CloudOut) -> @location(0) vec4f
+fn fs_clouds(in: CloudOut) -> CloudTargets
 {
+	// Derivatives in uniform control flow to find the full-res pixel footprint covered by this cloud texel.
+	let uv = vec2f(in.ndc.x * 0.5 + 0.5, 0.5 - in.ndc.y * 0.5);
+	let fullSize = vec2i(textureDimensions(sceneDepth));
+	let scale = vec2f(abs(dpdx(uv.x)), abs(dpdy(uv.y))) * vec2f(fullSize);
+	let pixel = vec2i(in.position.xy);
+	let start = clamp(vec2i(floor(vec2f(pixel) * scale)), vec2i(0), fullSize - 1);
+	let end = clamp(vec2i(ceil(vec2f(pixel + 1) * scale)), start + 1, fullSize);
+	// Minimum reverse-Z depth (= farthest surface) in the footprint: any sky pixel inside a leaf canopy or beside a
+	// solid edge keeps the texel marching the full cloud instead of flipping between sky and geometry under jitter.
+	var depth = 1.0;
+	for (var y = start.y; y < end.y; y++)
+	{
+		for (var x = start.x; x < end.x; x++)
+		{
+			depth = min(depth, textureLoad(sceneDepth, vec2i(x, y), 0));
+			if (depth <= 1e-6) { break; }
+		}
+		if (depth <= 1e-6) { break; }
+	}
+
+	var out: CloudTargets;
+	out.colour = vec4f(0.0);
+	out.depth = max(depth, 1e-6);
+
 	let coverage = frame.cloudParams.x;
 	let baseY = frame.cloudParams.z;
 	let thickness = frame.cloudParams.w;
-	if (coverage <= 0.001 || thickness <= 0.5) { return vec4f(0.0); }
+	if (coverage <= 0.001 || thickness <= 0.5) { return out; }
 
-	// Drawn smaller than the scene: the depth of the scene pixel at this pixel's top left.
-	let depth = textureLoad(sceneDepth, min(vec2i(vec2f(in.ndc.x * 0.5 + 0.5, 0.5 - in.ndc.y * 0.5) * vec2f(textureDimensions(sceneDepth))), vec2i(textureDimensions(sceneDepth)) - 1), 0);
-	let farPoint = frame.inverseViewProjection * vec4f(in.ndc, max(depth, 1e-7), 1.0);
+	// Unjittered ray direction so clouds stay locked to the screen grid and reproject cleanly when stationary.
+	let unjitteredNdc = in.ndc - frame.jitter.xy;
+	let farPoint = frame.inverseViewProjection * vec4f(unjitteredNdc, max(depth, 1e-7), 1.0);
 	let endPos = farPoint.xyz / farPoint.w;
 	let rayDir = normalize(endPos);
 	let sceneDist = select(length(endPos), 1e9, depth <= 1e-6);
@@ -98,7 +150,7 @@ fn fs_clouds(in: CloudOut) -> @location(0) vec4f
 	var tExit = 0.0;
 	if (abs(rayDir.y) < 1e-4)
 	{
-		if (baseY > 0.0 || topY < 0.0) { return vec4f(0.0); }
+		if (baseY > 0.0 || topY < 0.0) { return out; }
 		tEnter = 0.0;
 		tExit = maxDist;
 	}
@@ -111,11 +163,11 @@ fn fs_clouds(in: CloudOut) -> @location(0) vec4f
 	}
 
 	tExit = min(tExit, sceneDist);
-	if (tExit <= tEnter || tEnter >= maxDist) { return vec4f(0.0); }
+	if (tExit <= tEnter || tEnter >= maxDist) { return out; }
 
 	let span = tExit - tEnter;
-	let steps = 32;
-	let stepLen = min(span / f32(steps), 165.0);
+	let steps = clamp(i32(span / 18.0), 12, 20);
+	let stepLen = min(span / f32(steps), 200.0);
 	let dither = pixel_noise(in.position.xy);
 
 	let sunDir = frame.sunDirection.xyz;
@@ -130,18 +182,31 @@ fn fs_clouds(in: CloudOut) -> @location(0) vec4f
 	let directLight = frame.sunColour.rgb * (1.55 - darkness * 0.55);
 	let ambientTop = (frame.skyZenith.rgb * 0.45 + frame.skyHorizon.rgb * 0.42 + frame.ambient.rgb * 0.45) * (1.0 - darkness * 0.58);
 	let ambientBottom = (frame.skyZenith.rgb * 0.16 + frame.groundColour.rgb * 0.14 + frame.ambient.rgb * 0.28) * (1.0 - darkness * 0.72);
+	let twilight = twilight_glow(rayDir) * (0.5 - darkness * 0.4);
 	let lightningGlow = frame.weather.w;
 	let lightningOrigin = frame.lightningPos.xyz;
 
 	var transmittance = 1.0;
 	var scattered = vec3f(0.0);
 	var t = tEnter + dither * stepLen;
+	var skipped = false;
 
 	for (var i = 0; i < steps; i++)
 	{
 		if (t >= tExit || transmittance < 0.01) { break; }
-		let p = rayDir * t;
-		let density = sample_cloud(p, baseY, thickness, true);
+		var p = rayDir * t;
+		var density = sample_cloud(p, baseY, thickness, true);
+		if (density > 0.002)
+		{
+			// If we crossed into a cloud during a 2x empty-space stride, step back once to catch the near edge cleanly.
+			if (skipped)
+			{
+				skipped = false;
+				t -= stepLen;
+				p = rayDir * t;
+				density = sample_cloud(p, baseY, thickness, true);
+			}
+		}
 		if (density > 0.002)
 		{
 			let horizDist2 = dot(p.xz, p.xz);
@@ -152,11 +217,11 @@ fn fs_clouds(in: CloudOut) -> @location(0) vec4f
 			let sunEnergy = cloud_sun_energy(p, sunDir, baseY, thickness, extinction, phaseVal);
 			let direct = directLight * sunEnergy * sunLift;
 
-			// Sky ambient occlusion: sample density above to shadow deep cloud bellies from overhead sky light.
-			let aboveDensity = sample_cloud(p + vec3f(0.0, thickness * 0.22, 0.0), baseY, thickness, false);
+			// Sky ambient occlusion: coarse density above shadows deep cloud bellies from overhead sky light.
+			let aboveDensity = sample_cloud_coarse(p + vec3f(0.0, thickness * 0.22, 0.0), baseY, thickness);
 			let skyAo = exp(-aboveDensity * 1.4) * mix(0.45, 1.0, smoothstep(0.0, 0.75, hNorm));
 			let ambient = mix(ambientBottom, ambientTop, smoothstep(0.0, 0.85, hNorm)) * mix(0.45, 1.0, skyAo)
-				+ twilight_glow(rayDir) * (0.5 - darkness * 0.4) * mix(0.5, 1.0, skyAo);
+				+ twilight * mix(0.5, 1.0, skyAo);
 
 			var sampleLight = direct + ambient;
 
@@ -175,12 +240,21 @@ fn fs_clouds(in: CloudOut) -> @location(0) vec4f
 			let integ = 1.0 - stepTrans;
 			scattered += transmittance * sampleLight * integ;
 			transmittance *= stepTrans;
+			t += stepLen;
 		}
-		t += stepLen;
+		else if (transmittance > 0.999)
+		{
+			skipped = true;
+			t += stepLen * 2.0;
+		}
+		else
+		{
+			t += stepLen;
+		}
 	}
 
 	let alpha = 1.0 - transmittance;
-	if (alpha <= 0.001) { return vec4f(0.0); }
+	if (alpha <= 0.001) { return out; }
 
 	// Blend distant clouds smoothly into the horizon sky colour so they vanish cleanly into distance fog.
 	let midDist = min(tEnter + span * 0.35, maxDist);
@@ -188,5 +262,6 @@ fn fs_clouds(in: CloudOut) -> @location(0) vec4f
 	let fogT = fog_transmittance(rayDir * midDist);
 	let fogged = mix(sky_colour(rayDir) * alpha, scattered, mix(0.35, 1.0, fogT));
 
-	return vec4f(fogged * horizonFade, alpha * horizonFade);
+	out.colour = vec4f(fogged * horizonFade, alpha * horizonFade);
+	return out;
 }

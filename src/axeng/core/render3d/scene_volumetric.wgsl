@@ -39,17 +39,27 @@ fn fs_volume(in: VolumeOut) -> @location(0) vec4f
 	let reach = frame.shadowSplits.z;
 	let span = min(length(end), reach);
 	let direction = normalize(end);
-	let steps = 24;
+	let steps = 12;
 	// A per-pixel offset (interleaved gradient noise) turns banding into fine grain.
 	let noise = fract(52.9829189 * fract(dot(in.position.xy, vec2f(0.06711056, 0.00583715))));
 	let stepLength = span / f32(steps);
+	let strength = frame.shadowSplits.w;
+	let blend = frame.shadowTexels.w;
+	let cShadow = cloud_shadow(direction * (span * 0.5));
 	var lit = 0.0;
 	for (var i = 0; i < steps; i++)
 	{
-		let p = direction * ((f32(i) + noise) * stepLength);
-		lit += sun_visibility(p, vec3f(0.0)) * fog_transmittance(p);
+		let dist = (f32(i) + noise) * stepLength;
+		let p = direction * dist;
+		var cascade = 2u;
+		if (dist < frame.shadowSplits.x) { cascade = 0u; }
+		else if (dist < frame.shadowSplits.y) { cascade = 1u; }
+		var vis = shadow_slot(p, cascade, 1u);
+		if (blend < 1.0) { vis = mix(shadow_slot(p, cascade + 3u, 1u), vis, blend); }
+		let fade = clamp((reach - dist) / (reach * 0.15), 0.0, 1.0);
+		lit += mix(1.0, vis, strength * fade) * fog_transmittance(p);
 	}
-	lit *= stepLength;
+	lit *= stepLength * cShadow;
 	let density = frame.fog.x * 5.0 * frame.fog.w;
 	let scattering = phase(dot(direction, frame.sunDirection.xyz), 0.55) * density;
 	return vec4f(frame.sunColour.rgb * lit * scattering, 0.0);

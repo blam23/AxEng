@@ -229,11 +229,12 @@ namespace ax
 	class SceneRenderer
 	{
 	public:
-		static constexpr wgpu::TextureFormat hdr_format{ wgpu::TextureFormat::RGBA16Float };
-		static constexpr wgpu::TextureFormat surface_format{ wgpu::TextureFormat::RGBA16Float };
+		static constexpr wgpu::TextureFormat hdr_format{ wgpu::TextureFormat::RG11B10Ufloat };
+		static constexpr wgpu::TextureFormat cloud_format{ wgpu::TextureFormat::RGBA16Float };
+		static constexpr wgpu::TextureFormat surface_format{ wgpu::TextureFormat::RGBA8Unorm };
 		static constexpr wgpu::TextureFormat motion_format{ wgpu::TextureFormat::RGBA16Float };
 		static constexpr wgpu::TextureFormat depth_format{ wgpu::TextureFormat::Depth32Float };
-		static constexpr wgpu::TextureFormat shadow_format{ wgpu::TextureFormat::Depth32Float };
+		static constexpr wgpu::TextureFormat shadow_format{ wgpu::TextureFormat::Depth16Unorm };
 		static constexpr std::uint32_t shadow_cascades{ 3 };
 		// Shadow maps per view: each cascade towards the newer sun direction, then each towards the older.
 		static constexpr std::uint32_t shadow_slots{ shadow_cascades * 2 };
@@ -412,7 +413,7 @@ namespace ax
 		wgpu::BindGroupLayout m_volumeLayout{};
 		wgpu::RenderPipeline m_volumePipeline{};
 		// Puts the half-size clouds (premultiplied) and light shafts (additive) over the scene.
-		wgpu::BindGroupLayout m_upsampleLayout{};
+		wgpu::BindGroupLayout m_upsampleLayout{}, m_cloudUpsampleLayout{};
 		wgpu::RenderPipeline m_cloudUpsamplePipeline{}, m_shaftUpsamplePipeline{};
 		// Blends the clouds with last frame's.
 		// Draws the clouds' shadow map.

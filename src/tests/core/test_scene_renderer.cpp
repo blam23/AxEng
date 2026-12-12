@@ -71,7 +71,7 @@ protected:
 		static std::vector<wgpu::FeatureName> s_features{};
 		s_features.clear();
 		for (const auto feature : { wgpu::FeatureName::IndirectFirstInstance, wgpu::FeatureName::MultiDrawIndirect,
-			wgpu::FeatureName::Float32Filterable })
+			wgpu::FeatureName::Float32Filterable, wgpu::FeatureName::RG11B10UfloatRenderable })
 			if (adapter.HasFeature(feature)) s_features.push_back(feature);
 		deviceDesc.requiredFeatureCount = s_features.size();
 		deviceDesc.requiredFeatures = s_features.data();
@@ -799,4 +799,110 @@ TEST_F(SceneRendererTest, PrecipitationAndLightningRender)
 		for (int x{}; x < 128; ++x)
 			if (bolt.at(x, y)[2] > 180) ++brightPixels;
 	EXPECT_GT(brightPixels, 20) << "lightning bolt should render bright pixels";
+}
+
+TEST_F(SceneRendererTest, VolumetricCloudsHoldSteadyAtGeometryEdges)
+{
+	material_blocks();
+	auto& env{ m_scene.environment() };
+	env.temporalAntiAliasing = true;
+	env.volumetricDivisor = 3;
+	env.tonemap.autoExposure = false;
+	env.tonemap.bloom = false;
+	env.lightShafts = 0.0f;
+	env.reflections = false;
+	env.shadowDistance = 0.0f;
+	env.sunDirection = glm::normalize(glm::vec3{ 0.3f, 0.7f, 0.5f });
+	env.sunColour = { 2.5f, 2.4f, 2.2f };
+	env.cloudCoverage = 0.75f;
+	env.cloudDensity = 1.4f;
+	env.cloudBase = 120.0f;
+	env.cloudThickness = 90.0f;
+
+	// A perforated grid of blocks in front of the cloudy sky, creating many solid edges and narrow sky gaps.
+	std::vector<std::pair<glm::ivec3, ax::voxel::BlockId>> blocks{};
+	for (int y{}; y < 12; ++y)
+		for (int x{}; x < 16; ++x)
+			if (((x + y) & 1) == 0 && (x % 3 != 0))
+				blocks.push_back({ { x, y, 0 }, 1 });
+	const auto mesh{ material_mesh(blocks) };
+	const auto at{ glm::translate(glm::dmat4{ 1.0 }, glm::dvec3{ -8.0, 2.0, -14.0 }) };
+	m_scene.camera().position = { 0.0, 0.0, 0.0 };
+	m_scene.camera().pitch = 0.45f;
+
+	for (int frame{}; frame < 24; ++frame)
+	{
+		m_voxels.draw(mesh, at, glm::vec3{ 0.0f }, glm::vec3{ 16.0f, 12.0f, 1.0f });
+		(void)render(frame / 60.0);
+	}
+	std::vector<Image> burst{};
+	for (int frame{}; frame < 10; ++frame)
+	{
+		m_voxels.draw(mesh, at, glm::vec3{ 0.0f }, glm::vec3{ 16.0f, 12.0f, 1.0f });
+		burst.push_back(render((24 + frame) / 60.0));
+	}
+
+	long long totalDiff{};
+	int maxJump{};
+	for (std::size_t f{ 1 }; f < burst.size(); ++f)
+		for (int y{}; y < 128; ++y)
+			for (int x{}; x < 128; ++x)
+				for (int c{}; c < 3; ++c)
+				{
+					const int d{ std::abs(burst[f].at(x, y)[c] - burst[f - 1].at(x, y)[c]) };
+					totalDiff += d;
+					maxJump = std::max(maxJump, d);
+				}
+	const double meanDiff{ static_cast<double>(totalDiff) / static_cast<double>((burst.size() - 1) * 128 * 128 * 3) };
+	EXPECT_LT(meanDiff, 1.5) << "mean per-channel frame-to-frame diff " << meanDiff << ", max jump " << maxJump;
+}
+
+TEST_F(SceneRendererTest, WaterReflectsClouds)
+{
+	material_blocks();
+	auto& env{ m_scene.environment() };
+	env.temporalAntiAliasing = false;
+	env.tonemap.autoExposure = false;
+	env.tonemap.bloom = false;
+	env.lightShafts = 0.0f;
+	env.shadowDistance = 0.0f;
+	env.sunDirection = glm::normalize(glm::vec3{ 0.2f, 0.85f, 0.4f });
+	env.sunColour = { 2.8f, 2.7f, 2.5f };
+	env.skyZenith = { 0.08f, 0.16f, 0.42f };
+	env.skyHorizon = { 0.16f, 0.25f, 0.48f };
+	env.cloudShadowStrength = 0.0f;
+	env.cloudBase = 120.0f;
+	env.cloudThickness = 80.0f;
+
+	std::vector<std::pair<glm::ivec3, ax::voxel::BlockId>> blocks{};
+	for (int z{}; z < 32; ++z)
+		for (int x{}; x < 32; ++x)
+		{
+			blocks.push_back({ { x, 0, z }, 1 });
+			blocks.push_back({ { x, 1, z }, 5 });
+			blocks.push_back({ { x, 2, z }, 5 });
+		}
+	const auto mesh{ material_mesh(blocks) };
+	const auto at{ glm::translate(glm::dmat4{ 1.0 }, glm::dvec3{ -16.0, -3.0, -34.0 }) };
+	m_scene.camera().position = { 0.0, 2.0, 0.0 };
+	m_scene.camera().pitch = -0.22f;
+
+	env.cloudCoverage = 0.0f;
+	m_voxels.draw(mesh, at, glm::vec3{ 0.0f }, glm::vec3{ 32.0f, 3.0f, 32.0f });
+	const auto clearWater{ render(0.0) };
+
+	env.cloudCoverage = 0.92f;
+	env.cloudDensity = 1.6f;
+	m_voxels.draw(mesh, at, glm::vec3{ 0.0f }, glm::vec3{ 32.0f, 3.0f, 32.0f });
+	const auto cloudyWater{ render(0.0) };
+
+	long long clearSum{}, cloudySum{};
+	for (int y{ 72 }; y < 120; ++y)
+		for (int x{ 24 }; x < 104; ++x)
+			for (int c{}; c < 3; ++c)
+			{
+				clearSum += clearWater.at(x, y)[c];
+				cloudySum += cloudyWater.at(x, y)[c];
+			}
+	EXPECT_GT(cloudySum, clearSum + 5000) << "water should reflect sunlit clouds overhead (clear=" << clearSum << ", cloudy=" << cloudySum << ")";
 }

@@ -26,7 +26,7 @@ struct VoxelOut
 {
 	@builtin(position) position: vec4f,
 	@location(0) relative: vec3f,
-	@location(1) normal: vec3f,
+	@location(1) @interpolate(flat) normal: vec3f,
 	@location(2) uv: vec2f,
 	@location(3) @interpolate(flat) layer: u32,
 	@location(4) light: vec4f,	// block light rgb, sky light (0..1)
@@ -55,7 +55,7 @@ struct Cascade
 fn vs_voxel(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> VoxelOut
 {
 	var out = expand(vertex, instance);
-	out.position = frame.viewProjection * vec4f(out.relative, 1.0);
+	out.position = vec4f(out.current.xy - frame.jitter.xy * out.current.w, out.current.zw);
 	return out;
 }
 
@@ -89,29 +89,130 @@ fn vs_voxel_batched(@builtin(vertex_index) vertex: u32) -> VoxelOut
 		return out;
 	}
 	out = expand(at.y, at.x);
-	out.position = frame.viewProjection * vec4f(out.relative, 1.0);
+	out.position = vec4f(out.current.xy - frame.jitter.xy * out.current.w, out.current.zw);
+	return out;
+}
+
+struct ShadowCutoutOut
+{
+	@builtin(position) position: vec4f,
+	@location(0) uv: vec2f,
+	@location(1) @interpolate(flat) layer: u32,
+};
+
+// Lean vertex expansion for shadow passes: only computes world position (plus uv/layer when alpha-testing cutouts),
+// skipping quadLights, normals, AO, previousModel, and motion clip transforms.
+fn expand_shadow_cutout(vertex: u32, instance: u32) -> ShadowCutoutOut
+{
+	let section = sections[instance];
+	let index = section.quadOffset + vertex / 6u;
+	let quad = quads[index];
+	let lo = quad.x;
+	let hi = quad.y;
+	let base = vec3f(f32(lo & 63u), f32((lo >> 6u) & 63u), f32((lo >> 12u) & 63u));
+	let size = vec2f(f32(((lo >> 18u) & 31u) + 1u), f32(((lo >> 23u) & 31u) + 1u));
+	let face = (lo >> 28u) & 7u;
+	let layer = (hi >> 8u) & 0xFFFFu;
+	let swayClass = (hi >> 24u) & 3u;
+	let axis = face / 2u;
+	let positive = (face & 1u) == 0u;
+	let isCross = face >= 6u;
+	let corner = corners[splitA[vertex % 6u]];
+
+	var local = base;
+	var uv: vec2f;
+	if (isCross)
+	{
+		local.x += select(corner.x, 1.0 - corner.x, face == 7u);
+		local.z += corner.x;
+		local.y += corner.y;
+		uv = vec2f(corner.x, -local.y);
+	}
+	else
+	{
+		let u = (axis + 1u) % 3u;
+		let v = (axis + 2u) % 3u;
+		local[axis] += select(0.0, 1.0, positive);
+		local[u] += corner.x * size.x;
+		local[v] += corner.y * size.y;
+		if (axis == 1u) { uv = local.xz; }
+		else if (axis == 0u) { uv = vec2f(local.z, -local.y); }
+		else { uv = vec2f(local.x, -local.y); }
+	}
+	var relative = (section.model * vec4f(local, 1.0)).xyz;
+	if (swayClass != 0u && frame.wind.w > 0.5 && (section.flags & 2u) == 0u)
+	{
+		let fade = 1.0 - smoothstep(64.0, 96.0, length(relative));
+		if (fade > 0.0)
+		{
+			let world = relative + frame.wrapped.xyz;
+			let height = clamp(local.y - base.y, 0.0, 1.0);
+			relative += sway_offset(world, frame.time.x, height, swayClass) * fade;
+		}
+	}
+	var out: ShadowCutoutOut;
+	out.position = cascade.viewProjection * vec4f(relative, 1.0);
+	out.uv = uv;
+	out.layer = layer;
 	return out;
 }
 
 @vertex
-fn vs_voxel_shadow_batched(@builtin(vertex_index) vertex: u32) -> VoxelOut
+fn vs_voxel_shadow_solid_batched(@builtin(vertex_index) vertex: u32) -> @builtin(position) vec4f
 {
 	let at = batched(vertex);
-	var out: VoxelOut;
+	if (at.x == no_section) { return vec4f(0.0, 0.0, 2.0, 1.0); }
+	let section = sections[at.x];
+	let index = section.quadOffset + at.y / 6u;
+	let quad = quads[index];
+	let lo = quad.x;
+	let base = vec3f(f32(lo & 63u), f32((lo >> 6u) & 63u), f32((lo >> 12u) & 63u));
+	let size = vec2f(f32(((lo >> 18u) & 31u) + 1u), f32(((lo >> 23u) & 31u) + 1u));
+	let face = (lo >> 28u) & 7u;
+	let corner = corners[splitA[at.y % 6u]];
+	var local = base;
+	if (face >= 6u)
+	{
+		local.x += select(corner.x, 1.0 - corner.x, face == 7u);
+		local.z += corner.x;
+		local.y += corner.y;
+	}
+	else
+	{
+		let axis = face / 2u;
+		let u = (axis + 1u) % 3u;
+		let v = (axis + 2u) % 3u;
+		local[axis] += select(0.0, 1.0, (face & 1u) == 0u);
+		local[u] += corner.x * size.x;
+		local[v] += corner.y * size.y;
+	}
+	let relative = section.model * vec4f(local, 1.0);
+	return cascade.viewProjection * relative;
+}
+
+@vertex
+fn vs_voxel_shadow_batched(@builtin(vertex_index) vertex: u32) -> ShadowCutoutOut
+{
+	let at = batched(vertex);
+	var out: ShadowCutoutOut;
 	if (at.x == no_section)
 	{
 		out.position = vec4f(0.0, 0.0, 2.0, 1.0);
 		return out;
 	}
-	out = expand(at.y, at.x);
-	out.position = cascade.viewProjection * vec4f(out.relative, 1.0);
-	return out;
+	return expand_shadow_cutout(at.y, at.x);
 }
 
 @fragment
 fn fs_voxel_shadow(in: VoxelOut)
 {
 	// Cut-out texels cast no shadow.
+	if (textureSampleLevel(blockTextures, blockSampler, in.uv, in.layer, 0.0).a < 0.5) { discard; }
+}
+
+@fragment
+fn fs_voxel_shadow_cutout(in: ShadowCutoutOut)
+{
 	if (textureSampleLevel(blockTextures, blockSampler, in.uv, in.layer, 0.0).a < 0.5) { discard; }
 }
 
@@ -200,33 +301,23 @@ fn expand(vertex: u32, instance: u32) -> VoxelOut
 		normal[axis] = select(-1.0, 1.0, positive);
 	}
 
-	// Textures run along the world's vertical on side faces; the tangents follow the texture's u and v.
+	// Textures run along the world's vertical on side faces.
 	var uv: vec2f;
-	var tangent = vec3f(0.0);
-	var bitangent = vec3f(0.0);
 	if (isCross)
 	{
 		uv = vec2f(corner.x, -local.y);
-		tangent = select(vec3f(0.7071, 0.0, 0.7071), vec3f(-0.7071, 0.0, 0.7071), face == 7u);
-		bitangent = vec3f(0.0, -1.0, 0.0);
 	}
 	else if (axis == 1u)
 	{
 		uv = local.xz;
-		tangent = vec3f(1.0, 0.0, 0.0);
-		bitangent = vec3f(0.0, 0.0, 1.0);
 	}
 	else if (axis == 0u)
 	{
 		uv = vec2f(local.z, -local.y);
-		tangent = vec3f(0.0, 0.0, 1.0);
-		bitangent = vec3f(0.0, -1.0, 0.0);
 	}
 	else
 	{
 		uv = vec2f(local.x, -local.y);
-		tangent = vec3f(1.0, 0.0, 0.0);
-		bitangent = vec3f(0.0, -1.0, 0.0);
 	}
 
 	var light = vec4f(0.0, 0.0, 0.0, 1.0);
@@ -368,59 +459,153 @@ fn wave_swell(p: vec2f, dx: vec2f, dy: vec2f, t: f32, scale: f32) -> vec3f
 	return vec3f(g * (scale * 0.045), clamp(0.5 + 0.5 * h, 0.0, 1.0));
 }
 
-// The surface at a fragment: its colour, and its normal from the material texture (scrolled waves for animated
-// materials) in the face's tangent frame.
-fn surface_at(in: VoxelOut, n: vec3f) -> Surface
+// Lean surface evaluation for unit-scale opaque/cutout geometry: blockSampler uses Nearest magnification (crisp
+// close-up pixel art) and Linear trilinear minification (smooth distance mips) in a single texture fetch.
+fn surface_opaque(in: VoxelOut, n: vec3f, dist: f32) -> Surface
 {
 	let material = materials[in.layer];
 	var out: Surface;
-	// Keep crisp nearest-neighbour texels up close; blend to 16x anisotropic trilinear when minified at distance
-	// or grazing angles so far-away voxel terraces do not shimmer.
-	let uvGrad = max(length(dpdx(in.uv)), length(dpdy(in.uv)));
-	let farBlend = smoothstep(0.06, 0.14, uvGrad);
-	let albedoNearest = textureSample(blockTextures, blockSampler, in.uv, in.layer);
-	let albedoSmooth = textureSample(blockTextures, smoothSampler, in.uv, in.layer);
-	out.albedo = mix(albedoNearest, albedoSmooth, farBlend);
-	let detailNearest = textureSample(materialTextures, blockSampler, in.uv, in.layer);
-	let detailSmooth = textureSample(materialTextures, smoothSampler, in.uv, in.layer);
-	let useSmoothDetail = material.clear.y > 0.0 && material.clear.z <= 0.0;
-	let detail = mix(detailNearest, detailSmooth, select(farBlend, 1.0, useSmoothDetail));
+	let waves = material.clear.z;
+	out.albedo = textureSample(blockTextures, blockSampler, in.uv, in.layer);
+	let detail = textureSample(materialTextures, blockSampler, in.uv, in.layer);
+	let detailRg = detail.rg;
 	out.roughness = detail.b;
 	out.emission = detail.a;
 	out.height = 0.5;
-	let normalFade = 1.0 - smoothstep(40.0, 140.0, length(in.relative));
-	var tilt = (detail.rg * 2.0 - 1.0) * material.surface.z * normalFade;
-	// Where the world is, for waves (derivatives taken here, where every fragment of the quad runs).
+	let normalFade = 1.0 - smoothstep(40.0, 140.0, dist);
+	var tilt = (detailRg * 2.0 - 1.0) * material.surface.z * normalFade;
 	let world = in.relative + frame.wrapped.xyz;
 	let p = select(vec2f(world.x + world.z, -world.y), world.xz, abs(n.y) >= 0.5);
 	let dx = dpdx(p);
 	let dy = dpdy(p);
-	let waves = material.clear.z;
 	if (waves > 0.0)
 	{
-		// Parallax heightfield displacement along the view ray, then four rotated wave octaves plus procedural swell.
 		let t = frame.time.x;
 		let scale = material.clear.w;
 		let viewDir = normalize(in.relative);
+		let swell = wave_swell(p, dx, dy, t, scale);
+		let a = wave(p, dx, dy, scale, vec2f(t * 0.021, t * 0.013), 0.27, in.layer);
+		let b = wave(p, dx, dy, scale * 0.43, vec2f(-t * 0.017, t * 0.029), 1.01, in.layer);
+		tilt = (a * 0.40 + b * 0.32 + swell.xy * 0.45) * waves;
+		tilt *= mix(0.25, 1.0, smoothstep(0.02, 0.35, abs(dot(viewDir, n))));
+		out.height = swell.z;
+	}
+	out.tilt = tilt;
+	out.normal = n;
+	if (tilt.x != 0.0 || tilt.y != 0.0)
+	{
 		let basis = tangent_basis(in.faceId, in.section);
-		let viewTangent = vec2f(dot(viewDir, basis.tangent), dot(viewDir, basis.bitangent));
-		let viewN = max(abs(dot(viewDir, n)), 0.25);
-		let dispFade = 1.0 - smoothstep(24.0, 96.0, length(in.relative));
-		let stepShift = (viewTangent / viewN) * (0.18 * waves * dispFade);
+		out.normal = normalize(n + basis.tangent * tilt.x + basis.bitangent * tilt.y);
+	}
+	return out;
+}
+
+// Fast coarse-mip surface evaluation for scaled (distant LoD) sections: skips full-res nearest and anisotropic
+// albedo fetches and per-texel normal maps, reading only the coarse mip level (plus broad waves for distant water).
+fn surface_scaled(in: VoxelOut, n: vec3f, cellScale: f32) -> Surface
+{
+	let material = materials[in.layer];
+	var out: Surface;
+	let lodMip = clamp(log2(max(cellScale, 1.0)) + 1.0, 0.0, 4.0);
+	out.albedo = textureSampleLevel(blockTextures, smoothSampler, in.uv, in.layer, lodMip);
+	let detail = textureSampleLevel(materialTextures, blockSampler, in.uv, in.layer, lodMip);
+	out.roughness = detail.b;
+	out.emission = detail.a;
+	out.height = 0.5;
+	var tilt = vec2f(0.0);
+	let waves = material.clear.z;
+	let world = in.relative + frame.wrapped.xyz;
+	let p = select(vec2f(world.x + world.z, -world.y), world.xz, abs(n.y) >= 0.5);
+	let dx = dpdx(p);
+	let dy = dpdy(p);
+	if (waves > 0.0)
+	{
+		let t = frame.time.x;
+		let scale = material.clear.w;
+		let viewDir = normalize(in.relative);
+		let swell = wave_swell(p, dx, dy, t, scale);
+		let a = wave(p, dx, dy, scale, vec2f(t * 0.021, t * 0.013), 0.27, in.layer);
+		let b = wave(p, dx, dy, scale * 0.43, vec2f(-t * 0.017, t * 0.029), 1.01, in.layer);
+		tilt = (a * 0.40 + b * 0.32 + swell.xy * 0.45) * waves;
+		tilt *= mix(0.25, 1.0, smoothstep(0.02, 0.35, abs(dot(viewDir, n))));
+		out.height = swell.z;
+	}
+	out.tilt = tilt;
+	out.normal = n;
+	if (tilt.x != 0.0 || tilt.y != 0.0)
+	{
+		let basis = tangent_basis(in.faceId, in.section);
+		out.normal = normalize(n + basis.tangent * tilt.x + basis.bitangent * tilt.y);
+	}
+	return out;
+}
+
+// Surface evaluation for translucent faces (water with full parallax + multi-octave waves, or glass panes).
+fn surface_translucent(in: VoxelOut, n: vec3f) -> Surface
+{
+	let material = materials[in.layer];
+	var out: Surface;
+	let waves = material.clear.z;
+	let isWaterVolume = waves > 0.0 && any(material.absorption.xyz > vec3f(0.0));
+	let dUdx = dpdx(in.uv);
+	let dUdy = dpdy(in.uv);
+	var detailRg = vec2f(0.5);
+	if (isWaterVolume)
+	{
+		out.albedo = vec4f(1.0);
+		out.roughness = 0.04;
+		out.emission = 0.0;
+	}
+	else
+	{
+		out.albedo = textureSampleGrad(blockTextures, blockSampler, in.uv, in.layer, dUdx, dUdy);
+		let detailSample = textureSampleGrad(materialTextures, smoothSampler, in.uv, in.layer, dUdx, dUdy);
+		detailRg = detailSample.rg;
+		out.roughness = detailSample.b;
+		out.emission = detailSample.a;
+	}
+	out.height = 0.5;
+	let dist = length(in.relative);
+	let normalFade = 1.0 - smoothstep(40.0, 140.0, dist);
+	var tilt = (detailRg * 2.0 - 1.0) * material.surface.z * normalFade;
+	let world = in.relative + frame.wrapped.xyz;
+	let p = select(vec2f(world.x + world.z, -world.y), world.xz, abs(n.y) >= 0.5);
+	let dx = dpdx(p);
+	let dy = dpdy(p);
+	if (waves > 0.0)
+	{
+		let t = frame.time.x;
+		let scale = material.clear.w;
+		let viewDir = normalize(in.relative);
+		let dispFade = 1.0 - smoothstep(16.0, 48.0, dist);
 		var pWave = p;
 		var swell = wave_swell(pWave, dx, dy, t, scale);
-		for (var i = 0; i < 4; i++)
+		if (dispFade > 0.0)
 		{
-			pWave = p - (swell.z - 0.5) * stepShift;
-			swell = wave_swell(pWave, dx, dy, t, scale);
+			let basis = tangent_basis(in.faceId, in.section);
+			let viewTangent = vec2f(dot(viewDir, basis.tangent), dot(viewDir, basis.bitangent));
+			let viewN = max(abs(dot(viewDir, n)), 0.25);
+			let stepShift = (viewTangent / viewN) * (0.18 * waves * dispFade);
+			for (var i = 0; i < 2; i++)
+			{
+				pWave = p - (swell.z - 0.5) * stepShift;
+				swell = wave_swell(pWave, dx, dy, t, scale);
+			}
 		}
 		let a = wave(pWave, dx, dy, scale, vec2f(t * 0.021, t * 0.013), 0.27, in.layer);
 		let b = wave(pWave, dx, dy, scale * 0.43, vec2f(-t * 0.017, t * 0.029), 1.01, in.layer);
-		let c = wave(pWave, dx, dy, scale * 0.17, vec2f(t * 0.043, -t * 0.037), -0.64, in.layer);
-		let d = wave(pWave, dx, dy, scale * 0.07, vec2f(-t * 0.061, -t * 0.053), 1.82, in.layer);
-		tilt = (a * 0.40 + b * 0.32 + c * 0.24 + d * 0.16 + swell.xy * 0.45) * waves;
-		// Seen at a grazing angle, waves hide their own troughs and backs, so they look flatter. Left at full strength
-		// they would scatter flecks of far scenery over the distance.
+		var waveTilt = a * 0.40 + b * 0.32 + swell.xy * 0.45;
+		let cFade = 1.0 - smoothstep(45.0, 80.0, dist);
+		if (cFade > 0.0)
+		{
+			waveTilt += wave(pWave, dx, dy, scale * 0.17, vec2f(t * 0.043, -t * 0.037), -0.64, in.layer) * (0.24 * cFade);
+		}
+		let dFade = 1.0 - smoothstep(28.0, 52.0, dist);
+		if (dFade > 0.0)
+		{
+			waveTilt += wave(pWave, dx, dy, scale * 0.07, vec2f(-t * 0.061, -t * 0.053), 1.82, in.layer) * (0.16 * dFade);
+		}
+		tilt = waveTilt * waves;
 		tilt *= mix(0.25, 1.0, smoothstep(0.02, 0.35, abs(dot(viewDir, n))));
 		out.height = swell.z;
 	}
@@ -452,33 +637,29 @@ fn diffuse_light(in: VoxelOut, n: vec3f, occlusion: f32) -> vec3f
 
 // The sun's direct light reaching a point (its shadow, and none where the sky cannot be seen).
 // Snapped to the 16x16 block-texture texel grid so every fragment in a texture pixel shares one shadow sample.
-fn sun_reach(in: VoxelOut, n: vec3f) -> f32
+fn sun_reach(in: VoxelOut, n: vec3f, dist: f32) -> f32
 {
 	let facing = dot(n, frame.sunDirection.xyz);
 	if (facing <= 0.0) { return 0.0; }
 	let texelUv = (floor(in.uv * 16.0) + 0.5) / 16.0;
 	let uvDelta = texelUv - in.uv;
 	// Fade texel snapping out with distance so minified faces do not jump discontinuously across texels.
-	let snapWeight = 1.0 - smoothstep(16.0, 48.0, length(in.relative));
+	let snapWeight = 1.0 - smoothstep(16.0, 48.0, dist);
 	var snappedRelative = in.relative;
 	if (snapWeight > 0.0)
 	{
 		let basis = tangent_basis(in.faceId, in.section);
 		snappedRelative += (basis.tangent * uvDelta.x + basis.bitangent * uvDelta.y) * snapWeight;
 	}
-	return sun_visibility(snappedRelative, normalize(in.normal)) * smoothstep(0.05, 0.45, in.light.w);
+	return sun_visibility(snappedRelative, in.normal) * smoothstep(0.05, 0.45, in.light.w);
 }
 
-@fragment
-fn fs_voxel_opaque(in: VoxelOut) -> SceneSurface
+fn shade_voxel_opaque(in: VoxelOut, s: Surface, dist: f32, viewDir: vec3f) -> SceneSurface
 {
-	let s = surface_at(in, normalize(in.normal));
-	// Cut-out faces (leaves) drop their clear texels; opaque textures are solid, so this never removes anything else.
-	if (s.albedo.a < 0.5) { discard; }
 	let material = materials[in.layer];
 	let metalness = material.surface.x;
 	let n = s.normal;
-	let v = -normalize(in.relative);
+	let v = -viewDir;
 	let nv = max(dot(n, v), 1e-4);
 	let occlusion = 0.2 + 0.8 * in.ambient * in.ambient;
 	let albedo = s.albedo.rgb;
@@ -487,12 +668,13 @@ fn fs_voxel_opaque(in: VoxelOut) -> SceneSurface
 	let roughness = clamp(s.roughness, 0.03, 1.0);
 
 	let sun = frame.sunDirection.xyz;
-	let reach = sun_reach(in, n);
+	let reach = sun_reach(in, n, dist);
 	var colour = vec3f(0.0);
 	if (reach > 0.0)
 	{
 		let nl = max(dot(n, sun), 0.0);
-		colour += frame.sunColour.rgb * reach * (diffuseColour * nl * mix(0.55, 1.0, in.ambient) + ggx_specular(n, v, sun, roughness, f0));
+		colour += frame.sunColour.rgb * reach * (diffuseColour * nl * mix(0.55, 1.0, in.ambient)
+			+ ggx_specular(n, v, sun, roughness, f0));
 	}
 	colour += diffuseColour * diffuse_light(in, n, occlusion);
 	// The sky reflected, fading out on rough surfaces (screen-space reflections replace it where they find something).
@@ -500,14 +682,104 @@ fn fs_voxel_opaque(in: VoxelOut) -> SceneSurface
 	let envFresnel = fresnel_schlick_rough(nv, f0, roughness);
 	let gloss = (1.0 - roughness) * (1.0 - roughness);
 	let reflectance = envFresnel * gloss * occlusion;
-	colour += sky_colour(reflect(-v, n)) * skyLight * reflectance;
+	let r = reflect(viewDir, n);
+	colour += mix(frame.skyHorizon.rgb, frame.skyZenith.rgb, sqrt(clamp(r.y, 0.0, 1.0))) * skyLight * reflectance;
 	colour += albedo * s.emission * material.surface.w;
 
+	let fogT = fog_transmittance(in.relative);
 	var out: SceneSurface;
-	out.colour = vec4f(apply_fog(colour, in.relative), 1.0);
+	out.colour = vec4f(mix(sky_colour(viewDir), colour, fogT), 1.0);
 	out.surface = vec4f(encode_normal(n), roughness, luminance(reflectance));
 	out.motion = vec4f(motion_vector(in.current, in.previous), in.light.w, 0.0);
 	return out;
+}
+
+// Unit-scale solid opaque faces: no discard, enabling full hardware early-Z rejection on front-to-back terrain draws.
+@fragment
+fn fs_voxel_opaque(in: VoxelOut) -> SceneSurface
+{
+	let dist = length(in.relative);
+	let viewDir = in.relative / max(dist, 1e-6);
+	let s = surface_opaque(in, in.normal, dist);
+	return shade_voxel_opaque(in, s, dist, viewDir);
+}
+
+// Lean shading for scaled (distant LoD) terrain: skips point lights, skips GGX on matte terrain, uses a fast sky
+// gradient for environment reflection instead of a second full sky_colour + twilight_glow evaluation.
+fn shade_voxel_scaled(in: VoxelOut, s: Surface, lodFactor: f32) -> SceneSurface
+{
+	let material = materials[in.layer];
+	let isWater = material.clear.z > 0.0;
+	let terrainLod = select(lodFactor, 0.0, isWater);
+	let metalness = material.surface.x;
+	let n = s.normal;
+	let shadeN = normalize(mix(n, normalize(n * 0.5 + vec3f(0.0, 0.85, 0.0)), terrainLod * 0.72));
+	let ambient = mix(in.ambient, 0.9, terrainLod);
+	let viewDir = normalize(in.relative);
+	let v = -viewDir;
+	let nv = max(dot(n, v), 1e-4);
+	let occlusion = 0.2 + 0.8 * ambient * ambient;
+	let albedo = s.albedo.rgb;
+	let diffuseColour = albedo * (1.0 - metalness);
+	let f0 = mix(vec3f(material.surface.y), albedo, metalness);
+	let roughness = clamp(s.roughness, 0.03, 1.0);
+
+	let sun = frame.sunDirection.xyz;
+	var colour = vec3f(0.0);
+	let nl = dot(shadeN, sun);
+	if (nl > 0.0)
+	{
+		let reach = sun_visibility(in.relative, in.normal) * smoothstep(0.05, 0.45, in.light.w);
+		if (reach > 0.0)
+		{
+			var spec = vec3f(0.0);
+			if (isWater) { spec = ggx_specular(n, v, sun, roughness, f0); }
+			colour += frame.sunColour.rgb * reach * (diffuseColour * nl * mix(0.55, 1.0, ambient) + spec);
+		}
+	}
+	let skyLight = sky_light_factor(in.light.w);
+	let hemisphere = mix(0.45, 1.0, shadeN.y * 0.5 + 0.5);
+	let sky = frame.ambient.rgb * hemisphere * occlusion * skyLight;
+	let block = in.light.rgb;
+	let blockLight = block * block * frame.lighting.x * mix(0.5, 1.0, in.ambient);
+	colour += diffuseColour * (sky + blockLight);
+
+	let envFresnel = fresnel_schlick_rough(nv, f0, roughness);
+	let gloss = (1.0 - roughness) * (1.0 - roughness);
+	let reflectance = envFresnel * gloss * occlusion;
+	let r = reflect(viewDir, n);
+	var envSky = mix(frame.skyHorizon.rgb, frame.skyZenith.rgb, sqrt(clamp(r.y, 0.0, 1.0)));
+	if (isWater) { envSky = sky_colour(r); }
+	colour += envSky * skyLight * reflectance;
+	colour += albedo * s.emission * material.surface.w;
+
+	let fogT = fog_transmittance(in.relative);
+	var out: SceneSurface;
+	out.colour = vec4f(mix(sky_colour(viewDir), colour, fogT), 1.0);
+	out.surface = vec4f(encode_normal(n), roughness, luminance(reflectance));
+	out.motion = vec4f(motion_vector(in.current, in.previous), in.light.w, 0.0);
+	return out;
+}
+
+// Scaled (coarse LoD) solid opaque faces: single coarse mip fetch, no discard, full hardware early-Z.
+@fragment
+fn fs_voxel_scaled(in: VoxelOut) -> SceneSurface
+{
+	let cellScale = length(sections[in.section].model[0].xyz);
+	let lodFactor = smoothstep(1.0, 4.0, cellScale);
+	let s = surface_scaled(in, in.normal, cellScale);
+	return shade_voxel_scaled(in, s, lodFactor);
+}
+
+// Cut-out faces (leaves, cross plants): drops clear texels after solid terrain has populated the depth buffer.
+@fragment
+fn fs_voxel_cutout(in: VoxelOut) -> SceneSurface
+{
+	let dist = length(in.relative);
+	let viewDir = in.relative / max(dist, 1e-6);
+	let s = surface_opaque(in, in.normal, dist);
+	if (s.albedo.a < 0.5) { discard; }
+	return shade_voxel_opaque(in, s, dist, viewDir);
 }
 
 // Translucent faces (water, glass): the opaque scene behind is refracted through the surface and tinted (thin panes by
@@ -519,15 +791,16 @@ fn fs_voxel_opaque(in: VoxelOut) -> SceneSurface
 fn fs_voxel_translucent(in: VoxelOut) -> @location(0) vec4f
 {
 	let material = materials[in.layer];
-	var geometric = normalize(in.normal);
-	let view = normalize(in.relative);
+	var geometric = in.normal;
+	let distance = length(in.relative);
+	let view = in.relative / max(distance, 1e-6);
 	// Seen from behind (from under water), the surface faces the other way. A body's far side only shows from inside it:
 	// from outside, its near side accounts for all of it.
 	let behind = dot(geometric, view) > 0.0;
 	let volume = any(material.absorption.xyz > vec3f(0.0));
 	if (behind && volume && frame.wrapped.w < 0.5) { discard; }
 	if (behind) { geometric = -geometric; }
-	var s = surface_at(in, geometric);
+	var s = surface_translucent(in, geometric);
 	let n = s.normal;
 	let v = -view;
 	let nv = max(dot(n, v), 1e-4);
@@ -539,8 +812,7 @@ fn fs_voxel_translucent(in: VoxelOut) -> @location(0) vec4f
 
 	// Where the surface and the scene behind it are on screen.
 	let uv = in.position.xy * frame.screen.zw;
-	let surfaceW = (frame.viewProjection * vec4f(in.relative, 1.0)).w;
-	let distance = length(in.relative);
+	let surfaceW = 1.0 / max(in.position.w, 1e-7);
 	let straight = scene_colour(uv);
 	let behindW = scene_distance(uv);
 	// The depth of the body behind the surface, along the view (bounded where it looks out at the sky).
@@ -567,12 +839,16 @@ fn fs_voxel_translucent(in: VoxelOut) -> @location(0) vec4f
 			}
 		}
 	}
-	let refracted = select(straight, scene_colour(refractedUv), material.clear.y > 0.0);
+	var refracted = straight;
+	if (material.clear.y > 0.0 && any(refractedUv != uv))
+	{
+		refracted = scene_colour(refractedUv);
+	}
 	var bodyDepth = min(distance * max(refractedW / surfaceW - 1.0, 0.0), 64.0);
 	if (behind) { bodyDepth = depth; }
 
 	let sun = frame.sunDirection.xyz;
-	let reach = sun_reach(in, n);
+	let reach = select(0.0, sun_visibility(in.relative, geometric) * smoothstep(0.05, 0.45, in.light.w), dot(n, sun) > 0.0);
 	let lightOnSurface = frame.ambient.rgb * skyLight + frame.sunColour.rgb * reach * max(dot(geometric, sun), 0.0)
 		+ in.light.rgb * in.light.rgb * frame.lighting.x;
 
@@ -601,9 +877,15 @@ fn fs_voxel_translucent(in: VoxelOut) -> @location(0) vec4f
 	let foamAmount = material.absorption.w * (1.0 - smoothstep(0.0, 0.6, waveDepth)) * smoothstep(0.1, 0.5, s.tilt.x * 0.5 + 0.5 + (1.0 - smoothstep(0.0, 0.25, waveDepth)));
 	body = mix(body, lightOnSurface * 0.85, clamp(foamAmount, 0.0, 1.0));
 
-	// Reflection: the scene where a ray finds it on screen, else the sky (dimmed where the sky cannot be seen).
+	// Reflection: the scene where a ray finds it on screen, else the sky (and clouds on water), dimmed by sky light.
 	let r = reflect(view, n);
-	var reflection = sky_colour(r) * skyLight;
+	var skyRefl = sky_colour(r);
+	if (volume && !behind)
+	{
+		let clouds = cloud_reflection(in.relative, r);
+		skyRefl = skyRefl * (1.0 - clouds.a) + clouds.rgb;
+	}
+	var reflection = skyRefl * skyLight;
 	if (frame.lighting.z > 0.5 && !behind)
 	{
 		// Water mirrors far islands too; other translucent surfaces (glass) only what is near.
@@ -620,11 +902,12 @@ fn fs_voxel_translucent(in: VoxelOut) -> @location(0) vec4f
 	colour += s.albedo.rgb * s.emission * material.surface.w;
 	// The shore: the surface fades into what is behind it where the body is very shallow.
 	let edge = select(smoothstep(0.0, 0.12, waveDepth), 1.0, behind || !volume);
-	colour = max(apply_fog(mix(straight, colour, edge), in.relative), vec3f(0.0));
+	let fogT = fog_transmittance(in.relative);
+	colour = max(mix(sky_colour(view), mix(straight, colour, edge), fogT), vec3f(0.0));
 
 	// The share of the scene behind that shows through unrefracted (blended with the target), and the rest written
 	// out, so a target holding exactly the copied scene ends up as `colour`.
 	let through = (1.0 - edge) + edge * (1.0 - reflectAmount) * (1.0 - cover) * clamp(luminance(transmittance), 0.0, 1.0)
-		* fog_transmittance(in.relative);
+		* fogT;
 	return vec4f(colour - straight * through, through);
 }

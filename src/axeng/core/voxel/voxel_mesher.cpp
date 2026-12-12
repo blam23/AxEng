@@ -136,7 +136,8 @@ namespace ax::voxel
 						const auto layer{ static_cast<std::uint64_t>(self.layers[static_cast<std::size_t>(faceIndex)]) };
 						const auto translucent{ static_cast<std::uint64_t>(self.opaque || self.cutout ? 0 : 1) };
 						const auto sway{ static_cast<std::uint64_t>(self.sway) };
-						key = 1 | ambient << 1 | layer << 9 | translucent << 25 | sway << 26;
+						const auto cutout{ static_cast<std::uint64_t>(self.cutout ? 1 : 0) };
+						key = 1 | ambient << 1 | layer << 9 | translucent << 25 | sway << 26 | cutout << 28;
 						any = true;
 						if (light)
 						{
@@ -195,7 +196,7 @@ namespace ax::voxel
 						p[v] = b;
 						const auto quad{ VoxelQuad::pack(p[0], p[1], p[2], width, height, face,
 							static_cast<std::uint8_t>((key >> 1) & 255), static_cast<std::uint16_t>((key >> 9) & 0xFFFF),
-							static_cast<VoxelSway>((key >> 26) & 3)) };
+							static_cast<VoxelSway>((key >> 26) & 3), false, ((key >> 28) & 1) != 0) };
 						const bool isTranslucent{ ((key >> 25) & 1) != 0 };
 						(isTranslucent ? out.translucent : out.opaque).push_back(quad);
 						if (light)
@@ -226,7 +227,7 @@ namespace ax::voxel
 						for (int side{}; side < 2; ++side)
 						{
 							const auto quad{ VoxelQuad::pack(x, y, z, 1, 1, plane == 0 ? Face::CrossA : Face::CrossB, 255, layer, self.sway,
-								side == 1) };
+								side == 1, self.cutout) };
 							(translucent ? out.translucent : out.opaque).push_back(quad);
 							if (light)
 								(translucent ? out.translucentLight : out.opaqueLight).push_back({ static_cast<std::uint32_t>(lightKey),

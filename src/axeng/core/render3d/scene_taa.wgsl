@@ -83,11 +83,9 @@ fn fs_taa(in: TaaOut) -> @location(0) vec4f
 	let centre = textureLoad(current, texel, 0).rgb;
 	if (taa.history < 0.5) { return vec4f(centre, 1.0); }
 
-	// The neighbourhood's colour statistics, and the nearest surface's motion (reverse depth: the largest).
+	// The neighbourhood's colour statistics (3x3), and the nearest surface's motion (5-tap X pattern, reverse depth).
 	var m1 = vec3f(0.0);
 	var m2 = vec3f(0.0);
-	var nearest = -1.0;
-	var nearestTexel = texel;
 	for (var y = -1; y <= 1; y++)
 	{
 		for (var x = -1; x <= 1; x++)
@@ -96,14 +94,22 @@ fn fs_taa(in: TaaOut) -> @location(0) vec4f
 			let c = to_ycocg(compress(textureLoad(current, t, 0).rgb));
 			m1 += c;
 			m2 += c * c;
-			let d = textureLoad(depth, t, 0);
-			if (d > nearest)
-			{
-				nearest = d;
-				nearestTexel = t;
-			}
 		}
 	}
+	var nearest = textureLoad(depth, texel, 0);
+	var nearestTexel = texel;
+	let t0 = clamp(texel + vec2i(-1, -1), vec2i(0), limit);
+	let t1 = clamp(texel + vec2i(1, -1), vec2i(0), limit);
+	let t2 = clamp(texel + vec2i(-1, 1), vec2i(0), limit);
+	let t3 = clamp(texel + vec2i(1, 1), vec2i(0), limit);
+	let d0 = textureLoad(depth, t0, 0);
+	if (d0 > nearest) { nearest = d0; nearestTexel = t0; }
+	let d1 = textureLoad(depth, t1, 0);
+	if (d1 > nearest) { nearest = d1; nearestTexel = t1; }
+	let d2 = textureLoad(depth, t2, 0);
+	if (d2 > nearest) { nearest = d2; nearestTexel = t2; }
+	let d3 = textureLoad(depth, t3, 0);
+	if (d3 > nearest) { nearest = d3; nearestTexel = t3; }
 	let mean = m1 / 9.0;
 	let sigma = sqrt(max(m2 / 9.0 - mean * mean, vec3f(0.0)));
 	let velocity = textureLoad(motion, nearestTexel, 0).xy;

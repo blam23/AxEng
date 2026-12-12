@@ -149,11 +149,13 @@ fn shadow_slot(p: vec3f, slot: u32, taps: u32) -> f32
 	return shadow_filter(uv, slot, depth);
 }
 
-// Tileable 2D value noise for clouds, periodic in `period` cells so the 4096-block cloud domain wraps seamlessly.
+// Tileable 2D value noise for clouds, periodic in `period` cells (power of two) so the 4096-block domain wraps seamlessly.
 fn cloud_hash2(cell: vec2i, period: i32) -> f32
 {
-	let w = ((cell % period) + period) % period;
-	var h = u32(w.x) * 374761393u + u32(w.y) * 668265263u + u32(period) * 1442695041u;
+	let mask = u32(period - 1);
+	let wx = bitcast<u32>(cell.x) & mask;
+	let wy = bitcast<u32>(cell.y) & mask;
+	var h = wx * 374761393u + wy * 668265263u + u32(period) * 1442695041u;
 	h = (h ^ (h >> 13u)) * 1274126177u;
 	return f32((h ^ (h >> 16u)) & 0xFFFFu) / 65535.0;
 }
@@ -187,17 +189,17 @@ fn cloud_base_density(cloudXZ: vec2f) -> f32
 	return shaped;
 }
 
-// Fast C0-continuous 2x2x2 tileable 3D Worley billow noise (1 at puff centres, 0 at ridges), periodic in `periodXZ`.
+// Fast C0-continuous 2x2x2 tileable 3D Worley billow noise (1 at puff centres, 0 at ridges), periodic in `periodXZ` (power of two).
 fn cloud_hash3(cell: vec3i, periodXZ: i32) -> vec3f
 {
-	let wx = ((cell.x % periodXZ) + periodXZ) % periodXZ;
-	let wz = ((cell.z % periodXZ) + periodXZ) % periodXZ;
-	let wy = cell.y & 255;
-	var h = u32(wx) * 374761393u + u32(wy) * 668265263u + u32(wz) * 2147483647u + u32(periodXZ) * 1442695041u;
+	let mask = u32(periodXZ - 1);
+	let wx = bitcast<u32>(cell.x) & mask;
+	let wz = bitcast<u32>(cell.z) & mask;
+	let wy = bitcast<u32>(cell.y) & 255u;
+	var h = wx * 374761393u + wy * 668265263u + wz * 2147483647u + u32(periodXZ) * 1442695041u;
 	h = (h ^ (h >> 13u)) * 1274126177u;
-	let h2 = (h ^ (h >> 16u)) * 2246822519u;
-	let h3 = (h2 ^ (h2 >> 13u)) * 3266489917u;
-	return vec3f(f32(h & 0xFFFFu), f32(h2 & 0xFFFFu), f32(h3 & 0xFFFFu)) / 65535.0;
+	h = h ^ (h >> 16u);
+	return vec3f(f32(h & 1023u), f32((h >> 10u) & 1023u), f32((h >> 20u) & 1023u)) * (1.0 / 1023.0);
 }
 
 fn cloud_worley3(p: vec3f, periodXZ: i32) -> f32
@@ -221,16 +223,14 @@ fn cloud_worley3(p: vec3f, periodXZ: i32) -> f32
 	return clamp(1.0 - sqrt(minD2) * 1.18, 0.0, 1.0);
 }
 
-// 3D volumetric cloud density at wrapped cloud-space XZ and normalised height hNorm in [0, 1].
-// `detailed` adds fine edge erosion for the primary raymarch (skipped during sun self-shadow marches for speed).
-fn cloud_density_3d_ex(cloudXZ: vec2f, hNorm: f32, detailed: bool) -> f32
+// 3D volumetric cloud density from a precomputed 2D base density `base` (e.g. from cloudShadowMap) and normalised
+// height hNorm in [0, 1]. `detailWeight` (0..1) scales fine edge erosion.
+fn cloud_density_from_base(base: f32, cloudXZ: vec2f, hNorm: f32, detailWeight: f32) -> f32
 {
-	if (hNorm <= 0.0 || hNorm >= 1.0) { return 0.0; }
-	let base = cloud_base_density(cloudXZ);
-	if (base <= 0.001) { return 0.0; }
+	if (hNorm <= 0.0 || hNorm >= 1.0 || base <= 0.001) { return 0.0; }
 	// Flat cumulus bottom, towering domed turrets where base density is thicker.
 	let bottomFade = smoothstep(0.0, 0.14, hNorm);
-	let topHeight = mix(0.38, 1.0, pow(base, 0.7));
+	let topHeight = mix(0.38, 1.0, sqrt(base));
 	let topFade = 1.0 - smoothstep(topHeight * 0.55, topHeight, hNorm);
 	let shape = base * bottomFade * topFade;
 	if (shape <= 0.001) { return 0.0; }
@@ -242,18 +242,30 @@ fn cloud_density_3d_ex(cloudXZ: vec2f, hNorm: f32, detailed: bool) -> f32
 	var eroded = shape - (1.0 - wLarge) * 0.46 * (1.0 - shape * 0.45);
 	if (eroded <= 0.0) { return 0.0; }
 
-	if (detailed)
+	if (detailWeight > 0.01)
 	{
 		// Fine 3D cauliflower detail (period 128 -> 32 blocks/cell, 4096/32 = 128).
 		let wFine = cloud_worley3(vec3f(cloudXZ.x * (1.0 / 32.0) + 3.1, yCoord * 2.0 + 1.7, cloudXZ.y * (1.0 / 32.0) + 5.9), 128);
-		let fineErode = mix(0.28, 0.14, smoothstep(0.0, 0.35, hNorm));
+		let fineErode = mix(0.28, 0.14, smoothstep(0.0, 0.35, hNorm)) * detailWeight;
 		eroded -= (1.0 - wFine) * fineErode;
 		if (eroded <= 0.0) { return 0.0; }
 	}
 
-	// Sharpen the cloud boundary so puffs read as crisp 3D volumes rather than soft smudges.
-	let crisp = clamp(eroded * 2.4, 0.0, 1.0);
+	// Slightly softer boundary ramp at long range so distant clouds upscale smoothly instead of stepping across texels.
+	let crisp = clamp(eroded * mix(1.75, 2.4, detailWeight), 0.0, 1.0);
 	return crisp * frame.cloudParams.y;
+}
+
+fn cloud_density_3d_weighted(cloudXZ: vec2f, hNorm: f32, detailWeight: f32) -> f32
+{
+	if (hNorm <= 0.0 || hNorm >= 1.0) { return 0.0; }
+	let base = cloud_base_density(cloudXZ);
+	return cloud_density_from_base(base, cloudXZ, hNorm, detailWeight);
+}
+
+fn cloud_density_3d_ex(cloudXZ: vec2f, hNorm: f32, detailed: bool) -> f32
+{
+	return cloud_density_3d_weighted(cloudXZ, hNorm, select(0.0, 1.0, detailed));
 }
 
 fn cloud_density_3d(cloudXZ: vec2f, hNorm: f32) -> f32
@@ -293,6 +305,106 @@ fn cloud_shadow(relative: vec3f) -> f32
 	return mix(1.0, shadowed, shadowStrength * belowFactor);
 }
 
+// Dual-lobe Henyey-Greenstein phase function: bright forward silver-lining around the sun plus soft back-scatter.
+fn cloud_phase(cosTheta: f32) -> f32
+{
+	let g1 = 0.78;
+	let g2 = -0.25;
+	let p1 = (1.0 - g1 * g1) / (4.0 * pi * pow(max(1.0 + g1 * g1 - 2.0 * g1 * cosTheta, 1e-4), 1.5));
+	let p2 = (1.0 - g2 * g2) / (4.0 * pi * pow(max(1.0 + g2 * g2 - 2.0 * g2 * cosTheta, 1e-4), 1.5));
+	return mix(p2, p1, 0.68);
+}
+
+// Lightweight cloud reflection along a reflected ray (premultiplied rgb, alpha), sampling the cloud density map at
+// three heights through the cloud slab so reflective surfaces mirror the sky's clouds with 3D parallax and lighting.
+fn cloud_reflection(origin: vec3f, rayDir: vec3f) -> vec4f
+{
+	let coverage = frame.cloudParams.x;
+	let baseY = frame.cloudParams.z;
+	let thickness = frame.cloudParams.w;
+	if (coverage <= 0.001 || thickness <= 0.5 || rayDir.y <= 0.01) { return vec4f(0.0); }
+	let topY = baseY + thickness;
+	if (origin.y >= topY) { return vec4f(0.0); }
+
+	let sunDir = frame.sunDirection.xyz;
+	let phaseVal = cloud_phase(dot(rayDir, sunDir));
+	let darkness = frame.cloudStyle.y;
+	let sunLift = smoothstep(-0.14, 0.03, sunDir.y);
+	let directLight = frame.sunColour.rgb * (1.55 - darkness * 0.55);
+	let ambientTop = (frame.skyZenith.rgb * 0.45 + frame.skyHorizon.rgb * 0.42 + frame.ambient.rgb * 0.45) * (1.0 - darkness * 0.58);
+	let ambientBottom = (frame.skyZenith.rgb * 0.16 + frame.groundColour.rgb * 0.14 + frame.ambient.rgb * 0.28) * (1.0 - darkness * 0.72);
+	let lightningGlow = frame.weather.w;
+	let lightningOrigin = frame.lightningPos.xyz;
+	let mapSpan = cloud_shadow_cell * cloud_shadow_texels;
+	let mapOrigin = cloud_shadow_origin();
+	let curveA = dot(rayDir.xz, rayDir.xz) * 0.0000045;
+	let densityScale = max(frame.cloudParams.y, 0.01);
+	let twilight = twilight_glow(rayDir) * (0.5 - darkness * 0.4);
+
+	const heights = array<f32, 2>(0.22, 0.65);
+	const sliceWeights = array<f32, 2>(0.50, 0.50);
+
+	var transmittance = 1.0;
+	var scattered = vec3f(0.0);
+	var midDist = 0.0;
+
+	for (var i = 0; i < 2; i++)
+	{
+		let h = heights[i];
+		let rise = baseY + thickness * h - origin.y;
+		if (rise <= 0.0) { continue; }
+		let t = 2.0 * rise / (rayDir.y + sqrt(rayDir.y * rayDir.y + 4.0 * curveA * rise));
+		if (i == 0 || midDist == 0.0) { midDist = t; }
+		let p = origin + rayDir * t;
+		let noiseXZ = p.xz + frame.cloudStyle.zw;
+		let mapUv = (noiseXZ - mapOrigin) / mapSpan + 0.5;
+		if (any(mapUv <= vec2f(0.01)) || any(mapUv >= vec2f(0.99))) { continue; }
+
+		let rawD = textureSampleLevel(cloudShadowMap, cloudShadowSampler, mapUv, 0.0).r;
+		if (rawD <= 0.002) { continue; }
+		let base = clamp(rawD / densityScale, 0.0, 1.0);
+		let topHeight = mix(0.38, 1.0, sqrt(base));
+		let topFade = 1.0 - smoothstep(topHeight * 0.55, topHeight, h);
+		let d = max(base * topFade - 0.12, 0.0) * 1.55 * densityScale;
+		if (d <= 0.002) { continue; }
+
+		// Self-shadowing towards the sun from a single offset lookup in the cloud density map.
+		let sunShift = sunDir.xz * (thickness * (1.0 - h) * 0.45 / max(sunDir.y, 0.25));
+		let sunUv = clamp((noiseXZ + sunShift - mapOrigin) / mapSpan + 0.5, vec2f(0.0), vec2f(1.0));
+		let sunD = textureSampleLevel(cloudShadowMap, cloudShadowSampler, sunUv, 0.0).r;
+		let optical = (sunD * 0.75 + rawD * 0.25) * thickness * 0.055;
+		let direct = exp(-optical) * (0.55 + phaseVal * 2.6);
+		let scatter2 = exp(-optical * 0.28) * 0.32 * (0.7 + phaseVal * 0.7);
+		let scatter3 = exp(-optical * 0.07) * 0.10;
+		let powder = 1.0 - 0.55 * exp(-optical * 2.2);
+		let sunEnergy = (direct + scatter2 + scatter3) * mix(0.65, 1.0, powder);
+
+		let skyAo = exp(-rawD * 0.85 * (1.0 - h)) * mix(0.45, 1.0, smoothstep(0.0, 0.75, h));
+		let ambient = mix(ambientBottom, ambientTop, smoothstep(0.0, 0.85, h)) * mix(0.45, 1.0, skyAo)
+			+ twilight * mix(0.5, 1.0, skyAo);
+		var sampleLight = directLight * sunEnergy * sunLift + ambient;
+		if (lightningGlow > 0.001)
+		{
+			let toStrike = p - lightningOrigin;
+			let glow = lightningGlow * 32.0 / (1.0 + dot(toStrike, toStrike) * 0.000045);
+			sampleLight += vec3f(0.55, 0.72, 1.0) * glow;
+		}
+
+		let stepLen = (thickness * sliceWeights[i]) / max(rayDir.y, 0.12);
+		let stepTrans = exp(-d * 0.11 * min(stepLen, 160.0));
+		scattered += transmittance * sampleLight * (1.0 - stepTrans);
+		transmittance *= stepTrans;
+		if (transmittance < 0.02) { break; }
+	}
+
+	let alpha = 1.0 - transmittance;
+	if (alpha <= 0.001) { return vec4f(0.0); }
+	let horizonFade = 1.0 - smoothstep(1800.0, 2900.0, midDist);
+	let fogT = fog_transmittance(rayDir * midDist);
+	let fogged = mix(sky_colour(rayDir) * alpha, scattered, mix(0.35, 1.0, fogT));
+	return vec4f(fogged * horizonFade, alpha * horizonFade);
+}
+
 // How much of the sun reaches a camera-relative point with this surface normal (1 lit, 0 shadowed), from the cascaded
 // shadow maps and the cloud deck overhead.
 fn sun_visibility(relative: vec3f, normal: vec3f) -> f32
@@ -307,9 +419,8 @@ fn sun_visibility(relative: vec3f, normal: vec3f) -> f32
 	let texel = frame.shadowTexels[cascade];
 	// Pushed out along the normal by a texel or two, so surfaces do not shadow themselves.
 	let p = relative + normal * (texel * 1.5);
-	// Surfaces (those with a normal) get a finer filter nearer, where the texels are small; the light shafts' march, which
-	// is dithered and soft anyway, a single comparison.
-	let taps = select(select(9u, 4u, cascade < 2u), 1u, all(normal == vec3f(0.0)));
+	// Near cascade gets a 4-tap tent filter (smoothed further by TAA); mid/far cascades and light shafts use 1-tap hardware PCF.
+	let taps = select(4u, 1u, all(normal == vec3f(0.0)) || cascade > 0u);
 	var lit = shadow_slot(p, cascade, taps);
 	let blend = frame.shadowTexels.w;
 	if (blend < 1.0) { lit = mix(shadow_slot(p, cascade + 3u, taps), lit, blend); }
@@ -349,7 +460,7 @@ fn sky_colour(direction: vec3f) -> vec3f
 	var colour: vec3f;
 	if (up >= 0.0)
 	{
-		colour = mix(horizon, frame.skyZenith.rgb, pow(clamp(up, 0.0, 1.0), 0.45));
+		colour = mix(horizon, frame.skyZenith.rgb, sqrt(clamp(up, 0.0, 1.0)));
 	}
 	else
 	{
@@ -357,7 +468,13 @@ fn sky_colour(direction: vec3f) -> vec3f
 	}
 	// A glow round the sun.
 	let towardsSun = max(dot(direction, frame.sunDirection.xyz), 0.0);
-	colour += frame.sunColour.rgb * (pow(towardsSun, 64.0) * 0.08 + pow(towardsSun, 8.0) * 0.03);
+	let s2 = towardsSun * towardsSun;
+	let s4 = s2 * s2;
+	let s8 = s4 * s4;
+	let s16 = s8 * s8;
+	let s32 = s16 * s16;
+	let s64 = s32 * s32;
+	colour += frame.sunColour.rgb * (s64 * 0.08 + s8 * 0.03);
 	colour += twilight_glow(direction);
 	return colour;
 }
@@ -389,12 +506,16 @@ fn apply_fog(colour: vec3f, relative: vec3f) -> vec3f
 // Schlick's Fresnel, and its rough-surface form for light from the whole environment.
 fn fresnel_schlick(cosine: f32, f0: vec3f) -> vec3f
 {
-	return f0 + (1.0 - f0) * pow(1.0 - clamp(cosine, 0.0, 1.0), 5.0);
+	let t = 1.0 - clamp(cosine, 0.0, 1.0);
+	let t2 = t * t;
+	return f0 + (1.0 - f0) * (t2 * t2 * t);
 }
 
 fn fresnel_schlick_rough(cosine: f32, f0: vec3f, roughness: f32) -> vec3f
 {
-	return f0 + (max(vec3f(1.0 - roughness), f0) - f0) * pow(1.0 - clamp(cosine, 0.0, 1.0), 5.0);
+	let t = 1.0 - clamp(cosine, 0.0, 1.0);
+	let t2 = t * t;
+	return f0 + (max(vec3f(1.0 - roughness), f0) - f0) * (t2 * t2 * t);
 }
 
 // Cook-Torrance specular (GGX distribution, Smith-Schlick visibility) for one light, times n.l, scaled by pi to match

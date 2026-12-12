@@ -80,15 +80,13 @@ fn fs_downsample(in: BloomOut) -> @location(0) vec4f
 	return vec4f(downsample(in.uv, false), 1.0);
 }
 
-// A 3x3 tent over the smaller level, added (by blending) into the larger one.
+// A 3x3 tent over the smaller level implemented with 4 hardware bilinear taps at half-texel offsets, added into the
+// larger level by blending.
 @fragment
 fn fs_upsample(in: BloomOut) -> @location(0) vec4f
 {
-	let t = 1.0 / vec2f(textureDimensions(source));
-	var sum = tap(in.uv) * 4.0;
-	sum += (tap(in.uv + t * vec2f(-1.0, 0.0)) + tap(in.uv + t * vec2f(1.0, 0.0)) + tap(in.uv + t * vec2f(0.0, -1.0))
-		+ tap(in.uv + t * vec2f(0.0, 1.0))) * 2.0;
-	sum += tap(in.uv + t * vec2f(-1.0, -1.0)) + tap(in.uv + t * vec2f(1.0, -1.0)) + tap(in.uv + t * vec2f(-1.0, 1.0))
-		+ tap(in.uv + t * vec2f(1.0, 1.0));
-	return vec4f(sum / 16.0, 1.0);
+	let h = 0.5 / vec2f(textureDimensions(source));
+	let sum = tap(in.uv + vec2f(-h.x, -h.y)) + tap(in.uv + vec2f(h.x, -h.y))
+		+ tap(in.uv + vec2f(-h.x, h.y)) + tap(in.uv + vec2f(h.x, h.y));
+	return vec4f(sum * 0.25, 1.0);
 }

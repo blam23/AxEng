@@ -6,8 +6,10 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <cstring>
 
 namespace
@@ -26,21 +28,6 @@ namespace
 	{
 		return { reinterpret_cast<const char*>(data), size };
 	}
-
-	// struct Section in voxel_section.wgsl.
-	struct SectionGpu
-	{
-		glm::mat4 model;
-		glm::mat4 previousModel;
-		glm::vec4 boundsMin;
-		glm::vec4 boundsMax;
-		std::uint32_t quadOffset;
-		std::uint32_t opaque;
-		std::uint32_t translucent;
-		std::uint32_t flags;
-		std::uint32_t faceStart[8];
-	};
-	static_assert(sizeof(SectionGpu) == 208);
 
 	// struct Material in voxel_render.wgsl.
 	struct MaterialGpu
@@ -67,15 +54,14 @@ namespace
 		std::uint32_t firstVertex;
 		std::uint32_t firstInstance;
 	};
-	// The culling's lists: the opaque pass's, then each cascade's.
-	constexpr std::uint32_t s_lists{ 1 + ax::SceneRenderer::shadow_cascades };
+	// The culling's lists: solid opaque, cutout opaque, 3 solid shadow cascades, then 3 cutout shadow cascades.
+	constexpr std::uint32_t s_lists{ 2 + ax::SceneRenderer::shadow_cascades * 2 };
 	constexpr std::uint32_t s_batch_quads{ 64 };
 
 	constexpr std::uint64_t s_initial_pool_quads{ 1u << 18 };	// 2 MiB
 	constexpr std::uint64_t s_cascade_stride{ 256 };	// uniform dynamic offsets are 256-byte aligned
 	constexpr std::uint64_t s_quad_bytes{ sizeof(ax::voxel::VoxelQuad) };
 	constexpr std::uint64_t s_counter_bytes{ 16 };
-	constexpr std::uint64_t s_mesh_key_bit{ 1ull << 63 };
 
 	// True when the box (in local coordinates) is certainly outside the view: all eight corners beyond one clip plane.
 	bool outside_view(const glm::mat4& localToClip, const glm::vec3& lo, const glm::vec3& hi)
@@ -251,6 +237,16 @@ namespace ax
 			desc.label = "VoxelsOpaqueBatched";
 			desc.vertex.entryPoint = "vs_voxel_batched";
 			m_opaqueBatchedPipeline = m_device.CreateRenderPipeline(&desc);
+			fragmentState.entryPoint = "fs_voxel_scaled";
+			desc.label = "VoxelsScaledBatched";
+			m_scaledBatchedPipeline = m_device.CreateRenderPipeline(&desc);
+			fragmentState.entryPoint = "fs_voxel_cutout";
+			desc.label = "VoxelsCutout";
+			desc.vertex.entryPoint = "vs_voxel";
+			m_cutoutPipeline = m_device.CreateRenderPipeline(&desc);
+			desc.label = "VoxelsCutoutBatched";
+			desc.vertex.entryPoint = "vs_voxel_batched";
+			m_cutoutBatchedPipeline = m_device.CreateRenderPipeline(&desc);
 		}
 		{
 			const std::array<wgpu::BindGroupLayout, 3> layouts{ scene.frame_layout(), m_layout, scene.scene_inputs_layout() };
@@ -327,9 +323,15 @@ namespace ax
 			desc.multisample.count = 1;
 			desc.fragment = &fragmentState;
 			m_shadowPipeline = m_device.CreateRenderPipeline(&desc);
+			fragmentState.entryPoint = "fs_voxel_shadow_cutout";
 			desc.label = "VoxelsShadowBatched";
 			desc.vertex.entryPoint = "vs_voxel_shadow_batched";
 			m_shadowBatchedPipeline = m_device.CreateRenderPipeline(&desc);
+			// Solid shadow casters have no alpha cutouts: omitting the fragment stage and extra interpolators unlocks double-speed Z-only rasterisation.
+			desc.label = "VoxelsShadowSolidBatched";
+			desc.vertex.entryPoint = "vs_voxel_shadow_solid_batched";
+			desc.fragment = nullptr;
+			m_shadowSolidBatchedPipeline = m_device.CreateRenderPipeline(&desc);
 		}
 
 		// GPU culling (compute and indirect draws: core WebGPU).
@@ -378,7 +380,9 @@ namespace ax
 				readDesc.usage = wgpu::BufferUsage::MapRead | wgpu::BufferUsage::CopyDst;
 				readback.buffer = gpu::create_buffer(m_device, readDesc, "Voxels");
 			}
-			m_gpuCullingAvailable = m_cullPipeline != nullptr && m_opaqueBatchedPipeline != nullptr && m_shadowBatchedPipeline != nullptr;
+			m_gpuCullingAvailable = m_cullPipeline != nullptr && m_opaqueBatchedPipeline != nullptr
+				&& m_scaledBatchedPipeline != nullptr && m_cutoutBatchedPipeline != nullptr
+				&& m_shadowSolidBatchedPipeline != nullptr && m_shadowBatchedPipeline != nullptr;
 		}
 
 		wgpu::SamplerDescriptor samplerDesc{};
@@ -391,7 +395,7 @@ namespace ax
 		m_sampler = m_device.CreateSampler(&samplerDesc);
 		samplerDesc.label = "VoxelsSmooth";
 		samplerDesc.magFilter = wgpu::FilterMode::Linear;
-		samplerDesc.maxAnisotropy = 16;
+		samplerDesc.maxAnisotropy = 1;
 		m_linearSampler = m_device.CreateSampler(&samplerDesc);
 
 		// A plain white layer and default materials until they are set.
@@ -550,9 +554,12 @@ namespace ax
 			if (count > 0) m_queue.WriteBuffer(buffer, at * s_quad_bytes, data, count * s_quad_bytes);
 		} };
 		const bool lit{ mesh.opaqueLight.size() == mesh.opaque.size() && mesh.translucentLight.size() == mesh.translucent.size() && mesh.lit() };
-		// The opaque quads go up grouped by face (the six faces, then the crossed plants), so culling can skip the faces
-		// looking away from the view or the sun a section at a time.
-		const auto group{ [](const voxel::VoxelQuad& quad) { return std::min<std::uint32_t>(static_cast<std::uint32_t>(quad.face()), 6); } };
+		// The opaque quads go up grouped by face (the six solid faces, then cutout/crossed quads in group 6), so culling
+		// can skip back faces and draw solid terrain with hardware early-Z before alpha-tested cutouts.
+		const auto group{ [](const voxel::VoxelQuad& quad)
+		{
+			return quad.cutout() || quad.face() >= voxel::Face::CrossA ? 6u : static_cast<std::uint32_t>(quad.face());
+		} };
 		std::array<std::uint32_t, 8> faceStart{};
 		for (const auto& quad : mesh.opaque) ++faceStart[group(quad) + 1];
 		for (std::size_t index{ 1 }; index < faceStart.size(); ++index) faceStart[index] += faceStart[index - 1];
@@ -574,20 +581,53 @@ namespace ax
 			write(m_lightPool, offset, groupedLight.data(), groupedLight.size());
 			write(m_lightPool, offset + mesh.opaque.size(), mesh.translucentLight.data(), mesh.translucentLight.size());
 		}
-		const auto id{ m_nextId++ };
-		m_meshes.emplace(id, Mesh{ .offset = offset, .opaque = static_cast<std::uint32_t>(mesh.opaque.size()),
-			.translucent = static_cast<std::uint32_t>(mesh.translucent.size()), .lit = lit, .faceStart = faceStart });
+		std::uint32_t slot{};
+		if (!m_freeSlots.empty())
+		{
+			slot = m_freeSlots.back();
+			m_freeSlots.pop_back();
+		}
+		else
+		{
+			slot = static_cast<std::uint32_t>(m_meshes.size());
+			m_meshes.emplace_back();
+		}
+		const std::uint32_t gen{ (m_nextGeneration++ % 4095u) + 1u };
+		const auto id{ static_cast<VoxelMeshId>((gen << 20) | (slot & 0xFFFFFu)) };
+		m_meshes[slot] = Mesh{ .id = id, .offset = offset, .opaque = static_cast<std::uint32_t>(mesh.opaque.size()),
+			.translucent = static_cast<std::uint32_t>(mesh.translucent.size()), .lit = lit, .faceStart = faceStart };
+		++m_meshCount;
 		return id;
+	}
+
+	VoxelRenderer::Mesh* VoxelRenderer::mesh_of(VoxelMeshId id) noexcept
+	{
+		if (id == invalid_voxel_mesh) return nullptr;
+		const auto slot{ static_cast<std::uint32_t>(id) & 0xFFFFFu };
+		if (slot >= m_meshes.size()) return nullptr;
+		auto& mesh{ m_meshes[slot] };
+		return mesh.id == id ? &mesh : nullptr;
+	}
+
+	const VoxelRenderer::Mesh* VoxelRenderer::mesh_of(VoxelMeshId id) const noexcept
+	{
+		if (id == invalid_voxel_mesh) return nullptr;
+		const auto slot{ static_cast<std::uint32_t>(id) & 0xFFFFFu };
+		if (slot >= m_meshes.size()) return nullptr;
+		const auto& mesh{ m_meshes[slot] };
+		return mesh.id == id ? &mesh : nullptr;
 	}
 
 	void VoxelRenderer::release(VoxelMeshId id)
 	{
-		const auto found{ m_meshes.find(id) };
-		if (found == m_meshes.end()) return;
-		const auto quads{ static_cast<std::uint64_t>(found->second.opaque) + found->second.translucent };
-		free_range(found->second.offset, quads);
+		auto* mesh{ mesh_of(id) };
+		if (mesh == nullptr) return;
+		const auto quads{ static_cast<std::uint64_t>(mesh->opaque) + mesh->translucent };
+		free_range(mesh->offset, quads);
 		m_poolUsed -= quads;
-		m_meshes.erase(found);
+		mesh->id = invalid_voxel_mesh;
+		m_freeSlots.push_back(static_cast<std::uint32_t>(id) & 0xFFFFFu);
+		--m_meshCount;
 	}
 
 	void VoxelRenderer::draw(VoxelMeshId id, const glm::dmat4& localToWorld, const glm::vec3& boundsMin, const glm::vec3& boundsMax,
@@ -626,19 +666,40 @@ namespace ax
 
 	void VoxelRenderer::end_frame()
 	{
-		// Where each motion key was drawn, for next frame's motion vectors.
-		std::size_t capacity{ 64 };
-		while (capacity < m_draws.size() * 2) capacity *= 2;
-		if (m_previous.size() < capacity || m_previous.size() > capacity * 4)
+		// Where each motion key (or unkeyed mesh) was drawn, for next frame's motion vectors.
+		std::size_t keyedCount{};
+		for (const auto& draw : m_draws)
+			if (draw.motionKey != 0) ++keyedCount;
+		if (keyedCount > 0)
 		{
-			m_previous.assign(capacity, PreviousEntry{});
-			m_previousStamp = 0;
+			std::size_t capacity{ 64 };
+			while (capacity < keyedCount * 2) capacity *= 2;
+			if (m_previous.size() < capacity || m_previous.size() > capacity * 4)
+			{
+				m_previous.assign(capacity, PreviousEntry{});
+				m_previousStamp = 0;
+			}
 		}
 		++m_previousStamp;
-		const auto mask{ m_previous.size() - 1 };
+		const auto mask{ m_previous.empty() ? 0u : m_previous.size() - 1 };
 		for (const auto& draw : m_draws)
 		{
-			const auto key{ draw.motionKey != 0 ? draw.motionKey : (s_mesh_key_bit | draw.mesh) };
+			if (draw.motionKey == 0)
+			{
+				if (auto* mesh{ mesh_of(draw.mesh) }; mesh != nullptr)
+				{
+					if (mesh->previousStamp != m_previousStamp)
+					{
+						mesh->previousStamp = m_previousStamp;
+						mesh->previousSingle = true;
+						mesh->previousWorld = draw.localToWorld;
+					}
+					else
+						mesh->previousSingle = false;
+				}
+				continue;
+			}
+			const auto key{ draw.motionKey };
 			auto at{ static_cast<std::size_t>((key * 0x9E3779B97F4A7C15ull) >> 32) & mask };
 			while (m_previous[at].stamp == m_previousStamp && m_previous[at].key != key) at = (at + 1) & mask;
 			auto& entry{ m_previous[at] };
@@ -649,9 +710,6 @@ namespace ax
 				entry.single = true;
 				entry.world = draw.localToWorld;
 			}
-			// A mesh drawn twice (without keys of its own) has no single motion.
-			else if (draw.motionKey == 0)
-				entry.single = false;
 		}
 		m_draws.clear();
 	}
@@ -790,105 +848,136 @@ namespace ax
 		}
 
 		// Every draw becomes a section, nearest first (so opaque draws go front to back, and translucent ones, taken in
-		// reverse, back to front).
-		const auto cameraTranslation{ glm::translate(glm::dmat4{ 1.0 }, -frame.camera.position) };
-		const auto previousTranslation{ glm::translate(glm::dmat4{ 1.0 }, -frame.previousCameraPosition) };
-		// Most draws (the terrain's chunks) only move: their camera-relative transform is just a translation.
+		// reverse, back to front). Since all transforms are affine, making them camera-relative only subtracts the camera
+		// position from column 3 (no 4x4 double matrix multiply needed).
 		const auto translation_only{ [](const glm::dmat4& world)
 		{
 			return world[0] == glm::dvec4{ 1.0, 0.0, 0.0, 0.0 } && world[1] == glm::dvec4{ 0.0, 1.0, 0.0, 0.0 }
 				&& world[2] == glm::dvec4{ 0.0, 0.0, 1.0, 0.0 };
 		} };
-		const auto relative_to{ [&translation_only](const glm::dmat4& world, const glm::dvec3& camera, const glm::dmat4& cameraTranslation) -> glm::mat4
+		const auto relative_to{ [](const glm::dmat4& world, const glm::dvec3& camera) -> glm::mat4
 		{
-			if (!translation_only(world))
-				return glm::mat4{ cameraTranslation * world };
-			glm::mat4 out{ 1.0f };
+			glm::mat4 out{ world };
 			out[3] = glm::vec4{ glm::vec3{ glm::dvec3{ world[3] } - camera }, 1.0f };
 			return out;
 		} };
-		struct Ordered
 		{
-			float distance;
-			std::size_t draw;
-			const Mesh* mesh;
-		};
-		ZoneNamedN(orderZone, "VoxelRenderer::order", true);
-		std::vector<Ordered> order{};
-		order.reserve(m_draws.size());
-		for (std::size_t index{}; index < m_draws.size(); ++index)
-		{
-			const auto& draw{ m_draws[index] };
-			const auto found{ m_meshes.find(draw.mesh) };
-			if (found == m_meshes.end()) continue;
-			const glm::dvec3 middle{ glm::dvec3{ (draw.boundsMin + draw.boundsMax) * 0.5f } };
-			const auto centre{ (translation_only(draw.localToWorld) ? middle + glm::dvec3{ draw.localToWorld[3] }
-				: glm::dvec3{ draw.localToWorld * glm::dvec4{ middle, 1.0 } }) - frame.camera.position };
-			order.push_back({ static_cast<float>(glm::dot(centre, centre)), index, &found->second });
-		}
-		std::sort(order.begin(), order.end(), [](const Ordered& a, const Ordered& b) { return a.distance != b.distance ? a.distance < b.distance : a.draw < b.draw; });
+			ZoneScopedN("VoxelRenderer::order");
+			m_order.clear();
+			m_order.reserve(m_draws.size());
+			for (std::uint32_t index{}; index < static_cast<std::uint32_t>(m_draws.size()); ++index)
+			{
+				const auto& draw{ m_draws[index] };
+				if (draw.mesh == invalid_voxel_mesh) continue;
+				const auto slot{ static_cast<std::uint32_t>(draw.mesh) & 0xFFFFFu };
+				if (slot >= m_meshes.size() || m_meshes[slot].id != draw.mesh) continue;
+				const glm::dvec3 middle{ glm::dvec3{ (draw.boundsMin + draw.boundsMax) * 0.5f } };
+				const auto centre{ (translation_only(draw.localToWorld) ? middle + glm::dvec3{ draw.localToWorld[3] }
+					: glm::dvec3{ draw.localToWorld * glm::dvec4{ middle, 1.0 } }) - frame.camera.position };
+				m_order.push_back({ static_cast<float>(glm::dot(centre, centre)), index, slot });
+			}
+			// O(N) 2-pass 10-bit radix sort on the top 20 bits of non-negative IEEE-754 float distance (preserves draw
+			// order for ties and matches distance ordering to <0.05% precision).
+			const auto count{ m_order.size() };
+			if (count > 1)
+			{
+				m_orderScratch.resize(count);
+				constexpr std::size_t radix{ 1024 };
+				std::array<std::uint32_t, radix> counts{};
+				for (const auto& e : m_order)
+					++counts[(std::bit_cast<std::uint32_t>(e.distance) >> 11) & (radix - 1)];
+				std::uint32_t sum{};
+				for (auto& c : counts) { const auto v{ c }; c = sum; sum += v; }
+				for (const auto& e : m_order)
+					m_orderScratch[counts[(std::bit_cast<std::uint32_t>(e.distance) >> 11) & (radix - 1)]++] = e;
 
-		ZoneNamedN(sectionZone, "VoxelRenderer::sections", true);
-		std::vector<SectionGpu> sections{};
-		sections.reserve(order.size());
-		std::uint32_t culled{};
-		std::uint64_t quads{};
-		for (const auto& entry : order)
-		{
-			const auto& draw{ m_draws[entry.draw] };
-			const auto& mesh{ *entry.mesh };
-			const glm::mat4 model{ relative_to(draw.localToWorld, frame.camera.position, cameraTranslation) };
-			// Last frame's transform: this key's, if it was drawn (once) last frame, else this frame's.
-			auto previousWorld{ draw.localToWorld };
-			const auto key{ draw.motionKey != 0 ? draw.motionKey : (s_mesh_key_bit | draw.mesh) };
-			if (const auto* found{ previous_of(key) }; found != nullptr && found->single) previousWorld = found->world;
-			const glm::mat4 previousModel{ relative_to(previousWorld, frame.previousCameraPosition, previousTranslation) };
-			const auto section{ static_cast<std::uint32_t>(sections.size()) };
-			sections.push_back({ .model = model, .previousModel = previousModel, .boundsMin = { draw.boundsMin, 0.0f },
-				.boundsMax = { draw.boundsMax, 0.0f }, .quadOffset = static_cast<std::uint32_t>(mesh.offset), .opaque = mesh.opaque,
-				.translucent = mesh.translucent, .flags = (mesh.lit ? 1u : 0u) | (draw.sway ? 0u : 2u) });
-			std::copy(mesh.faceStart.begin(), mesh.faceStart.end(), sections.back().faceStart);
-			// The GPU path culls the opaque quads; translucent ones are culled here either way (they are drawn a section at
-			// a time, back to front).
-			if (v.gpu)
-			{
-				if (mesh.translucent > 0 && !outside_view(frame.viewProjection * model, draw.boundsMin, draw.boundsMax))
-					v.visible.push_back({ .section = section, .opaque = mesh.opaque, .translucent = mesh.translucent });
-				continue;
-			}
-			if (mesh.opaque > 0)
-				v.casters.push_back({ .section = section, .opaque = mesh.opaque, .model = model, .boundsMin = draw.boundsMin, .boundsMax = draw.boundsMax });
-			if (outside_view(frame.viewProjection * model, draw.boundsMin, draw.boundsMax))
-			{
-				++culled;
-				continue;
-			}
-			v.visible.push_back({ .section = section, .opaque = mesh.opaque, .translucent = mesh.translucent });
-			quads += mesh.opaque + mesh.translucent;
-		}
-		v.sectionCount = static_cast<std::uint32_t>(sections.size());
-		// The statistics are the main view's (the GPU's counts come back later).
-		if (frame.view == 0)
-		{
-			m_stats.meshes = static_cast<std::uint32_t>(m_meshes.size());
-			m_stats.submitted = static_cast<std::uint32_t>(m_draws.size());
-			m_stats.poolQuads = m_poolUsed;
-			m_stats.poolCapacity = m_poolCapacity;
-			if (!v.gpu)
-			{
-				m_stats.drawn = static_cast<std::uint32_t>(v.visible.size());
-				m_stats.culled = culled;
-				m_stats.quadsDrawn = quads;
+				counts.fill(0);
+				for (const auto& e : m_orderScratch)
+					++counts[(std::bit_cast<std::uint32_t>(e.distance) >> 21) & (radix - 1)];
+				sum = 0;
+				for (auto& c : counts) { const auto v{ c }; c = sum; sum += v; }
+				for (const auto& e : m_orderScratch)
+					m_order[counts[(std::bit_cast<std::uint32_t>(e.distance) >> 21) & (radix - 1)]++] = e;
 			}
 		}
-		if (sections.empty())
+
+		{
+			ZoneScopedN("VoxelRenderer::sections");
+			m_sections.resize(m_order.size());
+			std::uint32_t culled{};
+			std::uint64_t quads{};
+			for (std::uint32_t section{}; section < static_cast<std::uint32_t>(m_order.size()); ++section)
+			{
+				const auto& entry{ m_order[section] };
+				const auto& draw{ m_draws[entry.draw] };
+				const auto& mesh{ m_meshes[entry.slot] };
+				const glm::mat4 model{ relative_to(draw.localToWorld, frame.camera.position) };
+				// Last frame's transform: this key's, if it was drawn (once) last frame, else this frame's.
+				const glm::dmat4* previousWorld{ &draw.localToWorld };
+				if (draw.motionKey == 0)
+				{
+					if (mesh.previousStamp == m_previousStamp && mesh.previousSingle)
+						previousWorld = &mesh.previousWorld;
+				}
+				else if (const auto* found{ previous_of(draw.motionKey) }; found != nullptr && found->single)
+					previousWorld = &found->world;
+				glm::mat4 previousModel{ model };
+				if (previousWorld == &draw.localToWorld)
+					previousModel[3] = glm::vec4{ glm::vec3{ glm::dvec3{ draw.localToWorld[3] } - frame.previousCameraPosition }, 1.0f };
+				else
+					previousModel = relative_to(*previousWorld, frame.previousCameraPosition);
+				auto& dst{ m_sections[section] };
+				dst.model = model;
+				dst.previousModel = previousModel;
+				dst.boundsMin = { draw.boundsMin, 0.0f };
+				dst.boundsMax = { draw.boundsMax, 0.0f };
+				dst.quadOffset = static_cast<std::uint32_t>(mesh.offset);
+				dst.opaque = mesh.opaque;
+				dst.translucent = mesh.translucent;
+				dst.flags = (mesh.lit ? 1u : 0u) | (draw.sway ? 0u : 2u);
+				std::memcpy(dst.faceStart, mesh.faceStart.data(), sizeof(dst.faceStart));
+				// The GPU path culls the opaque quads; translucent ones are culled here either way (they are drawn a section at
+				// a time, back to front).
+				if (v.gpu)
+				{
+					if (mesh.translucent > 0 && !outside_view(frame.viewProjection * model, draw.boundsMin, draw.boundsMax))
+						v.visible.push_back({ .section = section, .opaque = mesh.opaque, .translucent = mesh.translucent });
+					continue;
+				}
+				if (mesh.opaque > 0)
+					v.casters.push_back({ .section = section, .opaque = mesh.opaque, .model = model, .boundsMin = draw.boundsMin, .boundsMax = draw.boundsMax });
+				if (outside_view(frame.viewProjection * model, draw.boundsMin, draw.boundsMax))
+				{
+					++culled;
+					continue;
+				}
+				v.visible.push_back({ .section = section, .opaque = mesh.opaque, .translucent = mesh.translucent });
+				quads += mesh.opaque + mesh.translucent;
+			}
+			v.sectionCount = static_cast<std::uint32_t>(m_sections.size());
+			// The statistics are the main view's (the GPU's counts come back later).
+			if (frame.view == 0)
+			{
+				m_stats.meshes = m_meshCount;
+				m_stats.submitted = static_cast<std::uint32_t>(m_draws.size());
+				m_stats.poolQuads = m_poolUsed;
+				m_stats.poolCapacity = m_poolCapacity;
+				if (!v.gpu)
+				{
+					m_stats.drawn = static_cast<std::uint32_t>(v.visible.size());
+					m_stats.culled = culled;
+					m_stats.quadsDrawn = quads;
+				}
+			}
+		}
+		if (m_sections.empty())
 		{
 			timed(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count(), frame.view);
 			return;
 		}
-		if (sections.size() > v.sectionCapacity)
+		if (m_sections.size() > v.sectionCapacity)
 		{
-			while (v.sectionCapacity < sections.size()) v.sectionCapacity *= 2;
+			while (v.sectionCapacity < m_sections.size()) v.sectionCapacity *= 2;
 			wgpu::BufferDescriptor desc{};
 			desc.label = "VoxelSections";
 			desc.size = v.sectionCapacity * sizeof(SectionGpu);
@@ -897,13 +986,13 @@ namespace ax
 			rebuild_group(v);
 		}
 		if (v.sections == nullptr) return;
-		m_queue.WriteBuffer(v.sections, 0, sections.data(), sections.size() * sizeof(SectionGpu));
+		m_queue.WriteBuffer(v.sections, 0, m_sections.data(), m_sections.size() * sizeof(SectionGpu));
 
 		if (v.gpu)
 		{
 			std::uint64_t batches{};
 			// A section's quads come in up to four runs (the face groups that are seen), each ending in a partial batch.
-			for (const auto& section : sections)
+			for (const auto& section : m_sections)
 				if (section.opaque > 0) batches += (section.opaque + s_batch_quads - 1) / s_batch_quads + 3;
 			ensure_batches(v, std::max<std::uint64_t>(batches, 1));
 			if (v.cullParams == nullptr)
@@ -981,8 +1070,13 @@ namespace ax
 		pass.SetBindGroup(2, v.cascadeGroup, 1, &offset);
 		if (v.gpu)
 		{
-			pass.SetPipeline(m_shadowBatchedPipeline);
-			pass.DrawIndirect(v.draws, (1 + cascade.index) * sizeof(DrawArgsGpu));
+			pass.SetPipeline(m_shadowSolidBatchedPipeline);
+			pass.DrawIndirect(v.draws, (2 + cascade.index) * sizeof(DrawArgsGpu));
+			if (cascade.index < 2)
+			{
+				pass.SetPipeline(m_shadowBatchedPipeline);
+				pass.DrawIndirect(v.draws, (5 + cascade.index) * sizeof(DrawArgsGpu));
+			}
 		}
 		else
 			for (const auto& caster : v.casters)
@@ -1002,16 +1096,24 @@ namespace ax
 		pass.SetPipeline(m_opaquePipeline);
 		pass.SetBindGroup(0, frame.frameGroup);
 		pass.SetBindGroup(1, v.group);
-		// Front to back (the sections' order), so early depth rejects hidden faces.
+		// Front to back (the sections' order), so early depth rejects hidden faces; solid terrain first (no discard,
+		// full hardware early-Z), then alpha-tested cutouts.
 		if (v.gpu)
 		{
 			pass.SetPipeline(m_opaqueBatchedPipeline);
 			pass.DrawIndirect(v.draws, 0);
+			pass.SetPipeline(m_scaledBatchedPipeline);
+			pass.DrawIndirect(v.draws, 7 * sizeof(DrawArgsGpu));
+			pass.SetPipeline(m_cutoutBatchedPipeline);
+			pass.DrawIndirect(v.draws, sizeof(DrawArgsGpu));
 		}
 		else
+		{
+			pass.SetPipeline(m_cutoutPipeline);
 			for (const auto& visible : v.visible)
 				if (visible.opaque > 0)
 					pass.Draw(visible.opaque * 6, 1, 0, visible.section);
+		}
 		timed(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count(), frame.view);
 	}
 

@@ -119,12 +119,37 @@ namespace ax
 	private:
 		struct Mesh
 		{
+			VoxelMeshId id{ invalid_voxel_mesh };
 			std::uint64_t offset{};	// in quads
 			std::uint32_t opaque{}, translucent{};
 			bool lit{};
 			// Where each group of opaque quads starts (the faces in order, then the crossed plants; [7] is the count).
 			std::array<std::uint32_t, 8> faceStart{};
+			// Last frame's transform for draws without an explicit motion key.
+			std::uint32_t previousStamp{};
+			bool previousSingle{ true };
+			glm::dmat4 previousWorld{};
 		};
+		struct Ordered
+		{
+			float distance;
+			std::uint32_t draw;
+			std::uint32_t slot;
+		};
+		// struct Section in voxel_section.wgsl.
+		struct SectionGpu
+		{
+			glm::mat4 model;
+			glm::mat4 previousModel;
+			glm::vec4 boundsMin;
+			glm::vec4 boundsMax;
+			std::uint32_t quadOffset;
+			std::uint32_t opaque;
+			std::uint32_t translucent;
+			std::uint32_t flags;
+			std::uint32_t faceStart[8];
+		};
+		static_assert(sizeof(SectionGpu) == 208);
 		struct Draw
 		{
 			VoxelMeshId mesh;
@@ -189,9 +214,9 @@ namespace ax
 		wgpu::Device m_device{};
 		wgpu::Queue m_queue{};
 		wgpu::BindGroupLayout m_layout{};
-		wgpu::RenderPipeline m_opaquePipeline{}, m_translucentPipeline{}, m_shadowPipeline{};
+		wgpu::RenderPipeline m_opaquePipeline{}, m_cutoutPipeline{}, m_translucentPipeline{}, m_shadowPipeline{};
 		// The GPU-culled draws' (vertices from the batch lists).
-		wgpu::RenderPipeline m_opaqueBatchedPipeline{}, m_shadowBatchedPipeline{};
+		wgpu::RenderPipeline m_opaqueBatchedPipeline{}, m_scaledBatchedPipeline{}, m_cutoutBatchedPipeline{}, m_shadowSolidBatchedPipeline{}, m_shadowBatchedPipeline{};
 		wgpu::BindGroupLayout m_cascadeLayout{};
 		wgpu::Sampler m_sampler{}, m_linearSampler{};
 		gpu::TrackedTexture m_textures{}, m_materialTextures{};
@@ -211,14 +236,19 @@ namespace ax
 		std::map<std::uint64_t, std::uint64_t> m_free{};	// offset -> length, in quads
 		std::map<std::uint32_t, View> m_views{};
 
-		std::map<VoxelMeshId, Mesh> m_meshes{};
-		VoxelMeshId m_nextId{ 1 };
+		// Flat slot table indexed by (id & 0xFFFFFFFF) - 1, validated against the upper 32-bit generation.
+		std::vector<Mesh> m_meshes{};
+		std::vector<std::uint32_t> m_freeSlots{};
+		std::uint32_t m_meshCount{};
+		std::uint32_t m_nextGeneration{ 1 };
+		Mesh* mesh_of(VoxelMeshId id) noexcept;
+		const Mesh* mesh_of(VoxelMeshId id) const noexcept;
 		// This frame's draws, for every view; cleared at the end of the frame.
 		std::vector<Draw> m_draws{};
-		// Last frame's transforms by motion key (bit 63 set for a mesh's own key); null where a mesh was drawn more than
-		// once, so its motion is unknown.
-		// Where each motion key was drawn last frame: an open-addressed table that is reused (a stamp says which entries are
-		// this frame's), as every draw goes in and out of it every frame.
+		// Reusable per-frame scratch buffers for prepare().
+		std::vector<Ordered> m_order{}, m_orderScratch{};
+		std::vector<SectionGpu> m_sections{};
+		// Last frame's transforms by explicit motion key (draws without a key store theirs directly on Mesh).
 		struct PreviousEntry
 		{
 			std::uint64_t key{};

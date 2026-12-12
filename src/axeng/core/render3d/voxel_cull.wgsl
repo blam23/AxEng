@@ -31,8 +31,9 @@ const batch_quads = 64u;
 
 @group(1) @binding(0) var<storage, read> cullSections: array<Section>;
 @group(1) @binding(1) var<uniform> cull: Cull;
-// The opaque pass's draw, then each cascade's.
-@group(1) @binding(2) var<storage, read_write> draws: array<DrawArgs, 4>;
+// Draw lists: 0 unit-scale solid opaque, 1 cutout opaque, 2..4 solid shadow cascades, 5..6 cutout shadow cascades 0..1,
+// 7 scaled (coarse LoD) solid opaque.
+@group(1) @binding(2) var<storage, read_write> draws: array<DrawArgs, 8>;
 // Each list's batches (section, first quad, end of its run of quads), one list after another, `stride` apart.
 @group(1) @binding(3) var<storage, read_write> lists: array<vec4u>;
 @group(1) @binding(4) var<storage, read_write> counters: Counters;
@@ -162,8 +163,16 @@ fn cs_cull(@builtin(global_invocation_id) id: vec3u)
 		if (s.opaque > 0u)
 		{
 			// The camera is at the origin; where it is in the section's space says which faces it can see.
+			// Unit-scale solid groups (0..5) go to list 0; scaled (coarse LoD) solid groups go to list 7; cutouts to list 1.
 			let local = -(inverse_linear(s.model) * s.model[3].xyz);
-			append(0u, i, s, faces_seen_from(local, lo, hi));
+			let scaled = dot(s.model[0].xyz, s.model[0].xyz) > 2.25;
+			append(select(0u, 7u, scaled), i, s, faces_seen_from(local, lo, hi) & 63u);
+			let cutoutStart = s.faceStart[6u];
+			let cutoutEnd = s.faceStart[7u];
+			if (cutoutEnd > cutoutStart)
+			{
+				append_run(1u, i, cutoutStart, cutoutEnd);
+			}
 		}
 	}
 	else
@@ -171,16 +180,30 @@ fn cs_cull(@builtin(global_invocation_id) id: vec3u)
 		atomicAdd(&counters.culled, 1u);
 	}
 	if (s.opaque == 0u || frame.shadowSplits.w <= 0.0) { return; }
+	let cutoutStart = s.faceStart[6u];
+	let cutoutEnd = s.faceStart[7u];
 	for (var c = 0u; c < 3u; c++)
 	{
 		let newer = !outside(frame.shadowMatrices[c] * s.model, lo, hi);
 		let older = !outside(frame.shadowMatrices[c + 3u] * s.model, lo, hi);
 		if (newer || older)
 		{
-			var mask = 64u;
+			var mask = 0u;
 			if (newer) { mask |= faces_towards_sun(frame.shadowMatrices[c], s.model); }
 			if (older) { mask |= faces_towards_sun(frame.shadowMatrices[c + 3u], s.model); }
-			append(1u + c, i, s, mask);
+			if (c == 2u)
+			{
+				// Far cascade texels are coarse enough that sub-block leaf holes vanish: render cutouts depth-only.
+				append(2u + c, i, s, mask);
+			}
+			else
+			{
+				append(2u + c, i, s, mask & 63u);
+				if (cutoutEnd > cutoutStart)
+				{
+					append_run(5u + c, i, cutoutStart, cutoutEnd);
+				}
+			}
 		}
 	}
 }

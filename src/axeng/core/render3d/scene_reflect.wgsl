@@ -29,18 +29,18 @@ fn fs_reflect(in: ReflectOut) -> @location(0) vec4f
 	let weight = surface.w;
 	let roughness = surface.z;
 	let cutoff = frame.lighting.w;
-	if (weight < 0.01 || roughness >= cutoff) { return vec4f(0.0); }
+	if (weight < 0.01 || roughness >= cutoff) { discard; return vec4f(0.0); }
 	let uv = in.position.xy * frame.screen.zw;
 	let position = scene_position(uv);
 	let n = decode_normal(surface.xy);
 	let view = normalize(position);
-	if (dot(n, -view) <= 0.0) { return vec4f(0.0); }
+	if (dot(n, -view) <= 0.0) { discard; return vec4f(0.0); }
 	let direction = reflect(view, n);
 	// Very smooth surfaces (far water, ice) reflect far scenery as well.
 	var hit: vec4f;
 	if (roughness < 0.12) { hit = trace_reflection_far(position + n * 0.02, direction); }
 	else { hit = trace_reflection(position + n * 0.02, direction); }
-	if (hit.a <= 0.0) { return vec4f(0.0); }
+	if (hit.a <= 0.0) { discard; return vec4f(0.0); }
 	// What the surface's shader already reflected: the sky, dimmed by its sky light.
 	let sky = sky_colour(direction) * sky_light_factor(textureLoad(motionTexture, texel, 0).z);
 	let sharpness = 1.0 - smoothstep(cutoff * 0.5, cutoff, roughness);

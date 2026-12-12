@@ -41,14 +41,14 @@ fn bin_of(colour: vec3f) -> u32
 	return u32(t * 254.0 + 1.0);
 }
 
-// Every other pixel in each direction (a quarter of them) is plenty for an average.
+// Every fourth pixel in each direction (one sixteenth of them) is plenty for an average.
 @compute @workgroup_size(16, 16)
 fn cs_histogram(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_index) local: u32)
 {
 	atomicStore(&localBins[local], 0u);
 	workgroupBarrier();
 	let size = textureDimensions(frameColour);
-	let texel = id.xy * 2u;
+	let texel = id.xy * 4u;
 	if (all(texel < size))
 	{
 		let c = textureLoad(frameColour, texel, 0).rgb;

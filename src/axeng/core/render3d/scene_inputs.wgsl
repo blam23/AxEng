@@ -58,36 +58,41 @@ fn trace_reflection_ex(origin: vec3f, direction: vec3f, maxLength: f32, maxSteps
 	}
 	if (rayLength <= 0.05) { return vec4f(0.0); }
 	let endClip = frame.viewProjection * vec4f(origin + direction * rayLength, 1.0);
-	let a = vec3f(startClip.xy / startClip.w * vec2f(0.5, -0.5) + 0.5, 1.0 / startClip.w);
-	let b = vec3f(endClip.xy / endClip.w * vec2f(0.5, -0.5) + 0.5, 1.0 / endClip.w);
-	// Enough steps to cross the screen in about 8-pixel strides, within limits.
+	let a = vec3f(startClip.xy / startClip.w * vec2f(0.5, -0.5) + 0.5, near / startClip.w);
+	let b = vec3f(endClip.xy / endClip.w * vec2f(0.5, -0.5) + 0.5, near / endClip.w);
+	// Enough steps to cross the screen in about 16-pixel strides, within limits (binary search refines hits to 0.5 px).
 	let pixels = length(vec2f(b.xy - a.xy) * frame.screen.xy);
-	let steps = clamp(i32(pixels / 8.0), 8, maxSteps);
-	// A hit is where the ray passes from in front of the scene to behind it, refined before its depth is judged, so it
-	// does not depend on where the steps happen to fall (which would speckle grazing reflections). Passing behind
-	// something nearer refines to its silhouette, deeper than the thickness, and the march carries on.
+	let steps = clamp(i32(pixels / 16.0), 8, maxSteps);
+	// Reverse-Z comparison directly in clip-depth space (p.z = near / w): ray is behind scene iff p.z < sceneDepth,
+	// eliminating both divisions from every march and binary-search step.
+	let depthSize = vec2f(textureDimensions(sceneDepth));
+	let depthLimit = vec2i(depthSize) - 1;
+	let invSteps = 1.0 / f32(steps);
+	let stepP = (b - a) * invSteps;
+	var pCur = a + stepP * 0.5;
 	var previous = 0.0;
 	var wasBehind = false;
 	var hi = -1.0;
 	for (var i = 1; i <= steps; i++)
 	{
-		let t = (f32(i) - 0.5) / f32(steps);
-		let p = mix(a, b, t);
-		if (any(p.xy < vec2f(0.0)) || any(p.xy > vec2f(1.0))) { break; }
-		let behind = 1.0 / p.z > scene_distance(p.xy);
+		if (any(pCur.xy < vec2f(0.0)) || any(pCur.xy > vec2f(1.0))) { break; }
+		let t = (f32(i) - 0.5) * invSteps;
+		let behind = pCur.z < textureLoad(sceneDepth, clamp(vec2i(pCur.xy * depthSize), vec2i(0), depthLimit), 0);
 		if (behind && !wasBehind)
 		{
 			var lo = previous;
 			var upper = t;
-			for (var j = 0; j < 6; j++)
+			for (var j = 0; j < 5; j++)
 			{
 				let mid = (lo + upper) * 0.5;
 				let m = mix(a, b, mid);
-				if (1.0 / m.z > scene_distance(m.xy)) { upper = mid; } else { lo = mid; }
+				if (m.z < textureLoad(sceneDepth, clamp(vec2i(m.xy * depthSize), vec2i(0), depthLimit), 0)) { upper = mid; } else { lo = mid; }
 			}
 			let found = mix(a, b, upper);
-			let rayDistance = 1.0 / found.z;
-			if (rayDistance - scene_distance(found.xy) < 0.4 + rayDistance * 0.04)
+			let hitDepth = textureLoad(sceneDepth, clamp(vec2i(found.xy * depthSize), vec2i(0), depthLimit), 0);
+			let rayDistance = near / max(found.z, 1e-7);
+			let hitDistance = near / max(hitDepth, 1e-7);
+			if (rayDistance - hitDistance < 0.4 + rayDistance * 0.04)
 			{
 				hi = upper;
 				break;
@@ -95,6 +100,7 @@ fn trace_reflection_ex(origin: vec3f, direction: vec3f, maxLength: f32, maxSteps
 		}
 		wasBehind = behind;
 		previous = t;
+		pCur += stepP;
 	}
 	if (hi < 0.0) { return vec4f(0.0); }
 	let p = mix(a, b, hi);
@@ -102,7 +108,7 @@ fn trace_reflection_ex(origin: vec3f, direction: vec3f, maxLength: f32, maxSteps
 	let edge = min(min(p.x, 1.0 - p.x), min(p.y, 1.0 - p.y));
 	let fade = clamp(edge * 12.0, 0.0, 1.0) * (1.0 - smoothstep(0.75, 1.0, hi));
 	// The sky reached through the scene is handled by the caller's fallback.
-	if (scene_distance(p.xy) > 1e6) { return vec4f(0.0); }
+	if (textureLoad(sceneDepth, clamp(vec2i(p.xy * depthSize), vec2i(0), depthLimit), 0) <= 1e-6) { return vec4f(0.0); }
 	return vec4f(scene_colour(p.xy), fade);
 }
 
@@ -117,5 +123,5 @@ fn trace_reflection(origin: vec3f, direction: vec3f) -> vec4f
 // have grows with distance, so thin far silhouettes are found instead of flickering in and out.
 fn trace_reflection_far(origin: vec3f, direction: vec3f) -> vec4f
 {
-	return trace_reflection_ex(origin, direction, 2400.0, 96);
+	return trace_reflection_ex(origin, direction, 2400.0, 36);
 }
