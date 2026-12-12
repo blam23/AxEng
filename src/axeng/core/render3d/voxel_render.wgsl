@@ -20,7 +20,7 @@ struct Material
 @group(1) @binding(6) var smoothSampler: sampler;
 @group(1) @binding(7) var<storage, read> materials: array<Material>;
 // GPU culling's batches (section, first quad), 64 quads each, every pass's list one after another (voxel_cull.wgsl).
-@group(1) @binding(8) var<storage, read> batches: array<vec2u>;
+@group(1) @binding(8) var<storage, read> batches: array<vec4u>;	// section, first quad, end quad
 
 struct VoxelOut
 {
@@ -74,7 +74,7 @@ fn batched(vertex: u32) -> vec2u
 {
 	let entry = batches[vertex / 384u];
 	let quad = entry.y + (vertex % 384u) / 6u;
-	if (quad >= sections[entry.x].opaque) { return vec2u(no_section, 0u); }
+	if (quad >= entry.z) { return vec2u(no_section, 0u); }
 	return vec2u(entry.x, quad * 6u + vertex % 6u);
 }
 

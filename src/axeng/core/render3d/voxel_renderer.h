@@ -122,6 +122,8 @@ namespace ax
 			std::uint64_t offset{};	// in quads
 			std::uint32_t opaque{}, translucent{};
 			bool lit{};
+			// Where each group of opaque quads starts (the faces in order, then the crossed plants; [7] is the count).
+			std::array<std::uint32_t, 8> faceStart{};
 		};
 		struct Draw
 		{

@@ -38,8 +38,9 @@ namespace
 		std::uint32_t opaque;
 		std::uint32_t translucent;
 		std::uint32_t flags;
+		std::uint32_t faceStart[8];
 	};
-	static_assert(sizeof(SectionGpu) == 176);
+	static_assert(sizeof(SectionGpu) == 208);
 
 	// struct Material in voxel_render.wgsl.
 	struct MaterialGpu
@@ -548,17 +549,34 @@ namespace ax
 		{
 			if (count > 0) m_queue.WriteBuffer(buffer, at * s_quad_bytes, data, count * s_quad_bytes);
 		} };
-		write(m_pool, offset, mesh.opaque.data(), mesh.opaque.size());
-		write(m_pool, offset + mesh.opaque.size(), mesh.translucent.data(), mesh.translucent.size());
 		const bool lit{ mesh.opaqueLight.size() == mesh.opaque.size() && mesh.translucentLight.size() == mesh.translucent.size() && mesh.lit() };
+		// The opaque quads go up grouped by face (the six faces, then the crossed plants), so culling can skip the faces
+		// looking away from the view or the sun a section at a time.
+		const auto group{ [](const voxel::VoxelQuad& quad) { return std::min<std::uint32_t>(static_cast<std::uint32_t>(quad.face()), 6); } };
+		std::array<std::uint32_t, 8> faceStart{};
+		for (const auto& quad : mesh.opaque) ++faceStart[group(quad) + 1];
+		for (std::size_t index{ 1 }; index < faceStart.size(); ++index) faceStart[index] += faceStart[index - 1];
+		std::vector<voxel::VoxelQuad> grouped(mesh.opaque.size());
+		std::vector<voxel::VoxelQuadLight> groupedLight(lit ? mesh.opaque.size() : 0);
+		{
+			auto next{ faceStart };
+			for (std::size_t index{}; index < mesh.opaque.size(); ++index)
+			{
+				const auto at{ next[group(mesh.opaque[index])]++ };
+				grouped[at] = mesh.opaque[index];
+				if (lit) groupedLight[at] = mesh.opaqueLight[index];
+			}
+		}
+		write(m_pool, offset, grouped.data(), grouped.size());
+		write(m_pool, offset + mesh.opaque.size(), mesh.translucent.data(), mesh.translucent.size());
 		if (lit)
 		{
-			write(m_lightPool, offset, mesh.opaqueLight.data(), mesh.opaqueLight.size());
+			write(m_lightPool, offset, groupedLight.data(), groupedLight.size());
 			write(m_lightPool, offset + mesh.opaque.size(), mesh.translucentLight.data(), mesh.translucentLight.size());
 		}
 		const auto id{ m_nextId++ };
 		m_meshes.emplace(id, Mesh{ .offset = offset, .opaque = static_cast<std::uint32_t>(mesh.opaque.size()),
-			.translucent = static_cast<std::uint32_t>(mesh.translucent.size()), .lit = lit });
+			.translucent = static_cast<std::uint32_t>(mesh.translucent.size()), .lit = lit, .faceStart = faceStart });
 		return id;
 	}
 
@@ -646,7 +664,7 @@ namespace ax
 		std::array<wgpu::BindGroupEntry, 9> entries{};
 		entries[8].binding = 8;
 		entries[8].buffer = v.batches;
-		entries[8].size = v.batchCapacity * s_lists * sizeof(glm::uvec2);
+		entries[8].size = v.batchCapacity * s_lists * sizeof(glm::uvec4);
 		entries[0].binding = 0;
 		entries[0].buffer = m_pool;
 		entries[0].size = m_poolCapacity * s_quad_bytes;
@@ -682,7 +700,7 @@ namespace ax
 		while (v.batchCapacity < batches) v.batchCapacity *= 2;
 		wgpu::BufferDescriptor desc{};
 		desc.label = "VoxelBatches";
-		desc.size = v.batchCapacity * s_lists * sizeof(glm::uvec2);
+		desc.size = v.batchCapacity * s_lists * sizeof(glm::uvec4);
 		desc.usage = wgpu::BufferUsage::Storage;
 		v.batches = gpu::create_buffer(m_device, desc, "Voxels");
 		v.cullGroup = {};
@@ -744,12 +762,27 @@ namespace ax
 		// reverse, back to front).
 		const auto cameraTranslation{ glm::translate(glm::dmat4{ 1.0 }, -frame.camera.position) };
 		const auto previousTranslation{ glm::translate(glm::dmat4{ 1.0 }, -frame.previousCameraPosition) };
+		// Most draws (the terrain's chunks) only move: their camera-relative transform is just a translation.
+		const auto translation_only{ [](const glm::dmat4& world)
+		{
+			return world[0] == glm::dvec4{ 1.0, 0.0, 0.0, 0.0 } && world[1] == glm::dvec4{ 0.0, 1.0, 0.0, 0.0 }
+				&& world[2] == glm::dvec4{ 0.0, 0.0, 1.0, 0.0 };
+		} };
+		const auto relative_to{ [&translation_only](const glm::dmat4& world, const glm::dvec3& camera, const glm::dmat4& cameraTranslation) -> glm::mat4
+		{
+			if (!translation_only(world))
+				return glm::mat4{ cameraTranslation * world };
+			glm::mat4 out{ 1.0f };
+			out[3] = glm::vec4{ glm::vec3{ glm::dvec3{ world[3] } - camera }, 1.0f };
+			return out;
+		} };
 		struct Ordered
 		{
 			float distance;
 			std::size_t draw;
 			const Mesh* mesh;
 		};
+		ZoneNamedN(orderZone, "VoxelRenderer::order", true);
 		std::vector<Ordered> order{};
 		order.reserve(m_draws.size());
 		for (std::size_t index{}; index < m_draws.size(); ++index)
@@ -757,11 +790,14 @@ namespace ax
 			const auto& draw{ m_draws[index] };
 			const auto found{ m_meshes.find(draw.mesh) };
 			if (found == m_meshes.end()) continue;
-			const auto centre{ glm::dvec3{ draw.localToWorld * glm::dvec4{ glm::dvec3{ (draw.boundsMin + draw.boundsMax) * 0.5f }, 1.0 } } - frame.camera.position };
+			const glm::dvec3 middle{ glm::dvec3{ (draw.boundsMin + draw.boundsMax) * 0.5f } };
+			const auto centre{ (translation_only(draw.localToWorld) ? middle + glm::dvec3{ draw.localToWorld[3] }
+				: glm::dvec3{ draw.localToWorld * glm::dvec4{ middle, 1.0 } }) - frame.camera.position };
 			order.push_back({ static_cast<float>(glm::dot(centre, centre)), index, &found->second });
 		}
 		std::sort(order.begin(), order.end(), [](const Ordered& a, const Ordered& b) { return a.distance != b.distance ? a.distance < b.distance : a.draw < b.draw; });
 
+		ZoneNamedN(sectionZone, "VoxelRenderer::sections", true);
 		std::vector<SectionGpu> sections{};
 		sections.reserve(order.size());
 		std::uint32_t culled{};
@@ -770,16 +806,17 @@ namespace ax
 		{
 			const auto& draw{ m_draws[entry.draw] };
 			const auto& mesh{ *entry.mesh };
-			const glm::mat4 model{ cameraTranslation * draw.localToWorld };
+			const glm::mat4 model{ relative_to(draw.localToWorld, frame.camera.position, cameraTranslation) };
 			// Last frame's transform: this key's, if it was drawn (once) last frame, else this frame's.
 			auto previousWorld{ draw.localToWorld };
 			const auto key{ draw.motionKey != 0 ? draw.motionKey : (s_mesh_key_bit | draw.mesh) };
 			if (const auto found{ m_previous.find(key) }; found != m_previous.end() && found->second) previousWorld = *found->second;
-			const glm::mat4 previousModel{ previousTranslation * previousWorld };
+			const glm::mat4 previousModel{ relative_to(previousWorld, frame.previousCameraPosition, previousTranslation) };
 			const auto section{ static_cast<std::uint32_t>(sections.size()) };
 			sections.push_back({ .model = model, .previousModel = previousModel, .boundsMin = { draw.boundsMin, 0.0f },
 				.boundsMax = { draw.boundsMax, 0.0f }, .quadOffset = static_cast<std::uint32_t>(mesh.offset), .opaque = mesh.opaque,
 				.translucent = mesh.translucent, .flags = (mesh.lit ? 1u : 0u) | (draw.sway ? 0u : 2u) });
+			std::copy(mesh.faceStart.begin(), mesh.faceStart.end(), sections.back().faceStart);
 			// The GPU path culls the opaque quads; translucent ones are culled here either way (they are drawn a section at
 			// a time, back to front).
 			if (v.gpu)
@@ -834,7 +871,9 @@ namespace ax
 		if (v.gpu)
 		{
 			std::uint64_t batches{};
-			for (const auto& section : sections) batches += (section.opaque + s_batch_quads - 1) / s_batch_quads;
+			// A section's quads come in up to four runs (the face groups that are seen), each ending in a partial batch.
+			for (const auto& section : sections)
+				if (section.opaque > 0) batches += (section.opaque + s_batch_quads - 1) / s_batch_quads + 3;
 			ensure_batches(v, std::max<std::uint64_t>(batches, 1));
 			if (v.cullParams == nullptr)
 			{
@@ -854,7 +893,7 @@ namespace ax
 				std::array<wgpu::BindGroupEntry, 5> entries{};
 				const std::array<std::pair<const wgpu::Buffer*, std::uint64_t>, 5> buffers{ {
 					{ &v.sections, v.sectionCapacity * sizeof(SectionGpu) }, { &v.cullParams, sizeof(CullGpu) },
-					{ &v.draws, sizeof(DrawArgsGpu) * s_lists }, { &v.batches, v.batchCapacity * s_lists * sizeof(glm::uvec2) },
+					{ &v.draws, sizeof(DrawArgsGpu) * s_lists }, { &v.batches, v.batchCapacity * s_lists * sizeof(glm::uvec4) },
 					{ &m_counters, s_counter_bytes } } };
 				for (std::uint32_t index{}; index < entries.size(); ++index)
 				{

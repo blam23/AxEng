@@ -33,8 +33,8 @@ const batch_quads = 64u;
 @group(1) @binding(1) var<uniform> cull: Cull;
 // The opaque pass's draw, then each cascade's.
 @group(1) @binding(2) var<storage, read_write> draws: array<DrawArgs, 4>;
-// Each list's batches (section, first quad), one list after another, `stride` apart.
-@group(1) @binding(3) var<storage, read_write> lists: array<vec2u>;
+// Each list's batches (section, first quad, end of its run of quads), one list after another, `stride` apart.
+@group(1) @binding(3) var<storage, read_write> lists: array<vec4u>;
 @group(1) @binding(4) var<storage, read_write> counters: Counters;
 
 // True when the box is certainly outside the view: all eight corners beyond one clip plane (no far plane).
@@ -59,14 +59,91 @@ fn outside(localToClip: mat4x4f, lo: vec3f, hi: vec3f) -> bool
 	return left == 8u || right == 8u || below == 8u || above == 8u || near == 8u;
 }
 
-// Appends a section's batches to a list, reserving their vertices in its draw.
-fn append(list: u32, section: u32, batches: u32)
+// Appends the quads from `start` to `end` of a section to a list, as batches, reserving their vertices in its draw.
+fn append_run(list: u32, section: u32, start: u32, end: u32)
 {
+	let batches = (end - start + batch_quads - 1u) / batch_quads;
 	let first = atomicAdd(&draws[list].vertexCount, batches * batch_quads * 6u) / (batch_quads * 6u);
 	for (var b = 0u; b < batches; b++)
 	{
-		lists[list * cull.stride + first + b] = vec2u(section, b * batch_quads);
+		lists[list * cull.stride + first + b] = vec4u(section, start + b * batch_quads, end, 0u);
 	}
+}
+
+// Appends a section's opaque quads of the face groups in `mask` (bit g for group g), a run for each stretch of them.
+fn append(list: u32, section: u32, s: Section, mask: u32)
+{
+	var runStart = 0u;
+	var runEnd = 0u;
+	var inRun = false;
+	for (var g = 0u; g < 7u; g++)
+	{
+		let a = s.faceStart[g];
+		let b = s.faceStart[g + 1u];
+		if (b == a) { continue; }
+		if (((mask >> g) & 1u) != 0u)
+		{
+			if (!inRun)
+			{
+				runStart = a;
+				inRun = true;
+			}
+			runEnd = b;
+		}
+		else if (inRun)
+		{
+			append_run(list, section, runStart, runEnd);
+			inRun = false;
+		}
+	}
+	if (inRun) { append_run(list, section, runStart, runEnd); }
+}
+
+// The inverse of the model's rotation and scale (it is affine; the sections' transforms are rigid, or uniformly scaled).
+fn inverse_linear(m: mat4x4f) -> mat3x3f
+{
+	let a = m[0].xyz;
+	let b = m[1].xyz;
+	let c = m[2].xyz;
+	let r0 = cross(b, c);
+	let r1 = cross(c, a);
+	let r2 = cross(a, b);
+	let det = dot(a, r0);
+	return transpose(mat3x3f(r0, r1, r2)) * (1.0 / select(det, 1e-9, abs(det) < 1e-9));
+}
+
+// The face groups that can be seen from a point (in the section's own space) looking at the box: a face looking along +X
+// is only seen from beyond the box's low X, and so on. A margin covers the vertices' sway. The crossed plants (6) always.
+fn faces_seen_from(point: vec3f, lo: vec3f, hi: vec3f) -> u32
+{
+	let margin = 0.5;
+	var mask = 64u;
+	mask |= select(0u, 1u, point.x > lo.x - margin);
+	mask |= select(0u, 2u, point.x < hi.x + margin);
+	mask |= select(0u, 4u, point.y > lo.y - margin);
+	mask |= select(0u, 8u, point.y < hi.y + margin);
+	mask |= select(0u, 16u, point.z > lo.z - margin);
+	mask |= select(0u, 32u, point.z < hi.z + margin);
+	return mask;
+}
+
+// The face groups that look towards the sun for a shadow matrix (orthographic: depth changes along the light, so the
+// depth's gradient in the section's space is the direction the light travels or its opposite; the world's sun tells which).
+fn faces_towards_sun(shadow: mat4x4f, model: mat4x4f) -> u32
+{
+	let world = vec3f(shadow[0].z, shadow[1].z, shadow[2].z);
+	let toSunSign = select(-1.0, 1.0, dot(world, frame.sunDirection.xyz) > 0.0);
+	let combined = shadow * model;
+	let g = vec3f(combined[0].z, combined[1].z, combined[2].z) * toSunSign;
+	let slack = 0.02 * length(g);
+	var mask = 64u;
+	mask |= select(0u, 1u, g.x > -slack);
+	mask |= select(0u, 2u, g.x < slack);
+	mask |= select(0u, 4u, g.y > -slack);
+	mask |= select(0u, 8u, g.y < slack);
+	mask |= select(0u, 16u, g.z > -slack);
+	mask |= select(0u, 32u, g.z < slack);
+	return mask;
 }
 
 @compute @workgroup_size(64)
@@ -77,21 +154,33 @@ fn cs_cull(@builtin(global_invocation_id) id: vec3u)
 	let s = cullSections[i];
 	let lo = s.boundsMin.xyz;
 	let hi = s.boundsMax.xyz;
-	let batches = (s.opaque + batch_quads - 1u) / batch_quads;
 	let visible = !outside(frame.viewProjection * s.model, lo, hi);
 	if (visible)
 	{
 		atomicAdd(&counters.drawn, 1u);
 		atomicAdd(&counters.quads, s.opaque + s.translucent);
-		if (batches > 0u) { append(0u, i, batches); }
+		if (s.opaque > 0u)
+		{
+			// The camera is at the origin; where it is in the section's space says which faces it can see.
+			let local = -(inverse_linear(s.model) * s.model[3].xyz);
+			append(0u, i, s, faces_seen_from(local, lo, hi));
+		}
 	}
 	else
 	{
 		atomicAdd(&counters.culled, 1u);
 	}
-	if (batches == 0u || frame.shadowSplits.w <= 0.0) { return; }
+	if (s.opaque == 0u || frame.shadowSplits.w <= 0.0) { return; }
 	for (var c = 0u; c < 3u; c++)
 	{
-		if (!outside(frame.shadowMatrices[c] * s.model, lo, hi) || !outside(frame.shadowMatrices[c + 3u] * s.model, lo, hi)) { append(1u + c, i, batches); }
+		let newer = !outside(frame.shadowMatrices[c] * s.model, lo, hi);
+		let older = !outside(frame.shadowMatrices[c + 3u] * s.model, lo, hi);
+		if (newer || older)
+		{
+			var mask = 64u;
+			if (newer) { mask |= faces_towards_sun(frame.shadowMatrices[c], s.model); }
+			if (older) { mask |= faces_towards_sun(frame.shadowMatrices[c + 3u], s.model); }
+			append(1u + c, i, s, mask);
+		}
 	}
 }
