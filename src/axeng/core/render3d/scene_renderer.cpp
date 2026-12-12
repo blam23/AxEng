@@ -122,8 +122,13 @@ namespace
 		float height;
 		float bloom;
 		float bloomLevels;
+		// The size of the frame the view is drawn into (the view's own size unless it was drawn smaller).
+		float outputWidth;
+		float outputHeight;
+		float pad0;
+		float pad1;
 	};
-	static_assert(sizeof(TonemapGpu) == 48);
+	static_assert(sizeof(TonemapGpu) == 64);
 
 	// struct Taa in scene_taa.wgsl.
 	struct TaaGpu
@@ -583,7 +588,7 @@ namespace ax
 			m_averagePipeline = device.CreateComputePipeline(&desc);
 		}
 		{
-			const std::array entries{ texture_entry(0, fragment, wgpu::TextureSampleType::UnfilterableFloat),
+			const std::array entries{ texture_entry(0, fragment),
 				buffer_entry(1, fragment, wgpu::BufferBindingType::Uniform), texture_entry(2, fragment), sampler_entry(3, fragment),
 				buffer_entry(4, fragment, wgpu::BufferBindingType::ReadOnlyStorage) };
 			m_tonemapLayout = create_layout(device, "SceneTonemap", entries);
@@ -905,7 +910,10 @@ namespace ax
 		std::uint32_t targetSamples, std::uint32_t width, std::uint32_t height, double time, const PassTiming& passTiming)
 	{
 		ZoneScopedN("SceneRenderer::encode");
-		if (!ready() || !resize_view(m_main, width, height, std::clamp(m_environment.volumetricDivisor, 1u, 8u)))
+		const auto scale{ std::clamp(m_environment.renderScale, 0.4f, 1.0f) };
+		const auto drawWidth{ std::max(1u, static_cast<std::uint32_t>(static_cast<float>(width) * scale + 0.5f)) };
+		const auto drawHeight{ std::max(1u, static_cast<std::uint32_t>(static_cast<float>(height) * scale + 0.5f)) };
+		if (!ready() || !resize_view(m_main, drawWidth, drawHeight, std::clamp(m_environment.volumetricDivisor, 1u, 8u)))
 			return;
 		m_timing = passTiming;
 		update_shadow_sun();
@@ -1429,6 +1437,8 @@ namespace ax
 			.height = static_cast<float>(view.height),
 			.bloom = bloom ? std::clamp(tonemap.bloomStrength, 0.0f, 1.0f) : 0.0f,
 			.bloomLevels = static_cast<float>(std::max<std::size_t>(view.bloomViews.size(), 1)),
+			.outputWidth = whole ? static_cast<float>(targetWidth) : static_cast<float>(view.width),
+			.outputHeight = whole ? static_cast<float>(targetHeight) : static_cast<float>(view.height),
 		};
 		m_queue.WriteBuffer(view.tonemapBuffer, 0, &tonemapData, sizeof(tonemapData));
 

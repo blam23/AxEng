@@ -99,6 +99,9 @@ namespace ax
 		// Volumetric clouds: a raymarched layer between cloudBase and cloudBase + cloudThickness (world Y).
 		// cloudCoverage 0 disables clouds; 0.35..0.55 is fair weather, 0.75..0.95 overcast/storm.
 		bool clouds{ true };
+		// The main view is drawn at this fraction of the window's size in each direction (0.4 to 1) and scaled up when it is
+		// tone mapped, to spend less on a large window. 1 draws at the window's size.
+		float renderScale{ 1.0f };
 		// The clouds and light shafts are drawn at 1/this of the scene's size in each direction (1 to 8), then upsampled:
 		// both are soft and costly per pixel.
 		std::uint32_t volumetricDivisor{ 3 };

@@ -12,6 +12,8 @@ struct Tonemap
 	size: vec2f,	// the view's size in pixels
 	bloom: f32,	// how much of the bloom is mixed in (0 for none)
 	bloomLevels: f32,	// how many levels the bloom image sums
+	outputSize: vec2f,	// the frame's size: larger than the view's when the view was drawn smaller and is scaled up
+	pad: vec2f,
 };
 
 struct Exposure
@@ -123,11 +125,20 @@ fn linear_to_srgb(c: vec3f) -> vec3f
 fn fs_tonemap(in: Out) -> @location(0) vec4f
 {
 	let local = in.position.xy - settings.offset;
-	var colour = textureLoad(hdr, vec2i(local), 0).rgb;
+	let uv = (local + 0.5) / settings.outputSize;
+	var colour: vec3f;
+	if (all(settings.outputSize == settings.size))
+	{
+		colour = textureLoad(hdr, vec2i(local), 0).rgb;
+	}
+	else
+	{
+		colour = textureSampleLevel(hdr, linearSampler, uv, 0.0).rgb;
+	}
 	colour = select(vec3f(0.0), max(colour, vec3f(0.0)), colour == colour);
 	if (settings.bloom > 0.0)
 	{
-		let bloom = textureSampleLevel(bloomTexture, linearSampler, local / settings.size, 0.0).rgb / settings.bloomLevels;
+		let bloom = textureSampleLevel(bloomTexture, linearSampler, uv, 0.0).rgb / settings.bloomLevels;
 		colour = mix(colour, bloom, settings.bloom);
 	}
 	colour = max(colour, vec3f(0.0)) * (settings.exposure * exposure.value);
