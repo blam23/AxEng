@@ -45,10 +45,13 @@ looks like is the application's choice.
   The GPU moves their vertices by a smooth function of world position and time (`SceneEnvironment::wind`, see
   [3d.md](3d.md)), so shared vertices move together. `VoxelRenderer::draw(..., sway)` turns it off for meshes drawn
   scaled or rigid, and pads culling bounds when it is on.
-- **Partly filled cubes:** `BlockAppearance::topHeight` (1..15 sixteenths, 0 for a whole cube) lowers a block's top,
-  for shallow liquids. The top is whole again under a block of the same non-zero translucent group. Its lowered top
-  shows even under an opaque block, and a side against the same liquid shows only where that neighbour's top is lower.
-  The quad's `inset` (sixteenths) lowers its top edge on the GPU; such quads never merge, so they are one voxel tall.
+- **Partly filled cubes and liquids:** `BlockAppearance::topHeight` (1..15 sixteenths, 0 for a whole cube) lowers a
+  block's top, for shallow liquids; the top is whole again under a block of the same non-zero translucent group. With
+  `liquid`, the top is smoothed: each top corner sits at the average top of the voxels of that liquid round the corner
+  (whole if any of them has the liquid above), so neighbours share their edges, the surface slopes evenly between
+  levels and no faces are drawn between voxels of one liquid. A lowered top shows even under an opaque block. Such
+  faces are packed with `VoxelQuad::pack_lowered`: one voxel, no sway, and four corner insets (sixteenths) in the size
+  and sway bits, which the GPU subtracts from each corner's height.
 - **Determinism:** the same input always gives the same quads in the same order.
 
 ## Tests

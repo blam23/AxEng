@@ -34,6 +34,25 @@ namespace
 			if (self.topHeight == 0 || self.topHeight >= 16) return 16;
 			return self.translucentGroup != 0 && at(x, y + 1, z).translucentGroup == self.translucentGroup ? 16 : self.topHeight;
 		}
+		// The height (sixteenths) of a voxel's top at one of its top corners (cx, cz each 0 or 1). A liquid's is the
+		// average top of the voxels of its liquid round that corner, whole if any of them has the same liquid above;
+		// anything else's is its own top. Reads one voxel out and one up, within the padding.
+		int corner(int x, int y, int z, int cx, int cz) const noexcept
+		{
+			const auto& self{ at(x, y, z) };
+			if (!self.liquid || self.translucentGroup == 0) return top(x, y, z);
+			int sum{}, count{};
+			for (int dz{ cz - 1 }; dz <= cz; ++dz)
+				for (int dx{ cx - 1 }; dx <= cx; ++dx)
+				{
+					const auto& other{ at(x + dx, y, z + dz) };
+					if (!other.liquid || other.translucentGroup != self.translucentGroup) continue;
+					if (at(x + dx, y + 1, z + dz).translucentGroup == self.translucentGroup) return 16;
+					sum += top(x + dx, y, z + dz);
+					++count;
+				}
+			return (sum * 2 + count) / (count * 2);
+		}
 	};
 
 	// Ambient occlusion for one corner: 3 is open, 0 is fully enclosed (both sides solid).
@@ -124,14 +143,26 @@ namespace ax::voxel
 						int n[3]{ p[0], p[1], p[2] };
 						n[d] += sign;
 						const auto& neighbour{ lookup.at(n[0], n[1], n[2]) };
-						// A partly filled voxel's lowered top shows even under an opaque block.
-						const int selfTop{ lookup.top(p[0], p[1], p[2]) };
-						if (neighbour.opaque && !(face == Face::PosY && selfTop < 16)) continue;
-						// Within one liquid, a side shows only above a lower neighbour.
-						if (!self.opaque && self.translucentGroup != 0 && neighbour.translucentGroup == self.translucentGroup
-							&& (d == 1 || lookup.top(n[0], n[1], n[2]) >= selfTop))
+						// How far each corner of the face is lowered (sixteenths, 4 bits a corner in ambient occlusion order):
+						// only corners on the voxel's top, by the top's height there.
+						std::uint64_t insets{};
+						if (self.liquid || self.topHeight != 0)
+							for (int k{}; k < 4; ++k)
+							{
+								int corner[3]{};
+								corner[d] = sign > 0 ? 1 : 0;
+								corner[u] = k == 1 || k == 2 ? 1 : 0;
+								corner[v] = k >= 2 ? 1 : 0;
+								if (corner[1] == 0) continue;
+								const auto lowered{ 16 - lookup.corner(p[0], p[1], p[2], corner[0], corner[2]) };
+								insets |= static_cast<std::uint64_t>(std::clamp(lowered, 0, 15)) << (k * 4);
+							}
+						// A lowered top shows even under an opaque block.
+						if (neighbour.opaque && !(face == Face::PosY && insets != 0)) continue;
+						// No faces inside one liquid (neighbours share their corner heights, so its surface has no gaps) or
+						// between translucent blocks of one group.
+						if (!self.opaque && self.translucentGroup != 0 && neighbour.translucentGroup == self.translucentGroup)
 							continue;
-						const auto inset{ static_cast<std::uint64_t>(16 - selfTop) };
 						// Ambient occlusion from the voxels around the corner in the layer the face looks into.
 						const auto solid{ [&](int du, int dv)
 						{
@@ -150,7 +181,7 @@ namespace ax::voxel
 						const auto translucent{ static_cast<std::uint64_t>(self.opaque || self.cutout ? 0 : 1) };
 						const auto sway{ static_cast<std::uint64_t>(self.sway) };
 						const auto cutout{ static_cast<std::uint64_t>(self.cutout ? 1 : 0) };
-						key = 1 | ambient << 1 | layer << 9 | translucent << 25 | sway << 26 | cutout << 28 | inset << 29;
+						key = 1 | ambient << 1 | layer << 9 | translucent << 25 | sway << 26 | cutout << 28 | insets << 29;
 						any = true;
 						if (light)
 						{
@@ -187,9 +218,10 @@ namespace ax::voxel
 							return keys[static_cast<std::size_t>(index)] == key && lights[static_cast<std::size_t>(index)] == lightKey;
 						} };
 						// Swaying faces stay single voxels: merged, a face would tilt as one rigid sheet and tear from its
-						// neighbours, where unmerged faces share vertices that move together. Lowered (inset) faces stay single
-						// too: only a quad's top edge is lowered, so it must be one voxel tall.
-						const bool swaying{ ((key >> 26) & 3) != 0 || ((key >> 29) & 15) != 0 };
+						// neighbours, where unmerged faces share vertices that move together. Lowered faces stay single too:
+						// their corners are lowered one by one.
+						const auto insets{ static_cast<std::uint16_t>((key >> 29) & 0xFFFF) };
+						const bool swaying{ ((key >> 26) & 3) != 0 || insets != 0 };
 						int width{ 1 };
 						while (!swaying && a + width < chunk_size && same(b * chunk_size + a + width))
 							++width;
@@ -208,9 +240,11 @@ namespace ax::voxel
 						p[d] = slice;
 						p[u] = a;
 						p[v] = b;
-						const auto quad{ VoxelQuad::pack(p[0], p[1], p[2], width, height, face,
-							static_cast<std::uint8_t>((key >> 1) & 255), static_cast<std::uint16_t>((key >> 9) & 0xFFFF),
-							static_cast<VoxelSway>((key >> 26) & 3), false, ((key >> 28) & 1) != 0, static_cast<int>((key >> 29) & 15)) };
+						const auto ambient{ static_cast<std::uint8_t>((key >> 1) & 255) };
+						const auto layer{ static_cast<std::uint16_t>((key >> 9) & 0xFFFF) };
+						const auto quad{ insets != 0 ? VoxelQuad::pack_lowered(p[0], p[1], p[2], face, ambient, layer, insets)
+							: VoxelQuad::pack(p[0], p[1], p[2], width, height, face, ambient, layer, static_cast<VoxelSway>((key >> 26) & 3), false,
+								((key >> 28) & 1) != 0) };
 						const bool isTranslucent{ ((key >> 25) & 1) != 0 };
 						(isTranslucent ? out.translucent : out.opaque).push_back(quad);
 						if (light)

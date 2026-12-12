@@ -67,12 +67,28 @@ fn vs_voxel_shadow(@builtin(vertex_index) vertex: u32, @builtin(instance_index) 
 	return out;
 }
 
-// How far a corner of a partly filled cube's face is lowered: the quad's inset (sixteenths) at its top edge (`height`
-// above the voxel's base), nothing elsewhere. Such quads are never merged, so they are one voxel tall.
-fn lowered_top(hi: u32, height: f32) -> f32
+// Lowered quads (a liquid's faces, VoxelQuad::pack_lowered) are one voxel, never sway, and keep in their size and sway
+// bits how far each corner is lowered (sixteenths, 4 bits a corner in ambient occlusion order).
+fn quad_lowered(lo: u32) -> bool
 {
-	let inset = f32((hi >> 28u) & 15u) / 16.0;
-	return select(0.0, inset, height > 0.5);
+	return (lo >> 31u) != 0u;
+}
+
+fn quad_size(lo: u32) -> vec2f
+{
+	return select(vec2f(f32(((lo >> 18u) & 31u) + 1u), f32(((lo >> 23u) & 31u) + 1u)), vec2f(1.0), quad_lowered(lo));
+}
+
+fn quad_sway(lo: u32, hi: u32) -> u32
+{
+	return select((hi >> 24u) & 3u, 0u, quad_lowered(lo));
+}
+
+fn corner_inset(lo: u32, hi: u32, corner: u32) -> f32
+{
+	if (!quad_lowered(lo)) { return 0.0; }
+	let insets = ((lo >> 18u) & 0x3FFu) | (((hi >> 28u) & 15u) << 10u) | (((hi >> 24u) & 3u) << 14u);
+	return f32((insets >> (corner * 4u)) & 15u) / 16.0;
 }
 
 // GPU-culled draws: every 384 vertices are a batch of 64 quads of one section (the draw's first vertex picks the
@@ -118,14 +134,15 @@ fn expand_shadow_cutout(vertex: u32, instance: u32) -> ShadowCutoutOut
 	let lo = quad.x;
 	let hi = quad.y;
 	let base = vec3f(f32(lo & 63u), f32((lo >> 6u) & 63u), f32((lo >> 12u) & 63u));
-	let size = vec2f(f32(((lo >> 18u) & 31u) + 1u), f32(((lo >> 23u) & 31u) + 1u));
+	let size = quad_size(lo);
 	let face = (lo >> 28u) & 7u;
 	let layer = (hi >> 8u) & 0xFFFFu;
-	let swayClass = (hi >> 24u) & 3u;
+	let swayClass = quad_sway(lo, hi);
 	let axis = face / 2u;
 	let positive = (face & 1u) == 0u;
 	let isCross = face >= 6u;
-	let corner = corners[splitA[vertex % 6u]];
+	let cornerIndex = splitA[vertex % 6u];
+	let corner = corners[cornerIndex];
 
 	var local = base;
 	var uv: vec2f;
@@ -143,7 +160,7 @@ fn expand_shadow_cutout(vertex: u32, instance: u32) -> ShadowCutoutOut
 		local[axis] += select(0.0, 1.0, positive);
 		local[u] += corner.x * size.x;
 		local[v] += corner.y * size.y;
-		local.y -= lowered_top(hi, local.y - base.y);
+		local.y -= corner_inset(lo, hi, cornerIndex);
 		if (axis == 1u) { uv = local.xz; }
 		else if (axis == 0u) { uv = vec2f(local.z, -local.y); }
 		else { uv = vec2f(local.x, -local.y); }
@@ -176,9 +193,10 @@ fn vs_voxel_shadow_solid_batched(@builtin(vertex_index) vertex: u32) -> @builtin
 	let quad = quads[index];
 	let lo = quad.x;
 	let base = vec3f(f32(lo & 63u), f32((lo >> 6u) & 63u), f32((lo >> 12u) & 63u));
-	let size = vec2f(f32(((lo >> 18u) & 31u) + 1u), f32(((lo >> 23u) & 31u) + 1u));
+	let size = quad_size(lo);
 	let face = (lo >> 28u) & 7u;
-	let corner = corners[splitA[at.y % 6u]];
+	let cornerIndex = splitA[at.y % 6u];
+	let corner = corners[cornerIndex];
 	var local = base;
 	if (face >= 6u)
 	{
@@ -194,7 +212,7 @@ fn vs_voxel_shadow_solid_batched(@builtin(vertex_index) vertex: u32) -> @builtin
 		local[axis] += select(0.0, 1.0, (face & 1u) == 0u);
 		local[u] += corner.x * size.x;
 		local[v] += corner.y * size.y;
-		local.y -= lowered_top(quad.y, local.y - base.y);
+		local.y -= corner_inset(lo, quad.y, cornerIndex);
 	}
 	let relative = section.model * vec4f(local, 1.0);
 	return cascade.viewProjection * relative;
@@ -268,11 +286,11 @@ fn expand(vertex: u32, instance: u32) -> VoxelOut
 	let lo = quad.x;
 	let hi = quad.y;
 	let base = vec3f(f32(lo & 63u), f32((lo >> 6u) & 63u), f32((lo >> 12u) & 63u));
-	let size = vec2f(f32(((lo >> 18u) & 31u) + 1u), f32(((lo >> 23u) & 31u) + 1u));
+	let size = quad_size(lo);
 	let face = (lo >> 28u) & 7u;
 	let ambient = hi & 255u;
 	let layer = (hi >> 8u) & 0xFFFFu;
-	let swayClass = (hi >> 24u) & 3u;
+	let swayClass = quad_sway(lo, hi);
 	let back = ((hi >> 26u) & 1u) != 0u;
 
 	let axis = face / 2u;
@@ -309,7 +327,7 @@ fn expand(vertex: u32, instance: u32) -> VoxelOut
 		local[u] += corner.x * size.x;
 		local[v] += corner.y * size.y;
 		normal[axis] = select(-1.0, 1.0, positive);
-		local.y -= lowered_top(hi, local.y - base.y);
+		local.y -= corner_inset(lo, hi, cornerIndex);
 	}
 
 	// Textures run along the world's vertical on side faces.

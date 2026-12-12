@@ -219,46 +219,96 @@ TEST(VoxelMesher, TranslucentGroupsHideInnerFaces)
 	EXPECT_EQ(waterWater, 0);
 }
 
-TEST(VoxelMesher, PartlyFilledLiquidLowersItsTop)
+TEST(VoxelMesher, LiquidSurfacesSlopeEvenlyBetweenLevels)
 {
-	// Block 5: the same liquid as block 3, half full.
+	// One liquid (group 1) at three levels: block 3 full, 5 half, 6 a quarter.
 	auto look{ appearances() };
-	look.resize(6);
+	look.resize(7);
+	look[3].liquid = true;
 	look[5] = look[3];
 	look[5].topHeight = 8;
+	look[6] = look[3];
+	look[6].topHeight = 4;
 	VoxelChunk chunk{};
-	chunk.set(0, 0, 0, 3);	// full
-	chunk.set(1, 0, 0, 5);	// half, open above
-	chunk.set(2, 0, 0, 5);	// half, under more of the liquid: whole
-	chunk.set(2, 1, 0, 3);
-	chunk.set(4, 0, 0, 5);	// half, under stone: its top still shows
-	chunk.set(4, 1, 0, 1);
+	chunk.set(0, 0, 0, 3);	// full, half, quarter in a row along x
+	chunk.set(1, 0, 0, 5);
+	chunk.set(2, 0, 0, 6);
+	chunk.set(4, 0, 4, 5);	// half on its own under stone: its top still shows
+	chunk.set(4, 1, 4, 1);
+	chunk.set(6, 0, 6, 5);	// half under more of the liquid: whole, nothing lowered
+	chunk.set(6, 1, 6, 3);
 	std::array<const VoxelChunk*, 27> chunks{};
 	chunks[13] = &chunk;
 	auto padded{ std::make_unique<PaddedBlocks>() };
 	gather_padded(chunks, *padded);
 	VoxelMesh mesh{};
 	mesh_chunk(*padded, look, mesh);
-	int fullSideTowardsHalf{}, halfSideTowardsFull{}, wholeTop{}, coveredTop{};
-	for (const auto& quad : mesh.translucent)
+	const auto find{ [&mesh](int x, int y, int z, Face face) -> const VoxelQuad*
 	{
-		if (quad.face() == Face::PosX && quad.x() == 0) ++fullSideTowardsHalf;
-		if (quad.face() == Face::NegX && quad.x() == 1) ++halfSideTowardsFull;
-		if (quad.face() == Face::PosY && quad.x() == 1) EXPECT_EQ(quad.inset(), 8);
-		if (quad.face() == Face::PosX && quad.x() == 2 && quad.y() == 0) wholeTop += quad.inset() == 0 ? 1 : 0;
-		if (quad.face() == Face::PosY && quad.x() == 4 && quad.y() == 0) coveredTop += quad.inset() == 8 ? 1 : 0;
-		// Lowered faces never merge (only their top edge is lowered).
-		if (quad.inset() != 0)
+		for (const auto& quad : mesh.translucent)
+			if (quad.x() == x && quad.y() == y && quad.z() == z && quad.face() == face) return &quad;
+		return nullptr;
+	} };
+	// Every lowered face is a single voxel.
+	for (const auto& quad : mesh.translucent)
+		if (quad.lowered())
 		{
 			EXPECT_EQ(quad.width(), 1);
 			EXPECT_EQ(quad.height(), 1);
+			EXPECT_EQ(quad.sway(), VoxelSway::None);
 		}
-	}
-	// The full block shows its side above the half one; the half one hides its side against the full one.
-	EXPECT_EQ(fullSideTowardsHalf, 1);
-	EXPECT_EQ(halfSideTowardsFull, 0);
-	EXPECT_EQ(wholeTop, 1);
-	EXPECT_EQ(coveredTop, 1);
+	// No faces between the levels: the surface is continuous.
+	EXPECT_EQ(find(0, 0, 0, Face::PosX), nullptr);
+	EXPECT_EQ(find(1, 0, 0, Face::NegX), nullptr);
+	EXPECT_EQ(find(1, 0, 0, Face::PosX), nullptr);
+	// The half block's top: corners (in z, x order for a top face) at its edge with the full block average 16 and 8, at
+	// its edge with the quarter block 8 and 4: lowered by 4 and 10 sixteenths.
+	const auto* half{ find(1, 0, 0, Face::PosY) };
+	ASSERT_NE(half, nullptr);
+	EXPECT_TRUE(half->lowered());
+	EXPECT_EQ(half->inset(0), 4);
+	EXPECT_EQ(half->inset(1), 4);
+	EXPECT_EQ(half->inset(2), 10);
+	EXPECT_EQ(half->inset(3), 10);
+	// The full block slopes down to meet it, and its far edge stays whole.
+	const auto* full{ find(0, 0, 0, Face::PosY) };
+	ASSERT_NE(full, nullptr);
+	EXPECT_EQ(full->inset(0), 0);
+	EXPECT_EQ(full->inset(2), 4);
+	// A side (towards -z, corners in x, y order) is lowered only along its top edge, matching the top.
+	const auto* side{ find(1, 0, 0, Face::NegZ) };
+	ASSERT_NE(side, nullptr);
+	EXPECT_EQ(side->inset(0), 0);
+	EXPECT_EQ(side->inset(1), 0);
+	EXPECT_EQ(side->inset(2), 10);
+	EXPECT_EQ(side->inset(3), 4);
+	// Under stone the lowered top shows; under more liquid the block is whole and its top hidden.
+	const auto* covered{ find(4, 0, 4, Face::PosY) };
+	ASSERT_NE(covered, nullptr);
+	EXPECT_EQ(covered->inset(0), 8);
+	EXPECT_EQ(find(6, 0, 6, Face::PosY), nullptr);
+	const auto* whole{ find(6, 0, 6, Face::PosX) };
+	ASSERT_NE(whole, nullptr);
+	EXPECT_FALSE(whole->lowered());
+}
+
+TEST(VoxelQuad, LoweredCornersRoundTrip)
+{
+	const auto quad{ VoxelQuad::pack_lowered(31, 2, 17, Face::PosY, 0x9C, 4321, 0xF3A1) };
+	EXPECT_TRUE(quad.lowered());
+	EXPECT_EQ(quad.x(), 31);
+	EXPECT_EQ(quad.y(), 2);
+	EXPECT_EQ(quad.z(), 17);
+	EXPECT_EQ(quad.face(), Face::PosY);
+	EXPECT_EQ(quad.ambient(), 0x9C);
+	EXPECT_EQ(quad.layer(), 4321);
+	EXPECT_EQ(quad.width(), 1);
+	EXPECT_EQ(quad.height(), 1);
+	EXPECT_EQ(quad.inset(0), 0x1);
+	EXPECT_EQ(quad.inset(1), 0xA);
+	EXPECT_EQ(quad.inset(2), 0x3);
+	EXPECT_EQ(quad.inset(3), 0xF);
+	EXPECT_FALSE(VoxelQuad::pack(1, 2, 3, 4, 5, Face::NegX, 0, 1, VoxelSway::Tip).lowered());
 }
 
 TEST(VoxelMesher, CutoutFacesGoWithTheOpaqueOnes)

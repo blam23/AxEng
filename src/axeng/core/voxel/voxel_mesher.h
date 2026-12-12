@@ -43,15 +43,21 @@ namespace ax::voxel
 		VoxelSway sway{ VoxelSway::None };
 		// A partly filled cube (a shallow liquid): 0 is a whole cube; 1..15 puts its top at topHeight / 16 of the voxel. The
 		// top is whole again when the voxel above is of the same non-zero translucent group (liquid falling into liquid).
-		// Faces against a neighbour of the same group are kept where that neighbour's top is lower.
 		std::uint8_t topHeight{ 0 };
+		// A liquid: its top is smoothed. Each top corner sits at the average top of the voxels of its translucent group
+		// round that corner (at the same height; whole if any of them has the same liquid above), so neighbouring liquid
+		// voxels share their edges and the surface slopes evenly between levels. No faces between voxels of one liquid.
+		bool liquid{ false };
 	};
 
 	// Bits (little end first), in two 32-bit words:
-	//   lo: x 6, y 6, z 6 (the quad's minimum voxel), width - 1: 5, height - 1: 5, face 3
+	//   lo: x 6, y 6, z 6 (the quad's minimum voxel), width - 1: 5, height - 1: 5, face 3, lowered 1
 	//   hi: ambient occlusion 8 (2 bits a corner, 0 darkest .. 3 open; corners (0,0) (1,0) (1,1) (0,1) in the face's
-	//       (u, v) axes), texture layer 16, sway 2 (VoxelSway), flipped 1 (a cross plane's back side), cutout 1,
-	//       inset 4 (sixteenths the top edge is lowered by: a partly filled cube's faces, never merged, so one voxel tall).
+	//       (u, v) axes), texture layer 16, sway 2 (VoxelSway), flipped 1 (a cross plane's back side), cutout 1, spare 4.
+	// A lowered quad (a liquid's face with corners below the voxel's top) is always one voxel and never sways, so its
+	// width, height, sway and spare bits hold instead its corner insets: 4 bits a corner (sixteenths that corner is
+	// lowered, in the ambient occlusion's corner order), 16 bits in all: the low 10 in lo's width and height bits, the
+	// next 4 in hi's spare bits, the top 2 in hi's sway bits.
 	// A face of axis d spans u = (d + 1) % 3 and v = (d + 2) % 3. Faces 6 and 7 (CrossA, CrossB) are a voxel's two
 	// diagonal planes, one voxel wide and high: A from (0, 0) to (1, 1) in x and z, B from (1, 0) to (0, 1).
 	struct VoxelQuad
@@ -59,29 +65,43 @@ namespace ax::voxel
 		std::uint32_t lo{}, hi{};
 
 		static VoxelQuad pack(int x, int y, int z, int width, int height, Face face, std::uint8_t ambient, std::uint16_t layer,
-			VoxelSway sway = VoxelSway::None, bool flipped = false, bool cutout = false, int inset = 0) noexcept
+			VoxelSway sway = VoxelSway::None, bool flipped = false, bool cutout = false) noexcept
 		{
 			return {
 				static_cast<std::uint32_t>(x) | static_cast<std::uint32_t>(y) << 6 | static_cast<std::uint32_t>(z) << 12
 					| static_cast<std::uint32_t>(width - 1) << 18 | static_cast<std::uint32_t>(height - 1) << 23
 					| static_cast<std::uint32_t>(face) << 28,
 				static_cast<std::uint32_t>(ambient) | static_cast<std::uint32_t>(layer) << 8
-					| static_cast<std::uint32_t>(sway) << 24 | (flipped ? 1u << 26 : 0u) | (cutout ? 1u << 27 : 0u)
-					| static_cast<std::uint32_t>(inset & 15) << 28,
+					| static_cast<std::uint32_t>(sway) << 24 | (flipped ? 1u << 26 : 0u) | (cutout ? 1u << 27 : 0u),
 			};
 		}
+		// A one-voxel face with its corners lowered by `insets` (4 bits a corner, corner 0 lowest; not all zero).
+		static VoxelQuad pack_lowered(int x, int y, int z, Face face, std::uint8_t ambient, std::uint16_t layer, std::uint16_t insets) noexcept
+		{
+			auto quad{ pack(x, y, z, 1, 1, face, ambient, layer) };
+			quad.lo |= (static_cast<std::uint32_t>(insets) & 0x3FF) << 18 | 1u << 31;
+			quad.hi |= (static_cast<std::uint32_t>(insets) >> 10 & 15) << 28 | (static_cast<std::uint32_t>(insets) >> 14 & 3) << 24;
+			return quad;
+		}
+		bool lowered() const noexcept { return (lo >> 31) != 0; }
 		int x() const noexcept { return static_cast<int>(lo & 63); }
 		int y() const noexcept { return static_cast<int>((lo >> 6) & 63); }
 		int z() const noexcept { return static_cast<int>((lo >> 12) & 63); }
-		int width() const noexcept { return static_cast<int>((lo >> 18) & 31) + 1; }
-		int height() const noexcept { return static_cast<int>((lo >> 23) & 31) + 1; }
+		int width() const noexcept { return lowered() ? 1 : static_cast<int>((lo >> 18) & 31) + 1; }
+		int height() const noexcept { return lowered() ? 1 : static_cast<int>((lo >> 23) & 31) + 1; }
 		Face face() const noexcept { return static_cast<Face>((lo >> 28) & 7); }
 		std::uint8_t ambient() const noexcept { return static_cast<std::uint8_t>(hi & 255); }
 		std::uint16_t layer() const noexcept { return static_cast<std::uint16_t>((hi >> 8) & 0xFFFF); }
-		VoxelSway sway() const noexcept { return static_cast<VoxelSway>((hi >> 24) & 3); }
+		VoxelSway sway() const noexcept { return lowered() ? VoxelSway::None : static_cast<VoxelSway>((hi >> 24) & 3); }
 		bool flipped() const noexcept { return ((hi >> 26) & 1) != 0; }
 		bool cutout() const noexcept { return ((hi >> 27) & 1) != 0; }
-		int inset() const noexcept { return static_cast<int>((hi >> 28) & 15); }
+		// Sixteenths a corner (0..3, ambient occlusion order) is lowered by: 0 unless lowered().
+		int inset(int corner) const noexcept
+		{
+			if (!lowered()) return 0;
+			const auto insets{ (lo >> 18 & 0x3FF) | (hi >> 28 & 15) << 10 | (hi >> 24 & 3) << 14 };
+			return static_cast<int>(insets >> (corner * 4) & 15);
+		}
 		bool operator==(const VoxelQuad&) const noexcept = default;
 	};
 	static_assert(sizeof(VoxelQuad) == 8);
