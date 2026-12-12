@@ -68,7 +68,7 @@ fn vs_voxel_shadow(@builtin(vertex_index) vertex: u32, @builtin(instance_index) 
 }
 
 // Lowered quads (a liquid's faces, VoxelQuad::pack_lowered) are one voxel, never sway, and keep in their size and sway
-// bits how far each corner is lowered (sixteenths, 4 bits a corner in ambient occlusion order).
+// bits how far each corner is lowered (fifteenths of the voxel, 4 bits a corner in ambient occlusion order).
 fn quad_lowered(lo: u32) -> bool
 {
 	return (lo >> 31u) != 0u;
@@ -88,7 +88,7 @@ fn corner_inset(lo: u32, hi: u32, corner: u32) -> f32
 {
 	if (!quad_lowered(lo)) { return 0.0; }
 	let insets = ((lo >> 18u) & 0x3FFu) | (((hi >> 28u) & 15u) << 10u) | (((hi >> 24u) & 3u) << 14u);
-	return f32((insets >> (corner * 4u)) & 15u) / 16.0;
+	return f32((insets >> (corner * 4u)) & 15u) / 15.0;
 }
 
 // GPU-culled draws: every 384 vertices are a batch of 64 quads of one section (the draw's first vertex picks the

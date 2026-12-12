@@ -19,8 +19,10 @@ namespace
 		const ax::voxel::PaddedBlocks& blocks;
 		std::span<const BlockAppearance> appearance;
 
+		// Outside the padding (one voxel round the chunk) reads as nothing.
 		const BlockAppearance& at(int x, int y, int z) const noexcept
 		{
+			if (x < -1 || y < -1 || z < -1 || x > chunk_size || y > chunk_size || z > chunk_size) return s_invisible;
 			const auto block{ blocks[static_cast<std::size_t>(ax::voxel::padded_index(x, y, z))] };
 			return block < appearance.size() ? appearance[block] : s_invisible;
 		}
@@ -35,23 +37,45 @@ namespace
 			return self.translucentGroup != 0 && at(x, y + 1, z).translucentGroup == self.translucentGroup ? 16 : self.topHeight;
 		}
 		// The height (sixteenths) of a voxel's top at one of its top corners (cx, cz each 0 or 1). A liquid's is the
-		// average top of the voxels of its liquid round that corner, whole if any of them has the same liquid above;
-		// anything else's is its own top. Reads one voxel out and one up, within the padding.
+		// average top of the voxels of its liquid round that corner; whole if any of them has the same liquid above;
+		// else nothing (down to the lower surface) if any is empty with the same liquid just below it, where the liquid
+		// runs off an edge onto more of itself. Anything else's is its own top. Reads one voxel out, up and down.
 		int corner(int x, int y, int z, int cx, int cz) const noexcept
 		{
 			const auto& self{ at(x, y, z) };
 			if (!self.liquid || self.translucentGroup == 0) return top(x, y, z);
+			const auto same{ [&](int px, int py, int pz)
+			{
+				const auto& other{ at(px, py, pz) };
+				return other.liquid && other.translucentGroup == self.translucentGroup;
+			} };
 			int sum{}, count{};
+			bool covered{}, runsOff{};
 			for (int dz{ cz - 1 }; dz <= cz; ++dz)
 				for (int dx{ cx - 1 }; dx <= cx; ++dx)
 				{
-					const auto& other{ at(x + dx, y, z + dz) };
-					if (!other.liquid || other.translucentGroup != self.translucentGroup) continue;
-					if (at(x + dx, y + 1, z + dz).translucentGroup == self.translucentGroup) return 16;
-					sum += top(x + dx, y, z + dz);
-					++count;
+					if (same(x + dx, y, z + dz))
+					{
+						covered = covered || at(x + dx, y + 1, z + dz).translucentGroup == self.translucentGroup;
+						sum += top(x + dx, y, z + dz);
+						++count;
+					}
+					else if (!at(x + dx, y, z + dz).visible && same(x + dx, y - 1, z + dz))
+						runsOff = true;
 				}
+			if (covered) return 16;
+			if (runsOff) return 0;
 			return (sum * 2 + count) / (count * 2);
+		}
+		// Whether a liquid voxel's top comes right down at every corner (a thin film running off on all sides), so it
+		// draws nothing and the liquid below must show its own top.
+		bool flattened(int x, int y, int z) const noexcept
+		{
+			if (!at(x, y, z).liquid) return false;
+			for (int cz{}; cz <= 1; ++cz)
+				for (int cx{}; cx <= 1; ++cx)
+					if (corner(x, y, z, cx, cz) != 0) return false;
+			return true;
 		}
 	};
 
@@ -143,10 +167,13 @@ namespace ax::voxel
 						int n[3]{ p[0], p[1], p[2] };
 						n[d] += sign;
 						const auto& neighbour{ lookup.at(n[0], n[1], n[2]) };
-						// How far each corner of the face is lowered (sixteenths, 4 bits a corner in ambient occlusion order):
-						// only corners on the voxel's top, by the top's height there.
+						// How far each corner of the face is lowered (fifteenths of the voxel, 4 bits a corner in ambient
+						// occlusion order): only corners on the voxel's top, by the top's height there. A face whose top
+						// corners all come right down has no area, and is left out.
 						std::uint64_t insets{};
 						if (self.liquid || self.topHeight != 0)
+						{
+							int topCorners{}, flat{};
 							for (int k{}; k < 4; ++k)
 							{
 								int corner[3]{};
@@ -154,14 +181,20 @@ namespace ax::voxel
 								corner[u] = k == 1 || k == 2 ? 1 : 0;
 								corner[v] = k >= 2 ? 1 : 0;
 								if (corner[1] == 0) continue;
-								const auto lowered{ 16 - lookup.corner(p[0], p[1], p[2], corner[0], corner[2]) };
-								insets |= static_cast<std::uint64_t>(std::clamp(lowered, 0, 15)) << (k * 4);
+								const auto height{ lookup.corner(p[0], p[1], p[2], corner[0], corner[2]) };
+								++topCorners;
+								flat += height == 0 ? 1 : 0;
+								insets |= static_cast<std::uint64_t>(((16 - height) * 15 + 8) / 16) << (k * 4);
 							}
+							if (topCorners > 0 && flat == topCorners) continue;
+						}
 						// A lowered top shows even under an opaque block.
 						if (neighbour.opaque && !(face == Face::PosY && insets != 0)) continue;
 						// No faces inside one liquid (neighbours share their corner heights, so its surface has no gaps) or
 						// between translucent blocks of one group.
-						if (!self.opaque && self.translucentGroup != 0 && neighbour.translucentGroup == self.translucentGroup)
+						// The one exception: a liquid's top under a film of itself that comes right down everywhere.
+						if (!self.opaque && self.translucentGroup != 0 && neighbour.translucentGroup == self.translucentGroup
+							&& !(face == Face::PosY && self.liquid && lookup.flattened(n[0], n[1], n[2])))
 							continue;
 						// Ambient occlusion from the voxels around the corner in the layer the face looks into.
 						const auto solid{ [&](int du, int dv)

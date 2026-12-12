@@ -48,10 +48,12 @@ looks like is the application's choice.
 - **Partly filled cubes and liquids:** `BlockAppearance::topHeight` (1..15 sixteenths, 0 for a whole cube) lowers a
   block's top, for shallow liquids; the top is whole again under a block of the same non-zero translucent group. With
   `liquid`, the top is smoothed: each top corner sits at the average top of the voxels of that liquid round the corner
-  (whole if any of them has the liquid above), so neighbours share their edges, the surface slopes evenly between
-  levels and no faces are drawn between voxels of one liquid. A lowered top shows even under an opaque block. Such
-  faces are packed with `VoxelQuad::pack_lowered`: one voxel, no sway, and four corner insets (sixteenths) in the size
-  and sway bits, which the GPU subtracts from each corner's height.
+  (whole if any of them has the liquid above; right down if any is empty with the liquid just below it, so liquid
+  running off an edge slopes down to meet the lower surface), so neighbours share their edges, the surface slopes
+  evenly between levels and no faces are drawn between voxels of one liquid. A lowered top shows even under an opaque
+  block, and a face brought right down is left out. Such faces are packed with `VoxelQuad::pack_lowered`: one voxel,
+  no sway, and four corner insets (fifteenths, so a corner can come right down) in the size and sway bits, which the
+  GPU subtracts from each corner's height.
 - **Determinism:** the same input always gives the same quads in the same order.
 
 ## Tests

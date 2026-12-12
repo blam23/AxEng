@@ -55,9 +55,9 @@ namespace ax::voxel
 	//   hi: ambient occlusion 8 (2 bits a corner, 0 darkest .. 3 open; corners (0,0) (1,0) (1,1) (0,1) in the face's
 	//       (u, v) axes), texture layer 16, sway 2 (VoxelSway), flipped 1 (a cross plane's back side), cutout 1, spare 4.
 	// A lowered quad (a liquid's face with corners below the voxel's top) is always one voxel and never sways, so its
-	// width, height, sway and spare bits hold instead its corner insets: 4 bits a corner (sixteenths that corner is
-	// lowered, in the ambient occlusion's corner order), 16 bits in all: the low 10 in lo's width and height bits, the
-	// next 4 in hi's spare bits, the top 2 in hi's sway bits.
+	// width, height, sway and spare bits hold instead its corner insets: 4 bits a corner (fifteenths of the voxel that
+	// corner is lowered, so 15 brings it right down; in the ambient occlusion's corner order), 16 bits in all: the low 10
+	// in lo's width and height bits, the next 4 in hi's spare bits, the top 2 in hi's sway bits.
 	// A face of axis d spans u = (d + 1) % 3 and v = (d + 2) % 3. Faces 6 and 7 (CrossA, CrossB) are a voxel's two
 	// diagonal planes, one voxel wide and high: A from (0, 0) to (1, 1) in x and z, B from (1, 0) to (0, 1).
 	struct VoxelQuad

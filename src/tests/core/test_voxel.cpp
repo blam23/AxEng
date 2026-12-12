@@ -262,14 +262,14 @@ TEST(VoxelMesher, LiquidSurfacesSlopeEvenlyBetweenLevels)
 	EXPECT_EQ(find(1, 0, 0, Face::NegX), nullptr);
 	EXPECT_EQ(find(1, 0, 0, Face::PosX), nullptr);
 	// The half block's top: corners (in z, x order for a top face) at its edge with the full block average 16 and 8, at
-	// its edge with the quarter block 8 and 4: lowered by 4 and 10 sixteenths.
+	// its edge with the quarter block 8 and 4: 4 and 10 sixteenths down, stored in fifteenths: 4 and 9.
 	const auto* half{ find(1, 0, 0, Face::PosY) };
 	ASSERT_NE(half, nullptr);
 	EXPECT_TRUE(half->lowered());
 	EXPECT_EQ(half->inset(0), 4);
 	EXPECT_EQ(half->inset(1), 4);
-	EXPECT_EQ(half->inset(2), 10);
-	EXPECT_EQ(half->inset(3), 10);
+	EXPECT_EQ(half->inset(2), 9);
+	EXPECT_EQ(half->inset(3), 9);
 	// The full block slopes down to meet it, and its far edge stays whole.
 	const auto* full{ find(0, 0, 0, Face::PosY) };
 	ASSERT_NE(full, nullptr);
@@ -280,7 +280,7 @@ TEST(VoxelMesher, LiquidSurfacesSlopeEvenlyBetweenLevels)
 	ASSERT_NE(side, nullptr);
 	EXPECT_EQ(side->inset(0), 0);
 	EXPECT_EQ(side->inset(1), 0);
-	EXPECT_EQ(side->inset(2), 10);
+	EXPECT_EQ(side->inset(2), 9);
 	EXPECT_EQ(side->inset(3), 4);
 	// Under stone the lowered top shows; under more liquid the block is whole and its top hidden.
 	const auto* covered{ find(4, 0, 4, Face::PosY) };
@@ -290,6 +290,72 @@ TEST(VoxelMesher, LiquidSurfacesSlopeEvenlyBetweenLevels)
 	const auto* whole{ find(6, 0, 6, Face::PosX) };
 	ASSERT_NE(whole, nullptr);
 	EXPECT_FALSE(whole->lowered());
+}
+
+TEST(VoxelMesher, LiquidRunningOffAnEdgeMeetsTheLowerSurface)
+{
+	// A quarter-full sheet of liquid (block 6) on stone at y 1, beside an empty cell over a full block of it (block 3).
+	auto look{ appearances() };
+	look.resize(7);
+	look[3].liquid = true;
+	look[6] = look[3];
+	look[6].topHeight = 4;
+	VoxelChunk chunk{};
+	chunk.set(1, 0, 1, 1);
+	chunk.set(1, 1, 1, 6);
+	chunk.set(2, 0, 1, 3);
+	std::array<const VoxelChunk*, 27> chunks{};
+	chunks[13] = &chunk;
+	auto padded{ std::make_unique<PaddedBlocks>() };
+	gather_padded(chunks, *padded);
+	VoxelMesh mesh{};
+	mesh_chunk(*padded, look, mesh);
+	const VoxelQuad* top{};
+	for (const auto& quad : mesh.translucent)
+	{
+		// The sheet's side over the drop comes right down to nothing, so it is left out.
+		EXPECT_FALSE(quad.x() == 1 && quad.y() == 1 && quad.z() == 1 && quad.face() == Face::PosX);
+		if (quad.x() == 1 && quad.y() == 1 && quad.z() == 1 && quad.face() == Face::PosY) top = &quad;
+	}
+	// Its top slopes from its own level (a quarter: 12 sixteenths down, 11 fifteenths) right down at the drop. A top
+	// face's corners run (z, x): corners 2 and 3 are at x + 1.
+	ASSERT_NE(top, nullptr);
+	EXPECT_EQ(top->inset(0), 11);
+	EXPECT_EQ(top->inset(1), 11);
+	EXPECT_EQ(top->inset(2), 15);
+	EXPECT_EQ(top->inset(3), 15);
+}
+
+TEST(VoxelMesher, LiquidUnderAFlattenedFilmStillShowsItsTop)
+{
+	// A row of full liquid (block 3) with a quarter-full film (block 6) on its middle, empty on either side of the film:
+	// the film comes right down at every corner and draws nothing, so the liquid under it must draw its own top.
+	auto look{ appearances() };
+	look.resize(7);
+	look[3].liquid = true;
+	look[6] = look[3];
+	look[6].topHeight = 4;
+	VoxelChunk chunk{};
+	for (int x{ 1 }; x <= 3; ++x)
+		for (int z{ 1 }; z <= 3; ++z) chunk.set(x, 0, z, 3);
+	chunk.set(2, 1, 2, 6);
+	std::array<const VoxelChunk*, 27> chunks{};
+	chunks[13] = &chunk;
+	auto padded{ std::make_unique<PaddedBlocks>() };
+	gather_padded(chunks, *padded);
+	VoxelMesh mesh{};
+	mesh_chunk(*padded, look, mesh);
+	int filmFaces{}, tops{};
+	for (const auto& quad : mesh.translucent)
+	{
+		if (quad.y() == 1) ++filmFaces;
+		// A top face spans z (its width) and x (its height) from its minimum voxel.
+		if (quad.face() == Face::PosY && quad.y() == 0 && quad.z() <= 2 && 2 < quad.z() + quad.width() && quad.x() <= 2
+			&& 2 < quad.x() + quad.height())
+			++tops;
+	}
+	EXPECT_EQ(filmFaces, 0);
+	EXPECT_EQ(tops, 1);
 }
 
 TEST(VoxelQuad, LoweredCornersRoundTrip)
