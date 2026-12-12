@@ -46,6 +46,9 @@ struct PointLight
 @group(0) @binding(1) var shadowMap: texture_depth_2d_array;
 @group(0) @binding(2) var shadowSampler: sampler_comparison;
 @group(0) @binding(3) var<storage, read> pointLights: array<PointLight>;
+// How dense the cloud deck is over a grid of cells in the clouds' own space (scene_cloud_shadow.wgsl), around the camera.
+@group(0) @binding(4) var cloudShadowMap: texture_2d<f32>;
+@group(0) @binding(5) var cloudShadowSampler: sampler;
 
 const pi = 3.14159265;
 
@@ -121,13 +124,28 @@ fn shadow_filter(uv: vec2f, cascade: u32, depth: f32) -> f32
 	return lit / 144.0;
 }
 
-// How lit a camera-relative point is in one shadow map (1 outside it).
-fn shadow_slot(p: vec3f, slot: u32) -> f32
+// The same over a tent three texels across: four bilinear comparisons, for where the texels are small.
+fn shadow_filter_small(uv: vec2f, cascade: u32, depth: f32) -> f32
+{
+	let size = f32(textureDimensions(shadowMap).x);
+	let offset = 0.5 / size;
+	var lit = textureSampleCompareLevel(shadowMap, shadowSampler, uv + vec2f(-offset, -offset), cascade, depth);
+	lit += textureSampleCompareLevel(shadowMap, shadowSampler, uv + vec2f(offset, -offset), cascade, depth);
+	lit += textureSampleCompareLevel(shadowMap, shadowSampler, uv + vec2f(-offset, offset), cascade, depth);
+	lit += textureSampleCompareLevel(shadowMap, shadowSampler, uv + vec2f(offset, offset), cascade, depth);
+	return lit * 0.25;
+}
+
+// How lit a camera-relative point is in one shadow map (1 outside it). `taps` picks the filter: 1 a single bilinear
+// comparison, 4 a three-texel tent, anything else the five-texel tent.
+fn shadow_slot(p: vec3f, slot: u32, taps: u32) -> f32
 {
 	let clip = frame.shadowMatrices[slot] * vec4f(p, 1.0);
 	let uv = vec2f(clip.x * 0.5 + 0.5, 0.5 - clip.y * 0.5);
 	let depth = clip.z - 0.0005;
 	if (any(uv < vec2f(0.0)) || any(uv > vec2f(1.0)) || depth > 1.0) { return 1.0; }
+	if (taps == 1u) { return textureSampleCompareLevel(shadowMap, shadowSampler, uv, slot, depth); }
+	if (taps == 4u) { return shadow_filter_small(uv, slot, depth); }
 	return shadow_filter(uv, slot, depth);
 }
 
@@ -243,6 +261,15 @@ fn cloud_density_3d(cloudXZ: vec2f, hNorm: f32) -> f32
 	return cloud_density_3d_ex(cloudXZ, hNorm, true);
 }
 
+// The cloud shadow map's size in cells and each cell's size in blocks; it covers about 6,000 blocks round the camera. Its
+// origin is snapped to whole cells in the clouds' space, so the cells stay put as the camera moves.
+const cloud_shadow_texels = 1024.0;
+const cloud_shadow_cell = 6.0;
+fn cloud_shadow_origin() -> vec2f
+{
+	return floor(frame.cloudStyle.zw / cloud_shadow_cell) * cloud_shadow_cell;
+}
+
 // Fraction of direct sunlight passing through the cloud deck onto a camera-relative point (1 lit, <1 shadowed).
 fn cloud_shadow(relative: vec3f) -> f32
 {
@@ -257,7 +284,8 @@ fn cloud_shadow(relative: vec3f) -> f32
 	let sun = frame.sunDirection.xyz;
 	let t = max(midY - relative.y, 0.0) / max(sun.y, 0.14);
 	let hitXZ = relative.xz + sun.xz * t + frame.cloudStyle.zw;
-	let d = cloud_base_density(hitXZ) * frame.cloudParams.y;
+	let cloudUv = (hitXZ - cloud_shadow_origin()) / (cloud_shadow_cell * cloud_shadow_texels) + 0.5;
+	let d = textureSampleLevel(cloudShadowMap, cloudShadowSampler, cloudUv, 0.0).r;
 	// Fade shadow smoothly if the surface rises into the cloud layer.
 	let belowFactor = clamp((topY - relative.y) / max(thickness * 0.5, 1.0), 0.0, 1.0);
 	let trans = exp(-d * 2.4);
@@ -279,9 +307,12 @@ fn sun_visibility(relative: vec3f, normal: vec3f) -> f32
 	let texel = frame.shadowTexels[cascade];
 	// Pushed out along the normal by a texel or two, so surfaces do not shadow themselves.
 	let p = relative + normal * (texel * 1.5);
-	var lit = shadow_slot(p, cascade);
+	// Surfaces (those with a normal) get a finer filter nearer, where the texels are small; the light shafts' march, which
+	// is dithered and soft anyway, a single comparison.
+	let taps = select(select(9u, 4u, cascade < 2u), 1u, all(normal == vec3f(0.0)));
+	var lit = shadow_slot(p, cascade, taps);
 	let blend = frame.shadowTexels.w;
-	if (blend < 1.0) { lit = mix(shadow_slot(p, cascade + 3u), lit, blend); }
+	if (blend < 1.0) { lit = mix(shadow_slot(p, cascade + 3u, taps), lit, blend); }
 	// Fades out towards the end of the last cascade, so there is no edge.
 	let fade = clamp((frame.shadowSplits.z - distance) / (frame.shadowSplits.z * 0.15), 0.0, 1.0);
 	return mix(1.0, lit, strength * fade) * cShadow;

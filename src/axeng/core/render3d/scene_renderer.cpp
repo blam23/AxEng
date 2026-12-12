@@ -30,6 +30,9 @@ namespace
 	constexpr unsigned char s_cloud_resolve_shader[] = {
 #embed "scene_cloud_resolve.wgsl"
 	};
+	constexpr unsigned char s_cloud_shadow_shader[] = {
+#embed "scene_cloud_shadow.wgsl"
+	};
 	constexpr unsigned char s_weather_shader[] = {
 #embed "scene_weather.wgsl"
 	};
@@ -376,7 +379,7 @@ namespace ax
 		constexpr auto fragment{ wgpu::ShaderStage::Fragment };
 
 		{
-			std::array<wgpu::BindGroupLayoutEntry, 4> entries{};
+			std::array<wgpu::BindGroupLayoutEntry, 6> entries{};
 			entries[0] = buffer_entry(0, wgpu::ShaderStage::Vertex | wgpu::ShaderStage::Fragment | wgpu::ShaderStage::Compute,
 				wgpu::BufferBindingType::Uniform);
 			entries[0].buffer.minBindingSize = sizeof(FrameGpu);
@@ -388,6 +391,8 @@ namespace ax
 			entries[2].visibility = fragment;
 			entries[2].sampler.type = wgpu::SamplerBindingType::Comparison;
 			entries[3] = buffer_entry(3, fragment, wgpu::BufferBindingType::ReadOnlyStorage);
+			entries[4] = texture_entry(4, fragment);
+			entries[5] = sampler_entry(5, fragment);
 			m_frameLayout = create_layout(device, "SceneFrame", entries);
 			m_shadowFrameLayout = create_layout(device, "SceneShadowFrame", std::span{ entries.data(), 1 });
 
@@ -454,6 +459,13 @@ namespace ax
 			m_cloudPipeline = create_fullscreen(device, "SceneClouds", create_shader(device, cloudSource, "SceneClouds"), "vs_clouds", "fs_clouds",
 				pipelineLayout, hdr_format, nullptr);
 
+			{
+				std::string shadowSource{ common_shader_source() };
+				shadowSource.append(text(s_cloud_shadow_shader, sizeof(s_cloud_shadow_shader)));
+				m_cloudShadowPipeline = create_fullscreen(device, "SceneCloudShadow", create_shader(device, shadowSource, "SceneCloudShadow"),
+					"vs_cloud_shadow", "fs_cloud_shadow", create_pipeline_layout(device, std::span{ &m_shadowFrameLayout, 1 }),
+					wgpu::TextureFormat::R16Float, nullptr);
+			}
 			const std::array upsampleEntries{ texture_entry(0, fragment, wgpu::TextureSampleType::Depth), texture_entry(1, fragment) };
 			m_upsampleLayout = create_layout(device, "SceneUpsample", upsampleEntries);
 			const auto upsampleLayout{ create_pipeline_layout(device, std::span{ &m_upsampleLayout, 1 }) };
@@ -635,8 +647,12 @@ namespace ax
 			view.shadowLayers.push_back(view.shadowMap.CreateView(&layerView));
 		}
 
+		view.cloudShadow = create_target(m_device, "SceneCloudShadow", cloud_shadow_texels, cloud_shadow_texels, wgpu::TextureFormat::R16Float,
+			wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::TextureBinding);
+		view.cloudShadowView = view.cloudShadow.CreateView();
+
 		const std::array entries{ bind(0, view.frameBuffer, sizeof(FrameGpu)), bind(1, view.shadowView), bind(2, m_shadowSampler),
-			bind(3, view.pointLightBuffer, sizeof(PointLightGpu) * max_point_lights) };
+			bind(3, view.pointLightBuffer, sizeof(PointLightGpu) * max_point_lights), bind(4, view.cloudShadowView), bind(5, m_linearSampler) };
 		view.frameGroup = create_group(m_device, m_frameLayout, entries);
 		view.shadowFrameGroup = create_group(m_device, m_shadowFrameLayout, std::span{ entries.data(), 1 });
 		return view.frameGroup != nullptr && view.shadowFrameGroup != nullptr;
@@ -1063,6 +1079,22 @@ namespace ax
 			.previousCameraPosition = view.previousPosition, .time = time };
 		for (auto* layer : m_layers)
 			layer->prepare(encoder, frame);
+
+		// The clouds' shadow map, for every surface the sun lights (nothing to draw without clouds casting shadows).
+		if (cloudsOn && env.cloudShadowStrength > 0.001f && sun.y > 0.02f)
+		{
+			const auto target{ attachment(view.cloudShadowView, false) };
+			wgpu::RenderPassDescriptor passDesc{};
+			passDesc.label = "SceneCloudShadow";
+			passDesc.colorAttachmentCount = 1;
+			passDesc.colorAttachments = &target;
+			passDesc.timestampWrites = timing("GPU ms: 3D cloud shadows");
+			auto pass{ encoder.BeginRenderPass(&passDesc) };
+			pass.SetPipeline(m_cloudShadowPipeline);
+			pass.SetBindGroup(0, view.shadowFrameGroup);
+			pass.Draw(3);
+			pass.End();
+		}
 
 		// The sun's shadow map, a cascade at a time (cleared even without shadows, so sampling finds it lit).
 		// The older direction's maps only while they are blended in.

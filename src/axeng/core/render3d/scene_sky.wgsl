@@ -121,14 +121,27 @@ fn galaxy(d: vec3f) -> vec3f
 	let core = normalize(c0 - pole * dot(c0, pole));
 	let band = galaxy_band(d);
 	let towardsCore = pow(max(dot(d, core), 0.0), 2.0);
-	let clouds = fbm(d * 5.0);
-	let lanes = smoothstep(0.42, 0.68, fbm(d * 11.0 + vec3f(11.0)));
-	let density = band * (0.3 + 1.0 * towardsCore) * (0.35 + 1.1 * clouds) * (1.0 - 0.8 * lanes);
-	let colour = mix(vec3f(0.5, 0.62, 1.0), vec3f(0.95, 0.85, 0.75), clamp(towardsCore * 1.1, 0.0, 1.0));
-	// Faint gas, out of the band as well.
-	let gas = smoothstep(0.55, 0.95, fbm(d * 2.4 + vec3f(7.0)));
-	let gasColour = mix(vec3f(0.55, 0.2, 0.7), vec3f(0.15, 0.5, 0.65), fbm(d * 1.7 + vec3f(3.0)));
-	return colour * density * 0.032 + gasColour * gas * 0.006 * (0.4 + band);
+	// The star clouds and dust lanes only matter where the band is (their noise is the costly part of the sky): away
+	// from it (the most of the sky) they would add less than a thousandth of the band's brightness.
+	var starLight = vec3f(0.0);
+	if (band > 0.003)
+	{
+		let clouds = fbm(d * 5.0);
+		let lanes = smoothstep(0.42, 0.68, fbm(d * 11.0 + vec3f(11.0)));
+		let density = band * (0.3 + 1.0 * towardsCore) * (0.35 + 1.1 * clouds) * (1.0 - 0.8 * lanes);
+		let colour = mix(vec3f(0.5, 0.62, 1.0), vec3f(0.95, 0.85, 0.75), clamp(towardsCore * 1.1, 0.0, 1.0));
+		starLight = colour * density * 0.032;
+	}
+	// Faint gas, out of the band as well (nothing where its noise is under the threshold's start).
+	let gasNoise = fbm(d * 2.4 + vec3f(7.0));
+	var gasLight = vec3f(0.0);
+	if (gasNoise > 0.55)
+	{
+		let gas = smoothstep(0.55, 0.95, gasNoise);
+		let gasColour = mix(vec3f(0.55, 0.2, 0.7), vec3f(0.15, 0.5, 0.65), fbm(d * 1.7 + vec3f(3.0)));
+		gasLight = gasColour * gas * 0.006 * (0.4 + band);
+	}
+	return starLight + gasLight;
 }
 
 // A shooting star: every few seconds one slot has a streak across a patch of sky, bright at its head with a fading tail.

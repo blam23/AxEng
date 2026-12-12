@@ -627,15 +627,46 @@ namespace ax
 	void VoxelRenderer::end_frame()
 	{
 		// Where each motion key was drawn, for next frame's motion vectors.
-		m_previous.clear();
+		std::size_t capacity{ 64 };
+		while (capacity < m_draws.size() * 2) capacity *= 2;
+		if (m_previous.size() < capacity || m_previous.size() > capacity * 4)
+		{
+			m_previous.assign(capacity, PreviousEntry{});
+			m_previousStamp = 0;
+		}
+		++m_previousStamp;
+		const auto mask{ m_previous.size() - 1 };
 		for (const auto& draw : m_draws)
 		{
 			const auto key{ draw.motionKey != 0 ? draw.motionKey : (s_mesh_key_bit | draw.mesh) };
-			const auto [it, inserted]{ m_previous.emplace(key, draw.localToWorld) };
+			auto at{ static_cast<std::size_t>((key * 0x9E3779B97F4A7C15ull) >> 32) & mask };
+			while (m_previous[at].stamp == m_previousStamp && m_previous[at].key != key) at = (at + 1) & mask;
+			auto& entry{ m_previous[at] };
+			if (entry.stamp != m_previousStamp)
+			{
+				entry.key = key;
+				entry.stamp = m_previousStamp;
+				entry.single = true;
+				entry.world = draw.localToWorld;
+			}
 			// A mesh drawn twice (without keys of its own) has no single motion.
-			if (!inserted && draw.motionKey == 0) it->second.reset();
+			else if (draw.motionKey == 0)
+				entry.single = false;
 		}
 		m_draws.clear();
+	}
+
+	const VoxelRenderer::PreviousEntry* VoxelRenderer::previous_of(std::uint64_t key) const noexcept
+	{
+		if (m_previous.empty()) return nullptr;
+		const auto mask{ m_previous.size() - 1 };
+		auto at{ static_cast<std::size_t>((key * 0x9E3779B97F4A7C15ull) >> 32) & mask };
+		while (m_previous[at].stamp == m_previousStamp)
+		{
+			if (m_previous[at].key == key) return &m_previous[at];
+			at = (at + 1) & mask;
+		}
+		return nullptr;
 	}
 
 	void VoxelRenderer::forget_view(std::uint32_t index)
@@ -810,7 +841,7 @@ namespace ax
 			// Last frame's transform: this key's, if it was drawn (once) last frame, else this frame's.
 			auto previousWorld{ draw.localToWorld };
 			const auto key{ draw.motionKey != 0 ? draw.motionKey : (s_mesh_key_bit | draw.mesh) };
-			if (const auto found{ m_previous.find(key) }; found != m_previous.end() && found->second) previousWorld = *found->second;
+			if (const auto* found{ previous_of(key) }; found != nullptr && found->single) previousWorld = found->world;
 			const glm::mat4 previousModel{ relative_to(previousWorld, frame.previousCameraPosition, previousTranslation) };
 			const auto section{ static_cast<std::uint32_t>(sections.size()) };
 			sections.push_back({ .model = model, .previousModel = previousModel, .boundsMin = { draw.boundsMin, 0.0f },

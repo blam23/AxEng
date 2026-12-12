@@ -237,6 +237,8 @@ namespace ax
 		// Shadows are cast from directions this far apart (radians), blending from one to the next as the sun moves. A map
 		// redrawn at a slightly different angle every frame has its edges step from texel to texel, which pulses.
 		static constexpr double shadow_sun_step{ 0.0087 };
+		// Keep in step with cloud_shadow_texels in scene_common.wgsl.
+		static constexpr std::uint32_t cloud_shadow_texels{ 1024 };
 		static constexpr std::uint32_t shadow_resolution{ 2048 };
 		static constexpr std::uint32_t inset_shadow_resolution{ 1024 };
 		static constexpr std::uint32_t max_point_lights{ 64 };
@@ -314,6 +316,9 @@ namespace ax
 			gpu::TrackedBuffer tonemapBuffer{}, taaBuffer{};
 			gpu::TrackedBuffer histogram{}, exposure{}, exposureSettings{};
 
+			// The clouds' density over a grid round the camera, for the shadows they cast (see scene_cloud_shadow.wgsl).
+			gpu::TrackedTexture cloudShadow{};
+			wgpu::TextureView cloudShadowView{};
 			gpu::TrackedTexture hdr{}, depth{}, surface{}, motion{}, sceneColour{};
 			wgpu::TextureView hdrView{}, depthView{}, surfaceView{}, motionView{}, sceneColourView{};
 			// The clouds and light shafts are drawn at half size, then upsampled over the scene.
@@ -405,6 +410,8 @@ namespace ax
 		wgpu::BindGroupLayout m_upsampleLayout{};
 		wgpu::RenderPipeline m_cloudUpsamplePipeline{}, m_shaftUpsamplePipeline{};
 		// Blends the clouds with last frame's.
+		// Draws the clouds' shadow map.
+		wgpu::RenderPipeline m_cloudShadowPipeline{};
 		wgpu::BindGroupLayout m_cloudResolveLayout{};
 		wgpu::RenderPipeline m_cloudResolvePipeline{};
 		// Screen-space reflections on opaque surfaces.

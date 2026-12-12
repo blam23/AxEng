@@ -217,7 +217,18 @@ namespace ax
 		std::vector<Draw> m_draws{};
 		// Last frame's transforms by motion key (bit 63 set for a mesh's own key); null where a mesh was drawn more than
 		// once, so its motion is unknown.
-		std::map<std::uint64_t, std::optional<glm::dmat4>> m_previous{};
+		// Where each motion key was drawn last frame: an open-addressed table that is reused (a stamp says which entries are
+		// this frame's), as every draw goes in and out of it every frame.
+		struct PreviousEntry
+		{
+			std::uint64_t key{};
+			std::uint32_t stamp{};
+			bool single{ true };	// drawn once (a key drawn more than once has no single transform)
+			glm::dmat4 world{};
+		};
+		std::vector<PreviousEntry> m_previous{};
+		std::uint32_t m_previousStamp{};
+		const PreviousEntry* previous_of(std::uint64_t key) const noexcept;
 		VoxelRendererStats m_stats{};
 	};
 }
