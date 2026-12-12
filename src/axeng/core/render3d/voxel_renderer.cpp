@@ -189,7 +189,7 @@ namespace ax
 		entries[0] = storage_entry(0, vertex);
 		entries[8] = storage_entry(8, vertex);
 		entries[1] = storage_entry(1, vertex);
-		entries[2] = storage_entry(2, vertex);
+		entries[2] = storage_entry(2, vertex | fragment);
 		for (const std::uint32_t binding : { 3u, 4u })
 		{
 			entries[binding].binding = binding;

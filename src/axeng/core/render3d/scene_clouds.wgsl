@@ -41,7 +41,15 @@ fn sample_cloud(p: vec3f, baseY: f32, thickness: f32, detailed: bool) -> f32
 	let curvedY = p.y + horizDist2 * 0.0000045;
 	let hNorm = (curvedY - baseY) / thickness;
 	if (hNorm <= 0.0 || hNorm >= 1.0) { return 0.0; }
-	return cloud_density_3d_ex(p.xz + frame.cloudStyle.zw, hNorm, detailed);
+	let noiseXZ = p.xz + frame.cloudStyle.zw;
+	// Empty sky costs one lookup in the coarse density map instead of the noise's four octaves (a cloud smaller than a
+	// cell of the map could be missed, which is nothing next to the clouds' own size).
+	let mapUv = (noiseXZ - cloud_shadow_origin()) / (cloud_shadow_cell * cloud_shadow_texels) + 0.5;
+	if (all(mapUv > vec2f(0.0)) && all(mapUv < vec2f(1.0)) && textureSampleLevel(cloudShadowMap, cloudShadowSampler, mapUv, 0.0).r <= 0.0)
+	{
+		return 0.0;
+	}
+	return cloud_density_3d_ex(noiseXZ, hNorm, detailed);
 }
 
 // 6-step exponentially-spaced sun march for crisp local crevice self-shadowing AND deep whole-cloud shadows.
@@ -106,8 +114,8 @@ fn fs_clouds(in: CloudOut) -> @location(0) vec4f
 	if (tExit <= tEnter || tEnter >= maxDist) { return vec4f(0.0); }
 
 	let span = tExit - tEnter;
-	let steps = 48;
-	let stepLen = min(span / f32(steps), 110.0);
+	let steps = 32;
+	let stepLen = min(span / f32(steps), 165.0);
 	let dither = pixel_noise(in.position.xy);
 
 	let sunDir = frame.sunDirection.xyz;

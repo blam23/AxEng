@@ -1089,7 +1089,8 @@ namespace ax
 			layer->prepare(encoder, frame);
 
 		// The clouds' shadow map, for every surface the sun lights (nothing to draw without clouds casting shadows).
-		if (cloudsOn && env.cloudShadowStrength > 0.001f && sun.y > 0.02f)
+		// (The clouds' own march uses it too, to skip empty sky.)
+		if (cloudsOn)
 		{
 			const auto target{ attachment(view.cloudShadowView, false) };
 			wgpu::RenderPassDescriptor passDesc{};

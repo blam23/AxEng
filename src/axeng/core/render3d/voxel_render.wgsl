@@ -33,8 +33,8 @@ struct VoxelOut
 	@location(5) ambient: f32,
 	@location(6) current: vec4f,	// unjittered clip positions now and last frame
 	@location(7) previous: vec4f,
-	@location(8) tangent: vec3f,	// world directions of the texture's u and v
-	@location(9) bitangent: vec3f,
+	@location(8) @interpolate(flat) faceId: u32,	// the quad's face and section, for the texture's u and v directions (tangent_basis)
+	@location(9) @interpolate(flat) section: u32,
 };
 
 // Corner (u, v) for each of the four corners, in counter-clockwise order seen from the face's normal.
@@ -254,8 +254,8 @@ fn expand(vertex: u32, instance: u32) -> VoxelOut
 	var out: VoxelOut;
 	out.relative = relative.xyz;
 	out.normal = normalize((section.model * vec4f(normal, 0.0)).xyz);
-	out.tangent = normalize((section.model * vec4f(tangent, 0.0)).xyz);
-	out.bitangent = normalize((section.model * vec4f(bitangent, 0.0)).xyz);
+	out.faceId = face;
+	out.section = instance;
 	out.uv = uv;
 	out.layer = layer;
 	out.ambient = ao[cornerIndex] / 3.0;
@@ -263,6 +263,42 @@ fn expand(vertex: u32, instance: u32) -> VoxelOut
 	out.current = frame.unjitteredViewProjection * relative;
 	out.previous = frame.previousViewProjection * previous;
 	return out;
+}
+
+// The world directions of the texture's u and v on a quad: its face's, turned by its section's model. Rebuilt per pixel from
+// the face and section, which are the same all over the quad, rather than carried from the vertices.
+struct Basis
+{
+	tangent: vec3f,
+	bitangent: vec3f,
+};
+
+fn tangent_basis(face: u32, section: u32) -> Basis
+{
+	var tangent: vec3f;
+	var bitangent: vec3f;
+	if (face >= 6u)
+	{
+		tangent = select(vec3f(0.7071, 0.0, 0.7071), vec3f(-0.7071, 0.0, 0.7071), face == 7u);
+		bitangent = vec3f(0.0, -1.0, 0.0);
+	}
+	else if (face / 2u == 1u)
+	{
+		tangent = vec3f(1.0, 0.0, 0.0);
+		bitangent = vec3f(0.0, 0.0, 1.0);
+	}
+	else if (face / 2u == 0u)
+	{
+		tangent = vec3f(0.0, 0.0, 1.0);
+		bitangent = vec3f(0.0, -1.0, 0.0);
+	}
+	else
+	{
+		tangent = vec3f(1.0, 0.0, 0.0);
+		bitangent = vec3f(0.0, -1.0, 0.0);
+	}
+	let model = sections[section].model;
+	return Basis(normalize((model * vec4f(tangent, 0.0)).xyz), normalize((model * vec4f(bitangent, 0.0)).xyz));
 }
 
 struct Surface
@@ -366,7 +402,8 @@ fn surface_at(in: VoxelOut, n: vec3f) -> Surface
 		let t = frame.time.x;
 		let scale = material.clear.w;
 		let viewDir = normalize(in.relative);
-		let viewTangent = vec2f(dot(viewDir, in.tangent), dot(viewDir, in.bitangent));
+		let basis = tangent_basis(in.faceId, in.section);
+		let viewTangent = vec2f(dot(viewDir, basis.tangent), dot(viewDir, basis.bitangent));
 		let viewN = max(abs(dot(viewDir, n)), 0.25);
 		let dispFade = 1.0 - smoothstep(24.0, 96.0, length(in.relative));
 		let stepShift = (viewTangent / viewN) * (0.18 * waves * dispFade);
@@ -388,7 +425,12 @@ fn surface_at(in: VoxelOut, n: vec3f) -> Surface
 		out.height = swell.z;
 	}
 	out.tilt = tilt;
-	out.normal = normalize(n + in.tangent * tilt.x + in.bitangent * tilt.y);
+	out.normal = n;
+	if (tilt.x != 0.0 || tilt.y != 0.0)
+	{
+		let basis = tangent_basis(in.faceId, in.section);
+		out.normal = normalize(n + basis.tangent * tilt.x + basis.bitangent * tilt.y);
+	}
 	return out;
 }
 
@@ -418,7 +460,12 @@ fn sun_reach(in: VoxelOut, n: vec3f) -> f32
 	let uvDelta = texelUv - in.uv;
 	// Fade texel snapping out with distance so minified faces do not jump discontinuously across texels.
 	let snapWeight = 1.0 - smoothstep(16.0, 48.0, length(in.relative));
-	let snappedRelative = in.relative + (in.tangent * uvDelta.x + in.bitangent * uvDelta.y) * snapWeight;
+	var snappedRelative = in.relative;
+	if (snapWeight > 0.0)
+	{
+		let basis = tangent_basis(in.faceId, in.section);
+		snappedRelative += (basis.tangent * uvDelta.x + basis.bitangent * uvDelta.y) * snapWeight;
+	}
 	return sun_visibility(snappedRelative, normalize(in.normal)) * smoothstep(0.05, 0.45, in.light.w);
 }
 
