@@ -45,6 +45,9 @@ namespace
 	constexpr unsigned char s_reflect_shader[] = {
 #embed "scene_reflect.wgsl"
 	};
+	constexpr unsigned char s_ssao_shader[] = {
+#embed "scene_ssao.wgsl"
+	};
 	constexpr unsigned char s_taa_shader[] = {
 #embed "scene_taa.wgsl"
 	};
@@ -566,6 +569,15 @@ namespace ax
 			source.append(text(s_reflect_shader, sizeof(s_reflect_shader)));
 			m_reflectPipeline = create_fullscreen(device, "SceneReflect", create_shader(device, source, "SceneReflect"), "vs_reflect",
 				"fs_reflect", create_pipeline_layout(device, layouts), hdr_format, &additive);
+			// Occlusion darkens what is under it: the scene times the pass's output.
+			wgpu::BlendState multiply{};
+			multiply.color = { .operation = wgpu::BlendOperation::Add, .srcFactor = wgpu::BlendFactor::Zero, .dstFactor = wgpu::BlendFactor::Src };
+			multiply.alpha = { .operation = wgpu::BlendOperation::Add, .srcFactor = wgpu::BlendFactor::Zero, .dstFactor = wgpu::BlendFactor::One };
+			std::string ssaoSource{ common_shader_source() };
+			ssaoSource.append(scene_inputs_shader_source());
+			ssaoSource.append(text(s_ssao_shader, sizeof(s_ssao_shader)));
+			m_ssaoPipeline = create_fullscreen(device, "SceneSsao", create_shader(device, ssaoSource, "SceneSsao"), "vs_ssao", "fs_ssao",
+				create_pipeline_layout(device, layouts), hdr_format, &multiply);
 		}
 		{
 			const std::array entries{ texture_entry(0, fragment, wgpu::TextureSampleType::UnfilterableFloat), texture_entry(1, fragment),
@@ -1194,6 +1206,24 @@ namespace ax
 				layer->draw_opaque(pass, frame);
 			pass.SetPipeline(m_skyPipeline);
 			pass.SetBindGroup(0, view.frameGroup);
+			pass.Draw(3);
+			pass.End();
+		}
+
+		if (env.ambientOcclusion)
+		{
+			ZoneScopedN("SceneRenderer::ssao");
+			const auto colour{ attachment(view.hdrView, false) };
+			wgpu::RenderPassDescriptor passDesc{};
+			passDesc.label = "SceneSsao";
+			passDesc.colorAttachmentCount = 1;
+			passDesc.colorAttachments = &colour;
+			passDesc.timestampWrites = timing("GPU ms: 3D ssao");
+			auto pass{ encoder.BeginRenderPass(&passDesc) };
+			pass.SetPipeline(m_ssaoPipeline);
+			pass.SetBindGroup(0, view.frameGroup);
+			pass.SetBindGroup(1, view.reflectGroup);
+			pass.SetBindGroup(2, view.sceneInputsGroup);
 			pass.Draw(3);
 			pass.End();
 		}

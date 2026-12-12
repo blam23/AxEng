@@ -633,11 +633,17 @@ namespace ax
 	void VoxelRenderer::draw(VoxelMeshId id, const glm::dmat4& localToWorld, const glm::vec3& boundsMin, const glm::vec3& boundsMax,
 		std::uint64_t motionKey, bool sway)
 	{
+		draw(id, localToWorld, boundsMin, boundsMax, motionKey, sway, DrawFade{});
+	}
+
+	void VoxelRenderer::draw(VoxelMeshId id, const glm::dmat4& localToWorld, const glm::vec3& boundsMin, const glm::vec3& boundsMax,
+		std::uint64_t motionKey, bool sway, const DrawFade& fade)
+	{
 		if (id == invalid_voxel_mesh) return;
 		// The most the wind moves a vertex (voxel_render.wgsl sway_offset) is under this many blocks.
 		constexpr float max_sway{ 1.25f };
 		const glm::vec3 pad{ sway ? max_sway : 0.0f };
-		m_draws.push_back({ id, localToWorld, boundsMin - pad, boundsMax + pad, motionKey, sway });
+		m_draws.push_back({ id, localToWorld, boundsMin - pad, boundsMax + pad, motionKey, sway, fade });
 	}
 
 	VoxelRenderer::View& VoxelRenderer::view(std::uint32_t index)
@@ -936,6 +942,20 @@ namespace ax
 				dst.translucent = mesh.translucent;
 				dst.flags = (mesh.lit ? 1u : 0u) | (draw.sway ? 0u : 2u);
 				std::memcpy(dst.faceStart, mesh.faceStart.data(), sizeof(dst.faceStart));
+				{
+					// The fade rectangles, camera-relative: x and z are the only ones that matter.
+					const auto relativeRect{ [&](const glm::dvec4& rect, float band) -> glm::vec4
+					{
+						if (band <= 0.0f || rect.y <= rect.x || rect.w <= rect.z) return glm::vec4{ 0.0f };
+						return { static_cast<float>(rect.x - frame.camera.position.x), static_cast<float>(rect.y - frame.camera.position.x),
+							static_cast<float>(rect.z - frame.camera.position.z), static_cast<float>(rect.w - frame.camera.position.z) };
+					} };
+					dst.fadeOut = relativeRect(draw.fade.out, draw.fade.outBand);
+					dst.fadeIn = relativeRect(draw.fade.in, draw.fade.inBand);
+					// The bands ride in the bounds' unused w, zero when off.
+					dst.boundsMin.w = dst.fadeOut.y > dst.fadeOut.x ? draw.fade.outBand : 0.0f;
+					dst.boundsMax.w = dst.fadeIn.y > dst.fadeIn.x ? draw.fade.inBand : 0.0f;
+				}
 				// The GPU path culls the opaque quads; translucent ones are culled here either way (they are drawn a section at
 				// a time, back to front).
 				if (v.gpu)

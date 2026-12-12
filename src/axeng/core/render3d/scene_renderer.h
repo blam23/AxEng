@@ -85,6 +85,8 @@ namespace ax
 		// places the sky cannot see (so caves are dark but not black).
 		float blockLight{ 2.2f };
 		float darkestSkyLight{ 0.015f };
+		// Screen-space ambient occlusion on coarse scaled voxel sections (distant terrain), whose baked occlusion is mostly off.
+		bool ambientOcclusion{ true };
 		// Screen-space reflections, on surfaces smoother than `reflectionRoughness`.
 		bool reflections{ true };
 		float reflectionRoughness{ 0.6f };
@@ -422,7 +424,7 @@ namespace ax
 		wgpu::RenderPipeline m_cloudResolvePipeline{};
 		// Screen-space reflections on opaque surfaces.
 		wgpu::BindGroupLayout m_reflectLayout{};
-		wgpu::RenderPipeline m_reflectPipeline{};
+		wgpu::RenderPipeline m_reflectPipeline{}, m_ssaoPipeline{};
 		// Temporal anti-aliasing.
 		wgpu::BindGroupLayout m_taaLayout{};
 		wgpu::RenderPipeline m_taaPipeline{};

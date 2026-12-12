@@ -87,9 +87,22 @@ namespace ax
 		// mesh's swaying vertices stay still (meshes drawn scaled, or rigid); with it true the culling bounds are padded by
 		// the most the wind can move a vertex (SceneEnvironment::wind).
 
+		// A draw can dither (a 4x4 Bayer pattern) across a band at the edge of a rectangle on the ground, {min x, max x, min z,
+		// max z} in world blocks. `out`: it fades away over `outBand` blocks inside that rectangle's edge, to nothing at the
+		// edge. `in`: it fades in over `inBand` blocks inside, to fully shown at the edge and beyond, nothing deeper than the
+		// band. Giving a finer mesh `out` and a coarser one the same rectangle as `in` (and band) crossfades between them,
+		// the two patterns complementing each other. A zero rectangle or band is off. Only scaled meshes use it.
+		struct DrawFade
+		{
+			glm::dvec4 out{ 0.0 }, in{ 0.0 };
+			float outBand{}, inBand{};
+		};
+
 		void draw(VoxelMeshId, const glm::dmat4& localToWorld, const glm::vec3& boundsMin = glm::vec3{ 0.0f },
 			const glm::vec3& boundsMax = glm::vec3{ static_cast<float>(voxel::chunk_size) }, std::uint64_t motionKey = 0,
 			bool sway = true);
+		void draw(VoxelMeshId, const glm::dmat4& localToWorld, const glm::vec3& boundsMin, const glm::vec3& boundsMax,
+			std::uint64_t motionKey, bool sway, const DrawFade& fade);
 
 		// Block textures: `layers` images of width x height RGBA8 (sRGB) pixels, packed one after another, and optionally
 		// as many material images (linear RGBA8: red and green the tangent-space normal's x and y, 128 flat; blue the
@@ -148,8 +161,10 @@ namespace ax
 			std::uint32_t translucent;
 			std::uint32_t flags;
 			std::uint32_t faceStart[8];
+			glm::vec4 fadeOut;	// camera-relative rectangles {min x, max x, min z, max z}; their bands are in boundsMin.w and boundsMax.w
+			glm::vec4 fadeIn;
 		};
-		static_assert(sizeof(SectionGpu) == 208);
+		static_assert(sizeof(SectionGpu) == 240);
 		struct Draw
 		{
 			VoxelMeshId mesh;
@@ -157,6 +172,7 @@ namespace ax
 			glm::vec3 boundsMin, boundsMax;
 			std::uint64_t motionKey;
 			bool sway;
+			DrawFade fade;
 		};
 		// A section drawn on the CPU path: its index (the instance) and quad counts.
 		struct Visible

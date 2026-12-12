@@ -13,4 +13,8 @@ struct Section
 	// Where each group of opaque quads starts, from the section's first quad: the six faces (+X, -X, +Y, -Y, +Z, -Z), then
 	// the crossed plants; [7] is the opaque count. Culling skips the faces looking away from the view or the sun.
 	faceStart: array<u32, 8>,
+	// Dithered crossfade for scaled meshes (VoxelRenderer::DrawFade): camera-relative rectangles {min x, max x, min z, max z};
+	// the bands are boundsMin.w (fadeOut) and boundsMax.w (fadeIn), zero when off.
+	fadeOut: vec4f,
+	fadeIn: vec4f,
 };

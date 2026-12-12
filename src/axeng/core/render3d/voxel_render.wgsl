@@ -786,14 +786,40 @@ fn shade_voxel_scaled(in: VoxelOut, s: Surface, lodFactor: f32) -> SceneSurface
 	var out: SceneSurface;
 	out.colour = vec4f(mix(sky_colour(viewDir), colour, fogT), 1.0);
 	out.surface = vec4f(encode_normal(n), roughness, luminance(reflectance));
-	out.motion = vec4f(motion_vector(in.current, in.previous), in.light.w, 0.0);
+	// w: how far this is a coarse distant cell (scene_ssao.wgsl darkens only those, as the baked AO is mostly off for them).
+	out.motion = vec4f(motion_vector(in.current, in.previous), in.light.w, lodFactor);
 	return out;
 }
 
-// Scaled (coarse LoD) solid opaque faces: single coarse mip fetch, no discard, full hardware early-Z.
+// 4x4 Bayer matrix, 0..15/16.
+fn bayer4(pixel: vec2f) -> f32
+{
+	let m = array<f32, 16>(0.0, 8.0, 2.0, 10.0, 12.0, 4.0, 14.0, 6.0, 3.0, 11.0, 1.0, 9.0, 15.0, 7.0, 13.0, 5.0);
+	let p = vec2u(pixel) & vec2u(3u);
+	return m[p.y * 4u + p.x] / 16.0;
+}
+
+// How far inside a rectangle {min x, max x, min z, max z} a point is (negative outside).
+fn rect_depth(r: vec4f, p: vec2f) -> f32
+{
+	return min(min(p.x - r.x, r.y - p.x), min(p.y - r.z, r.w - p.y));
+}
+
+// Scaled (coarse LoD) solid opaque faces: single coarse mip fetch, hardware early-Z (except for meshes dithering across
+// a crossfade band, see VoxelRenderer::DrawFade).
 @fragment
 fn fs_voxel_scaled(in: VoxelOut) -> SceneSurface
 {
+	let fade = sections[in.section];
+	if (fade.boundsMin.w > 0.0 || fade.boundsMax.w > 0.0)
+	{
+		// The finer mesh keeps a pixel where its share beats the pattern, the coarser one where it does not: no gaps and no
+		// doubled pixels.
+		let pattern = bayer4(in.position.xy) + 0.001;
+		let ground = in.relative.xz;
+		if (fade.boundsMin.w > 0.0 && clamp(rect_depth(fade.fadeOut, ground) / fade.boundsMin.w, 0.0, 1.0) <= pattern) { discard; }
+		if (fade.boundsMax.w > 0.0 && clamp(rect_depth(fade.fadeIn, ground) / fade.boundsMax.w, 0.0, 1.0) > pattern) { discard; }
+	}
 	let cellScale = length(sections[in.section].model[0].xyz);
 	let lodFactor = smoothstep(1.0, 4.0, cellScale);
 	let s = surface_scaled(in, in.normal, cellScale);
