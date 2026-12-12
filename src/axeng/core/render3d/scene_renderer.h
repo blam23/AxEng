@@ -310,6 +310,8 @@ namespace ax
 			// this view has caught up with.
 			std::array<glm::mat4, shadow_cascades> lastShadowMatrices{}, olderShadowMatrices{};
 			bool lastShadowsValid{ false }, olderShadowsValid{ false };
+			// Where the camera was for each set of matrices (they are relative to it).
+			glm::dvec3 lastShadowCamera{}, olderShadowCamera{};
 			std::uint64_t shadowStepSeen{};
 			// What each cascade's map was last drawn with, and how many frames ago: a farther cascade whose matrix has not
 			// changed (the camera has not moved a texel, the sun has not stepped) is only redrawn every few frames.

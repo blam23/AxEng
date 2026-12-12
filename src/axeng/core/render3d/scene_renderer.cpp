@@ -994,6 +994,7 @@ namespace ax
 				const wgpu::Extent3D size{ view.shadowResolution, view.shadowResolution, shadow_cascades };
 				encoder.CopyTextureToTexture(&source, &destination, &size);
 				view.olderShadowMatrices = view.lastShadowMatrices;
+				view.olderShadowCamera = view.lastShadowCamera;
 				view.olderShadowsValid = true;
 			}
 			else
@@ -1078,7 +1079,10 @@ namespace ax
 		for (std::uint32_t index{}; index < shadow_cascades; ++index)
 		{
 			frameData.shadowMatrices[index] = cascades[index];
-			frameData.shadowMatrices[shadow_cascades + index] = olderInPlace ? view.olderShadowMatrices[index] : olderCascades[index];
+			// The kept maps' matrices are relative to where the camera was when they were drawn: moved to now's.
+			frameData.shadowMatrices[shadow_cascades + index] = olderInPlace
+				? view.olderShadowMatrices[index] * glm::translate(glm::mat4{ 1.0f }, glm::vec3{ camera.position - view.olderShadowCamera })
+				: olderCascades[index];
 		}
 		m_queue.WriteBuffer(view.frameBuffer, 0, &frameData, sizeof(frameData));
 
@@ -1144,12 +1148,14 @@ namespace ax
 			if (blending && !olderInPlace)
 			{
 				view.olderShadowMatrices = olderCascades;
+				view.olderShadowCamera = camera.position;
 				view.olderShadowsValid = true;
 			}
 			else if (!blending)
 				view.olderShadowsValid = false;
 		}
 		view.lastShadowMatrices = cascades;
+		view.lastShadowCamera = camera.position;
 		view.lastShadowsValid = shadows;
 
 		{
