@@ -461,7 +461,8 @@ namespace ax
 			m_cloudUpsamplePipeline = create_fullscreen(device, "SceneCloudUpsample", upsampleShader, "vs_upsample", "fs_upsample",
 				upsampleLayout, hdr_format, &premultiplied);
 			{
-				const std::array resolveEntries{ texture_entry(0, fragment), texture_entry(1, fragment), sampler_entry(2, fragment) };
+				const std::array resolveEntries{ texture_entry(0, fragment), texture_entry(1, fragment), sampler_entry(2, fragment),
+					texture_entry(3, fragment, wgpu::TextureSampleType::Depth) };
 				m_cloudResolveLayout = create_layout(device, "SceneCloudResolve", resolveEntries);
 				const std::array resolveLayouts{ m_frameLayout, m_cloudResolveLayout };
 				std::string resolveSource{ common_shader_source() };
@@ -769,7 +770,8 @@ namespace ax
 		for (std::size_t index{}; index < 2; ++index)
 		{
 			view.cloudResolveGroups[index] = create_group(m_device, m_cloudResolveLayout,
-				std::array{ bind(0, view.cloudImageView), bind(1, view.cloudHistoryViews[1 - index]), bind(2, m_linearSampler) });
+				std::array{ bind(0, view.cloudImageView), bind(1, view.cloudHistoryViews[1 - index]), bind(2, m_linearSampler),
+					bind(3, view.depthView) });
 			view.cloudUpsampleGroups[index] = create_group(m_device, m_upsampleLayout,
 				std::array{ bind(0, view.depthView), bind(1, view.cloudHistoryViews[index]) });
 		}

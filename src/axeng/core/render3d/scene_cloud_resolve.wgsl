@@ -6,6 +6,7 @@
 @group(1) @binding(0) var currentImage: texture_2d<f32>;
 @group(1) @binding(1) var historyImage: texture_2d<f32>;
 @group(1) @binding(2) var historySampler: sampler;
+@group(1) @binding(3) var sceneDepth: texture_depth_2d;
 
 struct ResolveOut
 {
@@ -31,17 +32,37 @@ fn fs_resolve(in: ResolveOut) -> @location(0) vec4f
 	let current = textureLoad(currentImage, pixel, 0);
 	if (frame.jitter.w < 0.5) { return current; }
 
+	// The colours around the pixel (a box of their mean and spread, kept inside their range), and whether the scene's
+	// depth changes across them: at an edge of geometry (leaves, with their cutouts and sway) what the pixel shows can
+	// change completely from one frame to the next, so the history is not trusted there.
+	let fullSize = vec2i(textureDimensions(sceneDepth));
+	let scale = vec2f(fullSize) / vec2f(size);
 	var low = current;
 	var high = current;
+	var sum = vec4f(0.0);
+	var squares = vec4f(0.0);
+	var nearest = 1e9;
+	var farthest = 0.0;
 	for (var y = -1; y <= 1; y++)
 	{
 		for (var x = -1; x <= 1; x++)
 		{
-			let sample = textureLoad(currentImage, clamp(pixel + vec2i(x, y), vec2i(0), size - 1), 0);
+			let tap = clamp(pixel + vec2i(x, y), vec2i(0), size - 1);
+			let sample = textureLoad(currentImage, tap, 0);
 			low = min(low, sample);
 			high = max(high, sample);
+			sum += sample;
+			squares += sample * sample;
+			let depth = max(textureLoad(sceneDepth, min(vec2i((vec2f(tap) + 0.5) * scale), fullSize - 1), 0), 1e-6);
+			nearest = min(nearest, depth);
+			farthest = max(farthest, depth);
 		}
 	}
+	let mean = sum / 9.0;
+	let spread = sqrt(max(squares / 9.0 - mean * mean, vec4f(0.0))) * 1.5;
+	low = max(low, mean - spread);
+	high = min(high, mean + spread);
+	let edge = smoothstep(0.9, 0.6, nearest / farthest);
 
 	// Where this pixel's direction was on last frame's screen.
 	let far = frame.inverseViewProjection * vec4f(in.ndc, 1e-7, 1.0);
@@ -53,5 +74,5 @@ fn fs_resolve(in: ResolveOut) -> @location(0) vec4f
 	if (any(uv < vec2f(0.0)) || any(uv > vec2f(1.0))) { return current; }
 
 	let history = clamp(textureSampleLevel(historyImage, historySampler, uv, 0.0), low, high);
-	return mix(history, current, 0.1);
+	return mix(history, current, mix(0.1, 1.0, edge));
 }

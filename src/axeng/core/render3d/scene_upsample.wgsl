@@ -48,9 +48,31 @@ fn fs_upsample(in: UpsampleOut) -> @location(0) vec4f
 		let tap = clamp(base + offset, vec2i(0), halfSize - 1);
 		let bilinear = select(1.0 - f.x, f.x, offset.x == 1) * select(1.0 - f.y, f.y, offset.y == 1);
 		let tapDepth = textureLoad(sceneDepth, min(vec2i((vec2f(tap) + 0.5) * scale), fullSize - 1), 0);
-		let weight = bilinear * depth_similarity(tapDepth, fullDepth) + 1e-4;
+		let weight = bilinear * depth_similarity(tapDepth, fullDepth);
 		sum += textureLoad(halfImage, tap, 0) * weight;
 		total += weight;
 	}
-	return sum / total;
+	if (total > 0.2) { return sum / total; }
+
+	// None of the four nearest texels was drawn at this pixel's depth (the edge of cut-out leaves, say): take the
+	// closest match in depth from the wider neighbourhood. Nothing matching a pixel of geometry means the image has
+	// nothing to add there (the clouds are behind it), rather than borrowing the sky's.
+	var best = vec4f(0.0);
+	var bestSimilarity = 0.0;
+	for (var y = -1; y <= 2; y++)
+	{
+		for (var x = -1; x <= 2; x++)
+		{
+			let tap = clamp(base + vec2i(x, y), vec2i(0), halfSize - 1);
+			let tapDepth = textureLoad(sceneDepth, min(vec2i((vec2f(tap) + 0.5) * scale), fullSize - 1), 0);
+			let similarity = depth_similarity(tapDepth, fullDepth);
+			if (similarity > bestSimilarity)
+			{
+				bestSimilarity = similarity;
+				best = textureLoad(halfImage, tap, 0);
+			}
+		}
+	}
+	if (bestSimilarity < 0.3 && fullDepth > 1e-6) { return vec4f(0.0); }
+	return best;
 }
