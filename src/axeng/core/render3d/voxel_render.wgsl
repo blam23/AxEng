@@ -500,6 +500,29 @@ fn surface_opaque(in: VoxelOut, n: vec3f, dist: f32) -> Surface
 	return out;
 }
 
+// A stable random value in 0..1 for a lattice cell (PCG-style integer hash).
+fn lattice_hash(c: vec3i) -> f32
+{
+	var h = bitcast<u32>(c.x) * 747796405u + bitcast<u32>(c.y) * 2891336453u + bitcast<u32>(c.z) * 277803737u + 1u;
+	h = ((h >> ((h >> 28u) + 4u)) ^ h) * 277803737u;
+	h = (h >> 22u) ^ h;
+	return f32(h) * (1.0 / 4294967296.0);
+}
+
+// Colour speckle for scaled (distant LoD) surfaces, standing in for the texture detail their coarse cells cannot show.
+// Each speckle is a quarter of the cell, between half a block and two; the speckle is strongest on mid-tones and fades out once a speckle
+// is under about a pixel, where it would only shimmer.
+fn lod_speckle(albedo: vec3f, world: vec3f, n: vec3f, cellScale: f32, footprint: f32) -> vec3f
+{
+	let size = clamp(cellScale * 0.25, 0.5, 2.0);
+	let fade = smoothstep(0.7, 2.0, size / max(footprint, 1e-4));
+	let luminance = dot(albedo, vec3f(0.3333));
+	let strength = 0.12 * fade * (1.0 - pow(luminance * 2.0 - 1.0, 2.0));
+	let cell = vec3i(floor((world + n * 0.001) / size));
+	let r = lattice_hash(cell) * 2.0 - 1.0;
+	return clamp(albedo + (1.0 - albedo) * (r * strength), vec3f(0.0), vec3f(1.0));
+}
+
 // Fast coarse-mip surface evaluation for scaled (distant LoD) sections: skips full-res nearest and anisotropic
 // albedo fetches and per-texel normal maps, reading only the coarse mip level (plus broad waves for distant water).
 fn surface_scaled(in: VoxelOut, n: vec3f, cellScale: f32) -> Surface
@@ -508,6 +531,12 @@ fn surface_scaled(in: VoxelOut, n: vec3f, cellScale: f32) -> Surface
 	var out: Surface;
 	let lodMip = clamp(log2(max(cellScale, 1.0)) + 1.0, 0.0, 4.0);
 	out.albedo = textureSampleLevel(blockTextures, smoothSampler, in.uv, in.layer, lodMip);
+	let speckleWorld = in.relative + frame.wrapped.xyz;
+	let footprint = max(length(dpdx(speckleWorld)), length(dpdy(speckleWorld)));
+	if (material.clear.z <= 0.0)
+	{
+		out.albedo = vec4f(lod_speckle(out.albedo.rgb, speckleWorld, n, cellScale, footprint), out.albedo.a);
+	}
 	let detail = textureSampleLevel(materialTextures, blockSampler, in.uv, in.layer, lodMip);
 	out.roughness = detail.b;
 	out.emission = detail.a;
