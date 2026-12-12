@@ -126,7 +126,10 @@ fn fs_taa(in: TaaOut) -> @location(0) vec4f
 	var history = to_ycocg(compress(sample_history(previousUv)));
 	// Clip towards the mean (not just clamp), which keeps the history's hue.
 	let offset = history - mean;
-	let extent = max(hi - mean, vec3f(1e-5));
+	// The box is never thinner than the colour targets' rounding (RG11B10 floats keep 5 or 6 bits of mantissa, so
+	// grey wanders a little in hue): otherwise a grey neighbourhood, with no spread in chroma, would clip history that
+	// differs only by that rounding all the way to this frame's mean, and still edges would flicker under jitter.
+	let extent = max(hi - mean, vec3f(max(mean.x, 0.0) / 32.0 + 1e-4));
 	let scale = max(abs(offset.x) / extent.x, max(abs(offset.y) / extent.y, abs(offset.z) / extent.z));
 	if (scale > 1.0) { history = mean + offset / scale; }
 
