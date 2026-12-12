@@ -26,6 +26,14 @@ namespace
 		}
 		BlockId id(int x, int y, int z) const noexcept { return blocks[static_cast<std::size_t>(ax::voxel::padded_index(x, y, z))]; }
 		bool opaque(int x, int y, int z) const noexcept { return at(x, y, z).opaque; }
+		// The height of a voxel's top in sixteenths (16 for a whole cube): a partly filled one is whole under the same
+		// liquid. Reads the voxel above, so y must be below the padding's top row.
+		int top(int x, int y, int z) const noexcept
+		{
+			const auto& self{ at(x, y, z) };
+			if (self.topHeight == 0 || self.topHeight >= 16) return 16;
+			return self.translucentGroup != 0 && at(x, y + 1, z).translucentGroup == self.translucentGroup ? 16 : self.topHeight;
+		}
 	};
 
 	// Ambient occlusion for one corner: 3 is open, 0 is fully enclosed (both sides solid).
@@ -116,9 +124,14 @@ namespace ax::voxel
 						int n[3]{ p[0], p[1], p[2] };
 						n[d] += sign;
 						const auto& neighbour{ lookup.at(n[0], n[1], n[2]) };
-						if (neighbour.opaque) continue;
-						if (!self.opaque && self.translucentGroup != 0 && neighbour.translucentGroup == self.translucentGroup)
+						// A partly filled voxel's lowered top shows even under an opaque block.
+						const int selfTop{ lookup.top(p[0], p[1], p[2]) };
+						if (neighbour.opaque && !(face == Face::PosY && selfTop < 16)) continue;
+						// Within one liquid, a side shows only above a lower neighbour.
+						if (!self.opaque && self.translucentGroup != 0 && neighbour.translucentGroup == self.translucentGroup
+							&& (d == 1 || lookup.top(n[0], n[1], n[2]) >= selfTop))
 							continue;
+						const auto inset{ static_cast<std::uint64_t>(16 - selfTop) };
 						// Ambient occlusion from the voxels around the corner in the layer the face looks into.
 						const auto solid{ [&](int du, int dv)
 						{
@@ -137,7 +150,7 @@ namespace ax::voxel
 						const auto translucent{ static_cast<std::uint64_t>(self.opaque || self.cutout ? 0 : 1) };
 						const auto sway{ static_cast<std::uint64_t>(self.sway) };
 						const auto cutout{ static_cast<std::uint64_t>(self.cutout ? 1 : 0) };
-						key = 1 | ambient << 1 | layer << 9 | translucent << 25 | sway << 26 | cutout << 28;
+						key = 1 | ambient << 1 | layer << 9 | translucent << 25 | sway << 26 | cutout << 28 | inset << 29;
 						any = true;
 						if (light)
 						{
@@ -174,8 +187,9 @@ namespace ax::voxel
 							return keys[static_cast<std::size_t>(index)] == key && lights[static_cast<std::size_t>(index)] == lightKey;
 						} };
 						// Swaying faces stay single voxels: merged, a face would tilt as one rigid sheet and tear from its
-						// neighbours, where unmerged faces share vertices that move together.
-						const bool swaying{ ((key >> 26) & 3) != 0 };
+						// neighbours, where unmerged faces share vertices that move together. Lowered (inset) faces stay single
+						// too: only a quad's top edge is lowered, so it must be one voxel tall.
+						const bool swaying{ ((key >> 26) & 3) != 0 || ((key >> 29) & 15) != 0 };
 						int width{ 1 };
 						while (!swaying && a + width < chunk_size && same(b * chunk_size + a + width))
 							++width;
@@ -196,7 +210,7 @@ namespace ax::voxel
 						p[v] = b;
 						const auto quad{ VoxelQuad::pack(p[0], p[1], p[2], width, height, face,
 							static_cast<std::uint8_t>((key >> 1) & 255), static_cast<std::uint16_t>((key >> 9) & 0xFFFF),
-							static_cast<VoxelSway>((key >> 26) & 3), false, ((key >> 28) & 1) != 0) };
+							static_cast<VoxelSway>((key >> 26) & 3), false, ((key >> 28) & 1) != 0, static_cast<int>((key >> 29) & 15)) };
 						const bool isTranslucent{ ((key >> 25) & 1) != 0 };
 						(isTranslucent ? out.translucent : out.opaque).push_back(quad);
 						if (light)

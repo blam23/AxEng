@@ -67,6 +67,14 @@ fn vs_voxel_shadow(@builtin(vertex_index) vertex: u32, @builtin(instance_index) 
 	return out;
 }
 
+// How far a corner of a partly filled cube's face is lowered: the quad's inset (sixteenths) at its top edge (`height`
+// above the voxel's base), nothing elsewhere. Such quads are never merged, so they are one voxel tall.
+fn lowered_top(hi: u32, height: f32) -> f32
+{
+	let inset = f32((hi >> 28u) & 15u) / 16.0;
+	return select(0.0, inset, height > 0.5);
+}
+
 // GPU-culled draws: every 384 vertices are a batch of 64 quads of one section (the draw's first vertex picks the
 // pass's list). Returns the section and the vertex within it, or no section for quads past its end.
 const no_section = 0xFFFFFFFFu;
@@ -135,6 +143,7 @@ fn expand_shadow_cutout(vertex: u32, instance: u32) -> ShadowCutoutOut
 		local[axis] += select(0.0, 1.0, positive);
 		local[u] += corner.x * size.x;
 		local[v] += corner.y * size.y;
+		local.y -= lowered_top(hi, local.y - base.y);
 		if (axis == 1u) { uv = local.xz; }
 		else if (axis == 0u) { uv = vec2f(local.z, -local.y); }
 		else { uv = vec2f(local.x, -local.y); }
@@ -185,6 +194,7 @@ fn vs_voxel_shadow_solid_batched(@builtin(vertex_index) vertex: u32) -> @builtin
 		local[axis] += select(0.0, 1.0, (face & 1u) == 0u);
 		local[u] += corner.x * size.x;
 		local[v] += corner.y * size.y;
+		local.y -= lowered_top(quad.y, local.y - base.y);
 	}
 	let relative = section.model * vec4f(local, 1.0);
 	return cascade.viewProjection * relative;
@@ -299,6 +309,7 @@ fn expand(vertex: u32, instance: u32) -> VoxelOut
 		local[u] += corner.x * size.x;
 		local[v] += corner.y * size.y;
 		normal[axis] = select(-1.0, 1.0, positive);
+		local.y -= lowered_top(hi, local.y - base.y);
 	}
 
 	// Textures run along the world's vertical on side faces.

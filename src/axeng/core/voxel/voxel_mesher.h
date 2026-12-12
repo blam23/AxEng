@@ -41,12 +41,17 @@ namespace ax::voxel
 		bool cutout{ false };
 		VoxelShape shape{ VoxelShape::Cube };
 		VoxelSway sway{ VoxelSway::None };
+		// A partly filled cube (a shallow liquid): 0 is a whole cube; 1..15 puts its top at topHeight / 16 of the voxel. The
+		// top is whole again when the voxel above is of the same non-zero translucent group (liquid falling into liquid).
+		// Faces against a neighbour of the same group are kept where that neighbour's top is lower.
+		std::uint8_t topHeight{ 0 };
 	};
 
 	// Bits (little end first), in two 32-bit words:
 	//   lo: x 6, y 6, z 6 (the quad's minimum voxel), width - 1: 5, height - 1: 5, face 3
 	//   hi: ambient occlusion 8 (2 bits a corner, 0 darkest .. 3 open; corners (0,0) (1,0) (1,1) (0,1) in the face's
-	//       (u, v) axes), texture layer 16, sway 2 (VoxelSway), flipped 1 (a cross plane's back side), cutout 1, spare 4.
+	//       (u, v) axes), texture layer 16, sway 2 (VoxelSway), flipped 1 (a cross plane's back side), cutout 1,
+	//       inset 4 (sixteenths the top edge is lowered by: a partly filled cube's faces, never merged, so one voxel tall).
 	// A face of axis d spans u = (d + 1) % 3 and v = (d + 2) % 3. Faces 6 and 7 (CrossA, CrossB) are a voxel's two
 	// diagonal planes, one voxel wide and high: A from (0, 0) to (1, 1) in x and z, B from (1, 0) to (0, 1).
 	struct VoxelQuad
@@ -54,14 +59,15 @@ namespace ax::voxel
 		std::uint32_t lo{}, hi{};
 
 		static VoxelQuad pack(int x, int y, int z, int width, int height, Face face, std::uint8_t ambient, std::uint16_t layer,
-			VoxelSway sway = VoxelSway::None, bool flipped = false, bool cutout = false) noexcept
+			VoxelSway sway = VoxelSway::None, bool flipped = false, bool cutout = false, int inset = 0) noexcept
 		{
 			return {
 				static_cast<std::uint32_t>(x) | static_cast<std::uint32_t>(y) << 6 | static_cast<std::uint32_t>(z) << 12
 					| static_cast<std::uint32_t>(width - 1) << 18 | static_cast<std::uint32_t>(height - 1) << 23
 					| static_cast<std::uint32_t>(face) << 28,
 				static_cast<std::uint32_t>(ambient) | static_cast<std::uint32_t>(layer) << 8
-					| static_cast<std::uint32_t>(sway) << 24 | (flipped ? 1u << 26 : 0u) | (cutout ? 1u << 27 : 0u),
+					| static_cast<std::uint32_t>(sway) << 24 | (flipped ? 1u << 26 : 0u) | (cutout ? 1u << 27 : 0u)
+					| static_cast<std::uint32_t>(inset & 15) << 28,
 			};
 		}
 		int x() const noexcept { return static_cast<int>(lo & 63); }
@@ -75,6 +81,7 @@ namespace ax::voxel
 		VoxelSway sway() const noexcept { return static_cast<VoxelSway>((hi >> 24) & 3); }
 		bool flipped() const noexcept { return ((hi >> 26) & 1) != 0; }
 		bool cutout() const noexcept { return ((hi >> 27) & 1) != 0; }
+		int inset() const noexcept { return static_cast<int>((hi >> 28) & 15); }
 		bool operator==(const VoxelQuad&) const noexcept = default;
 	};
 	static_assert(sizeof(VoxelQuad) == 8);

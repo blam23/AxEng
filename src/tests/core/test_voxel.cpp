@@ -219,6 +219,48 @@ TEST(VoxelMesher, TranslucentGroupsHideInnerFaces)
 	EXPECT_EQ(waterWater, 0);
 }
 
+TEST(VoxelMesher, PartlyFilledLiquidLowersItsTop)
+{
+	// Block 5: the same liquid as block 3, half full.
+	auto look{ appearances() };
+	look.resize(6);
+	look[5] = look[3];
+	look[5].topHeight = 8;
+	VoxelChunk chunk{};
+	chunk.set(0, 0, 0, 3);	// full
+	chunk.set(1, 0, 0, 5);	// half, open above
+	chunk.set(2, 0, 0, 5);	// half, under more of the liquid: whole
+	chunk.set(2, 1, 0, 3);
+	chunk.set(4, 0, 0, 5);	// half, under stone: its top still shows
+	chunk.set(4, 1, 0, 1);
+	std::array<const VoxelChunk*, 27> chunks{};
+	chunks[13] = &chunk;
+	auto padded{ std::make_unique<PaddedBlocks>() };
+	gather_padded(chunks, *padded);
+	VoxelMesh mesh{};
+	mesh_chunk(*padded, look, mesh);
+	int fullSideTowardsHalf{}, halfSideTowardsFull{}, wholeTop{}, coveredTop{};
+	for (const auto& quad : mesh.translucent)
+	{
+		if (quad.face() == Face::PosX && quad.x() == 0) ++fullSideTowardsHalf;
+		if (quad.face() == Face::NegX && quad.x() == 1) ++halfSideTowardsFull;
+		if (quad.face() == Face::PosY && quad.x() == 1) EXPECT_EQ(quad.inset(), 8);
+		if (quad.face() == Face::PosX && quad.x() == 2 && quad.y() == 0) wholeTop += quad.inset() == 0 ? 1 : 0;
+		if (quad.face() == Face::PosY && quad.x() == 4 && quad.y() == 0) coveredTop += quad.inset() == 8 ? 1 : 0;
+		// Lowered faces never merge (only their top edge is lowered).
+		if (quad.inset() != 0)
+		{
+			EXPECT_EQ(quad.width(), 1);
+			EXPECT_EQ(quad.height(), 1);
+		}
+	}
+	// The full block shows its side above the half one; the half one hides its side against the full one.
+	EXPECT_EQ(fullSideTowardsHalf, 1);
+	EXPECT_EQ(halfSideTowardsFull, 0);
+	EXPECT_EQ(wholeTop, 1);
+	EXPECT_EQ(coveredTop, 1);
+}
+
 TEST(VoxelMesher, CutoutFacesGoWithTheOpaqueOnes)
 {
 	auto look{ appearances() };
