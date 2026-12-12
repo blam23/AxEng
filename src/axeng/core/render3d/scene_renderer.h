@@ -309,8 +309,10 @@ namespace ax
 			// (the pair swaps each frame; cloudHistoryIndex is the one written) and upsampled from there.
 			gpu::TrackedTexture cloudImage{}, shaftImage{};
 			wgpu::TextureView cloudImageView{}, shaftImageView{};
-			std::array<gpu::TrackedTexture, 2> cloudHistory{};
-			std::array<wgpu::TextureView, 2> cloudHistoryViews{};
+			// Each history texel's scene depth is kept beside it, so a texel is only blended with history drawn at a
+			// matching depth (not the geometry's next to it, which cuts the clouds short).
+			std::array<gpu::TrackedTexture, 2> cloudHistory{}, cloudDepthHistory{};
+			std::array<wgpu::TextureView, 2> cloudHistoryViews{}, cloudDepthHistoryViews{};
 			std::array<wgpu::BindGroup, 2> cloudResolveGroups{}, cloudUpsampleGroups{};
 			wgpu::BindGroup shaftUpsampleGroup{};
 			std::uint32_t cloudHistoryIndex{};

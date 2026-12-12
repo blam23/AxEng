@@ -461,14 +461,31 @@ namespace ax
 			m_cloudUpsamplePipeline = create_fullscreen(device, "SceneCloudUpsample", upsampleShader, "vs_upsample", "fs_upsample",
 				upsampleLayout, hdr_format, &premultiplied);
 			{
-				const std::array resolveEntries{ texture_entry(0, fragment), texture_entry(1, fragment), sampler_entry(2, fragment),
+				const std::array resolveEntries{ texture_entry(0, fragment), texture_entry(1, fragment),
+					texture_entry(2, fragment, wgpu::TextureSampleType::UnfilterableFloat),
 					texture_entry(3, fragment, wgpu::TextureSampleType::Depth) };
 				m_cloudResolveLayout = create_layout(device, "SceneCloudResolve", resolveEntries);
 				const std::array resolveLayouts{ m_frameLayout, m_cloudResolveLayout };
 				std::string resolveSource{ common_shader_source() };
 				resolveSource.append(text(s_cloud_resolve_shader, sizeof(s_cloud_resolve_shader)));
-				m_cloudResolvePipeline = create_fullscreen(device, "SceneCloudResolve", create_shader(device, resolveSource, "SceneCloudResolve"),
-					"vs_resolve", "fs_resolve", create_pipeline_layout(device, resolveLayouts), hdr_format, nullptr);
+				const auto resolveShader{ create_shader(device, resolveSource, "SceneCloudResolve") };
+				std::array<wgpu::ColorTargetState, 2> resolveTargets{};
+				resolveTargets[0].format = hdr_format;
+				resolveTargets[1].format = wgpu::TextureFormat::R32Float;
+				wgpu::FragmentState resolveFragment{};
+				resolveFragment.module = resolveShader;
+				resolveFragment.entryPoint = "fs_resolve";
+				resolveFragment.targetCount = resolveTargets.size();
+				resolveFragment.targets = resolveTargets.data();
+				wgpu::RenderPipelineDescriptor resolveDesc{};
+				resolveDesc.label = "SceneCloudResolve";
+				resolveDesc.layout = create_pipeline_layout(device, resolveLayouts);
+				resolveDesc.vertex.module = resolveShader;
+				resolveDesc.vertex.entryPoint = "vs_resolve";
+				resolveDesc.primitive.topology = wgpu::PrimitiveTopology::TriangleList;
+				resolveDesc.multisample.count = 1;
+				resolveDesc.fragment = &resolveFragment;
+				m_cloudResolvePipeline = device.CreateRenderPipeline(&resolveDesc);
 			}
 			m_shaftUpsamplePipeline = create_fullscreen(device, "SceneShaftUpsample", upsampleShader, "vs_upsample", "fs_upsample",
 				upsampleLayout, hdr_format, &additive);
@@ -766,12 +783,15 @@ namespace ax
 		{
 			view.cloudHistory[index] = create_target(m_device, "SceneCloudHistory", halfWidth, halfHeight, hdr_format, attach);
 			view.cloudHistoryViews[index] = view.cloudHistory[index].CreateView();
+			view.cloudDepthHistory[index] = create_target(m_device, "SceneCloudDepthHistory", halfWidth, halfHeight,
+				wgpu::TextureFormat::R32Float, attach);
+			view.cloudDepthHistoryViews[index] = view.cloudDepthHistory[index].CreateView();
 		}
 		for (std::size_t index{}; index < 2; ++index)
 		{
 			view.cloudResolveGroups[index] = create_group(m_device, m_cloudResolveLayout,
-				std::array{ bind(0, view.cloudImageView), bind(1, view.cloudHistoryViews[1 - index]), bind(2, m_linearSampler),
-					bind(3, view.depthView) });
+				std::array{ bind(0, view.cloudImageView), bind(1, view.cloudHistoryViews[1 - index]),
+					bind(2, view.cloudDepthHistoryViews[1 - index]), bind(3, view.depthView) });
 			view.cloudUpsampleGroups[index] = create_group(m_device, m_upsampleLayout,
 				std::array{ bind(0, view.depthView), bind(1, view.cloudHistoryViews[index]) });
 		}
@@ -1077,11 +1097,12 @@ namespace ax
 			// Blend with last frame's clouds into the other history image.
 			const auto written{ view.cloudHistoryIndex };
 			{
-				const auto resolved{ attachment(view.cloudHistoryViews[written], true, { 0.0, 0.0, 0.0, 0.0 }) };
+				const std::array resolved{ attachment(view.cloudHistoryViews[written], true, { 0.0, 0.0, 0.0, 0.0 }),
+					attachment(view.cloudDepthHistoryViews[written], true, { 0.0, 0.0, 0.0, 0.0 }) };
 				wgpu::RenderPassDescriptor passDesc{};
 				passDesc.label = "SceneCloudResolve";
-				passDesc.colorAttachmentCount = 1;
-				passDesc.colorAttachments = &resolved;
+				passDesc.colorAttachmentCount = resolved.size();
+				passDesc.colorAttachments = resolved.data();
 				passDesc.timestampWrites = timing("GPU ms: 3D cloud resolve");
 				auto pass{ encoder.BeginRenderPass(&passDesc) };
 				pass.SetPipeline(m_cloudResolvePipeline);
