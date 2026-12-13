@@ -120,7 +120,8 @@ namespace ax
 		// so a drift that only ever grows stays exact.
 		glm::dvec2 cloudOffset{ 0.0 };
 		// 3D precipitation around the camera: intensity (0 none .. 1 heavy), snowMix (0 rain .. 1 snow),
-		// and innerRadius (distance from camera where particles fade in, raised when sheltered under cover).
+		// and innerRadius (distance from camera where particles fade in). Open ground (by the precipitation cover, see
+		// PrecipitationCover, else by its sky light) looks wet with splashes in rain, and whitens on top in snow.
 		float precipitation{ 0.0f };
 		float precipitationSnow{ 0.0f };
 		float precipitationInnerRadius{ 1.5f };
@@ -169,6 +170,19 @@ namespace ax
 		// texels * texels values, row by row along x then z: x coverage (0..1), y density (as SceneEnvironment::cloudDensity),
 		// z darkness (0..1), w precipitation (0 none .. 1 heavy).
 		std::vector<glm::vec4> weather{};
+	};
+
+	// What stops precipitation round the camera (SceneRenderer::set_precipitation_cover): for each world column of a grid,
+	// the height (world Y) of the top of the highest thing that rain and snow cannot pass, glass roofs included. Particles
+	// below it are not drawn, and surfaces below it stay dry. Outside the grid, or without one, surfaces go by their sky
+	// light and particles fall everywhere.
+	struct PrecipitationCover
+	{
+		static constexpr std::uint32_t texels{ 128 };
+		// Texel (0, 0)'s world column.
+		glm::ivec2 origin{};
+		// texels * texels heights, row by row along x then z; open sky is any height below the world (such as -1e9).
+		std::vector<float> tops{};
 	};
 
 	// A light at a point, set per frame with SceneRenderer::point_lights().
@@ -362,6 +376,9 @@ namespace ax
 		// CloudWeatherMap::texels squared values clears it, so the environment's weather holds everywhere.
 		void set_cloud_weather(const CloudWeatherMap&);
 		bool has_cloud_weather() const noexcept { return m_cloudWeatherActive; }
+		// What stops precipitation round the camera (see PrecipitationCover); a cover without PrecipitationCover::texels
+		// squared heights clears it.
+		void set_precipitation_cover(const PrecipitationCover&);
 		// This frame's point lights (the nearest max_point_lights to each view are used); the caller refills them.
 		std::vector<ScenePointLight>& point_lights() noexcept { return m_pointLights; }
 		// Voxel-traced indirect lighting volume around the camera (off by default).
@@ -588,6 +605,11 @@ namespace ax
 		glm::dvec2 m_cloudWeatherOrigin{};
 		double m_cloudWeatherCell{ 1.0 };
 		bool m_cloudWeatherActive{ false };
+		// The precipitation cover (PrecipitationCover), in every view's frame group.
+		gpu::TrackedTexture m_precipCover{};
+		wgpu::TextureView m_precipCoverView{};
+		glm::ivec2 m_precipCoverOrigin{};
+		bool m_precipCoverActive{ false };
 		std::array<glm::mat4, shadow_cascades> cascade_matrices(const Camera3D&, float aspect, const glm::vec3& sun, std::uint32_t resolution,
 			glm::vec4& splits, glm::vec4& texels) const;
 

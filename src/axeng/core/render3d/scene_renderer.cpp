@@ -109,8 +109,9 @@ namespace
 		glm::vec4 indirectOffset;
 		glm::ivec4 indirectOrigin;
 		glm::vec4 cloudWeather;
+		glm::vec4 precipitationCover;
 	};
-	static_assert(sizeof(FrameGpu) == 10 * 64 + 31 * 16);
+	static_assert(sizeof(FrameGpu) == 10 * 64 + 32 * 16);
 
 	// struct PointLight in scene_common.wgsl.
 	struct PointLightGpu
@@ -209,6 +210,8 @@ namespace
 	// The smallest bloom level's shorter side, and the most levels.
 	constexpr std::uint32_t s_bloom_smallest{ 8 };
 	constexpr std::uint32_t s_bloom_levels{ 6 };
+	// Rain streaks and snowflakes drawn round the camera at full precipitation (scene_weather.wgsl).
+	constexpr std::uint32_t s_precipitation_particles{ 32768 };
 	// The share of this frame blended into a still pixel's history.
 	constexpr float s_taa_blend{ 0.05f };
 
@@ -443,7 +446,7 @@ namespace ax
 		{
 			// Lighting is read where surfaces are shaded, and by compute passes lighting the world.
 			constexpr auto lit{ wgpu::ShaderStage::Fragment | wgpu::ShaderStage::Compute };
-			std::array<wgpu::BindGroupLayoutEntry, 13> entries{};
+			std::array<wgpu::BindGroupLayoutEntry, 14> entries{};
 			entries[0] = buffer_entry(0, wgpu::ShaderStage::Vertex | wgpu::ShaderStage::Fragment | wgpu::ShaderStage::Compute,
 				wgpu::BufferBindingType::Uniform);
 			entries[0].buffer.minBindingSize = sizeof(FrameGpu);
@@ -471,6 +474,7 @@ namespace ax
 			constexpr auto anywhere{ wgpu::ShaderStage::Vertex | wgpu::ShaderStage::Fragment | wgpu::ShaderStage::Compute };
 			entries[11] = texture_entry(11, anywhere);
 			entries[12] = sampler_entry(12, anywhere);
+			entries[13] = texture_entry(13, anywhere, wgpu::TextureSampleType::UnfilterableFloat);
 			m_frameLayout = create_layout(device, "SceneFrame", entries);
 			const std::array shadowEntries{ entries[0], entries[11], entries[12] };
 			m_shadowFrameLayout = create_layout(device, "SceneShadowFrame", shadowEntries);
@@ -491,6 +495,9 @@ namespace ax
 			m_cloudWeather = create_target(device, "SceneCloudWeather", CloudWeatherMap::texels, CloudWeatherMap::texels,
 				wgpu::TextureFormat::RGBA16Float, wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::CopyDst);
 			m_cloudWeatherView = m_cloudWeather.CreateView();
+			m_precipCover = create_target(device, "ScenePrecipitationCover", PrecipitationCover::texels, PrecipitationCover::texels,
+				wgpu::TextureFormat::R32Float, wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::CopyDst);
+			m_precipCoverView = m_precipCover.CreateView();
 		}
 		const bool indirectReady{ m_indirect.init(device, queue, m_shadowFrameLayout, common_shader_source()) };
 		{
@@ -730,6 +737,21 @@ namespace ax
 		m_queue.WriteTexture(&destination, halves.data(), halves.size() * sizeof(std::uint64_t), &layout, &size);
 	}
 
+	void SceneRenderer::set_precipitation_cover(const PrecipitationCover& cover)
+	{
+		constexpr std::size_t count{ std::size_t{ PrecipitationCover::texels } * PrecipitationCover::texels };
+		m_precipCoverActive = ready() && cover.tops.size() == count;
+		if (!m_precipCoverActive) return;
+		m_precipCoverOrigin = cover.origin;
+		wgpu::TexelCopyTextureInfo destination{};
+		destination.texture = m_precipCover;
+		wgpu::TexelCopyBufferLayout layout{};
+		layout.bytesPerRow = PrecipitationCover::texels * sizeof(float);
+		layout.rowsPerImage = PrecipitationCover::texels;
+		const wgpu::Extent3D size{ PrecipitationCover::texels, PrecipitationCover::texels, 1 };
+		m_queue.WriteTexture(&destination, cover.tops.data(), cover.tops.size() * sizeof(float), &layout, &size);
+	}
+
 	void SceneRenderer::shutdown()
 	{
 		m_indirect.shutdown();
@@ -843,7 +865,7 @@ namespace ax
 			bind(3, view.pointLightBuffer, sizeof(PointLightGpu) * max_point_lights), bind(4, view.cloudShadowView), bind(5, m_linearSampler),
 			bind(6, view.shadowTintView), bind(7, view.pointShadowView), bind(8, view.pointShadowMatrices, sizeof(glm::mat4) * point_shadow_layers),
 			bind(9, m_indirect.state(), m_indirect.state_bytes()), bind(10, m_indirect.voxels_view()), bind(11, m_cloudWeatherView),
-			bind(12, m_linearSampler) };
+			bind(12, m_linearSampler), bind(13, m_precipCoverView) };
 		view.frameGroup = create_group(m_device, m_frameLayout, entries);
 		const std::array shadowEntries{ entries[0], entries[11], entries[12] };
 		view.shadowFrameGroup = create_group(m_device, m_shadowFrameLayout, shadowEntries);
@@ -1400,7 +1422,11 @@ namespace ax
 			.indirectOffset = { glm::vec3{ camera.position - glm::dvec3{ indirectOrigin } }, indirectActive ? 1.0f : 0.0f },
 			.indirectOrigin = { indirectOrigin, 0 },
 			.cloudWeather = {},
+			.precipitationCover = {},
 		};
+		if (m_precipCoverActive)
+			frameData.precipitationCover = { glm::vec2{ glm::dvec2{ m_precipCoverOrigin } - glm::dvec2{ camera.position.x, camera.position.z } },
+				static_cast<float>(camera.position.y), 1.0f };
 		if (m_cloudWeatherActive)
 		{
 			// The map's corner relative to the camera, both in the clouds' own space (world XZ minus the drift).
@@ -1772,7 +1798,7 @@ namespace ax
 			auto pass{ encoder.BeginRenderPass(&passDesc) };
 			if (precip > 0.001f)
 			{
-				const auto instances{ std::max<std::uint32_t>(1, static_cast<std::uint32_t>(4096.0f * precip)) };
+				const auto instances{ std::max<std::uint32_t>(1, static_cast<std::uint32_t>(static_cast<float>(s_precipitation_particles) * precip)) };
 				pass.SetPipeline(m_precipPipeline);
 				pass.SetBindGroup(0, view.frameGroup);
 				pass.Draw(6, instances);

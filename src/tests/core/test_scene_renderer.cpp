@@ -1021,6 +1021,13 @@ TEST_F(SceneRendererTest, PrecipitationAndLightningRender)
 	const auto rain{ render(1.0) };
 	EXPECT_GT(total_luma(rain), total_luma(dry) + 500) << "rain streaks should render";
 
+	// Under cover (a roof over every column round the camera) nothing falls.
+	m_scene.set_precipitation_cover({ .origin = { -64, -64 },
+		.tops = std::vector<float>(std::size_t{ ax::PrecipitationCover::texels } * ax::PrecipitationCover::texels, 1.0e6f) });
+	const auto covered{ render(1.0) };
+	EXPECT_LT(std::abs(total_luma(covered) - total_luma(dry)), 100) << "no rain should fall under cover";
+	m_scene.set_precipitation_cover({});
+
 	env.precipitationSnow = 1.0f;
 	const auto snow{ render(1.0) };
 	EXPECT_GT(total_luma(snow), total_luma(dry) + 500) << "snowflakes should render";

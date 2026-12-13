@@ -548,6 +548,10 @@ fn surface_opaque(in: VoxelOut, n: vec3f, dist: f32) -> Surface
 		tilt *= mix(0.25, 1.0, smoothstep(0.02, 0.35, abs(dot(viewDir, n))));
 		out.height = swell.z;
 	}
+	else if (frame.weather.x > 0.001)
+	{
+		weather_on_ground(&out, in, n, p, dist, true);
+	}
 	out.tilt = tilt;
 	out.normal = n;
 	if (tilt.x != 0.0 || tilt.y != 0.0)
@@ -556,6 +560,56 @@ fn surface_opaque(in: VoxelOut, n: vec3f, dist: f32) -> Surface
 		out.normal = normalize(n + basis.tangent * tilt.x + basis.bitangent * tilt.y);
 	}
 	return out;
+}
+
+// How much rain and snow reach a surface (0 under cover .. 1 open): by the precipitation cover over the column just
+// outside it where that is known, else by its sky light.
+fn weather_reach(in: VoxelOut, n: vec3f) -> f32
+{
+	let open = precipitation_open(in.relative + n * 0.5);
+	return select(smoothstep(0.55, 0.85, in.light.w), open.x, open.y > 0.5);
+}
+
+// Rain and snow on open ground: in rain a surface darkens and turns glossy as it gets wet (tops most), and up close drops
+// splash on its top; in snow its top whitens, patchily in light snow.
+fn weather_on_ground(s: ptr<function, Surface>, in: VoxelOut, n: vec3f, p: vec2f, dist: f32, detail: bool)
+{
+	let reach = weather_reach(in, n) * frame.weather.x;
+	if (reach <= 0.001) { return; }
+	let up = smoothstep(0.5, 0.9, n.y);
+	let rain = reach * (1.0 - frame.weather.y);
+	let snow = reach * frame.weather.y;
+	var albedo = (*s).albedo.rgb;
+	var roughness = (*s).roughness;
+	if (rain > 0.001)
+	{
+		let wet = rain * mix(0.55, 1.0, up);
+		albedo *= 1.0 - 0.4 * wet;
+		roughness = mix(roughness, 0.1, wet * 0.85);
+		if (detail && up > 0.0)
+		{
+			let near = 1.0 - smoothstep(14.0, 32.0, dist);
+			if (near > 0.0)
+			{
+				let t = frame.time.x;
+				let r1 = rain_layer(p, t, 1.1, 2.2, 91u);
+				let r2 = rain_layer(rotate_2d(p, 0.6, 0.8), t, 1.5, 2.6, 37u);
+				let splash = clamp(r1.z + r2.z * 0.8, 0.0, 1.0) * rain * up * near;
+				albedo = mix(albedo, vec3f(0.85, 0.9, 0.95), splash * 0.8);
+				roughness = mix(roughness, 0.05, splash);
+			}
+		}
+	}
+	if (snow > 0.001)
+	{
+		// Patchy cover in sixteenths of a block (one texel of a block's texture), filling in as the snow thickens.
+		let h = lattice_hash(vec3i(vec2i(floor(p * 16.0)), 7));
+		let cover = smoothstep(h - 0.08, h + 0.08, snow * 1.35) * up;
+		albedo = mix(albedo, vec3f(0.88, 0.91, 0.95), cover);
+		roughness = mix(roughness, 0.85, cover);
+	}
+	(*s).albedo = vec4f(albedo, (*s).albedo.a);
+	(*s).roughness = roughness;
 }
 
 // A stable random value in 0..1 for a lattice cell (PCG-style integer hash).
@@ -617,6 +671,10 @@ fn surface_scaled(in: VoxelOut, n: vec3f, cellScale: f32) -> Surface
 		tilt = (a * 0.40 + b * 0.32 + swell.xy * 0.45) * waves;
 		tilt *= mix(0.25, 1.0, smoothstep(0.02, 0.35, abs(dot(viewDir, n))));
 		out.height = swell.z;
+	}
+	else if (frame.weather.x > 0.001)
+	{
+		weather_on_ground(&out, in, n, p, 1e9, false);
 	}
 	out.tilt = tilt;
 	out.normal = n;
@@ -745,7 +803,7 @@ fn surface_translucent(in: VoxelOut, n: vec3f) -> Surface
 		tilt *= mix(0.25, 1.0, smoothstep(0.02, 0.35, abs(dot(viewDir, n))));
 		out.height = swell.z;
 		// Expanding raindrop ripples and impact splashes on open-sky water during rain (none during snow or under cover).
-		let rain = frame.weather.x * (1.0 - frame.weather.y) * smoothstep(0.55, 0.85, in.light.w)
+		let rain = frame.weather.x * (1.0 - frame.weather.y) * weather_reach(in, n)
 			* (1.0 - smoothstep(22.0, 56.0, dist));
 		if (isWaterVolume && rain > 0.005 && abs(n.y) > 0.5)
 		{
