@@ -1117,3 +1117,181 @@ TEST_F(SceneRendererTest, ScreenEffectDrawsTheFrameThroughItsShader)
 	image = render(4.0 / 60.0);
 	EXPECT_TRUE(red(image.at(at.x, at.y)));
 }
+
+TEST_F(SceneRendererTest, IndirectLightBouncesSunColour)
+{
+	// A sunlit red floor beneath a shadowed white ceiling: with indirect light on, the underside of the white ceiling
+	// picks up warm red bounce light from the floor.
+	constexpr std::uint32_t texSize{ 4 };
+	constexpr std::size_t layerBytes{ texSize * texSize * 4 };
+	std::vector<std::uint8_t> colours(2 * layerBytes), details(2 * layerBytes);
+	for (std::size_t i{}; i < texSize * texSize; ++i)
+	{
+		// Layer 0: red floor
+		colours[i * 4 + 0] = 240; colours[i * 4 + 1] = 20; colours[i * 4 + 2] = 20; colours[i * 4 + 3] = 255;
+		// Layer 1: white ceiling
+		colours[layerBytes + i * 4 + 0] = 230; colours[layerBytes + i * 4 + 1] = 230;
+		colours[layerBytes + i * 4 + 2] = 230; colours[layerBytes + i * 4 + 3] = 255;
+		// Flat normal, rough matte finish
+		for (std::size_t l{}; l < 2; ++l)
+		{
+			details[l * layerBytes + i * 4 + 0] = 128;
+			details[l * layerBytes + i * 4 + 1] = 128;
+			details[l * layerBytes + i * 4 + 2] = 240;
+			details[l * layerBytes + i * 4 + 3] = 0;
+		}
+	}
+	m_voxels.set_textures(texSize, texSize, 2, colours, details);
+	std::array<ax::VoxelMaterial, 2> mats{};
+	m_voxels.set_materials(mats);
+
+	auto chunk{ std::make_shared<ax::voxel::VoxelChunk>() };
+	// Large red floor at y=1, and a white ceiling slab at y=5 covering x=10..20, z=10..20 (sun comes from the side).
+	for (int z{ 2 }; z < 30; ++z)
+		for (int x{ 2 }; x < 30; ++x)
+			chunk->set(x, 1, z, 1);
+	for (int z{ 12 }; z < 20; ++z)
+		for (int x{ 12 }; x < 20; ++x)
+			chunk->set(x, 5, z, 2);
+
+	std::array<ax::voxel::BlockAppearance, 3> appearance{};
+	appearance[1] = { .layers = { 0, 0, 0, 0, 0, 0 }, .visible = true, .opaque = true };
+	appearance[2] = { .layers = { 1, 1, 1, 1, 1, 1 }, .visible = true, .opaque = true };
+	ax::voxel::PaddedBlocks padded{};
+	std::array<const ax::voxel::VoxelChunk*, 27> neighbours{};
+	neighbours[13] = chunk.get();
+	ax::voxel::gather_padded(neighbours, padded);
+	ax::voxel::VoxelMesh voxelMesh{};
+	ax::voxel::mesh_chunk(padded, appearance, voxelMesh);
+	const auto mesh{ m_voxels.upload(voxelMesh) };
+	ASSERT_NE(mesh, ax::invalid_voxel_mesh);
+
+	auto& env{ m_scene.environment() };
+	env.temporalAntiAliasing = false;
+	env.tonemap.autoExposure = false;
+	env.tonemap.bloom = false;
+	env.clouds = false;
+	env.lightShafts = 0.0f;
+	env.reflections = false;
+	env.ambient = { 0.06f, 0.06f, 0.06f };
+	env.sunDirection = glm::normalize(glm::vec3{ 0.7f, 0.55f, 0.3f });
+	env.sunColour = { 6.0f, 6.0f, 6.0f };
+
+	// Camera looking up at the underside of the white ceiling at (16, 5, 16).
+	m_scene.camera().position = { 16.0, 2.5, 19.5 };
+	m_scene.camera().yaw = 0.0f;
+	m_scene.camera().pitch = 0.65f;
+
+	const auto draw{ [&]() { m_voxels.draw(mesh, glm::dmat4{ 1.0 }, glm::vec3{ 0.0f }, glm::vec3{ 32.0f }); } };
+	draw();
+	const auto offImage{ render(0.0) };
+	const auto offPixel{ offImage.at(64, 64) };
+	EXPECT_LE(std::abs(offPixel[0] - offPixel[2]), 5);
+
+	auto& indirect{ m_scene.indirect_light() };
+	std::array<ax::IndirectMaterial, 3> indirectMats{
+		ax::IndirectMaterial{ .colour = {}, .kind = ax::IndirectKind::Empty },
+		ax::IndirectMaterial{ .colour = { 0.9f, 0.04f, 0.04f }, .kind = ax::IndirectKind::Solid },
+		ax::IndirectMaterial{ .colour = { 0.85f, 0.85f, 0.85f }, .kind = ax::IndirectKind::Solid },
+	};
+	indirect.set_materials(indirectMats);
+	indirect.set_source([chunk](ax::voxel::ChunkCoord coord) -> std::shared_ptr<const ax::voxel::VoxelChunk>
+	{
+		if (coord == ax::voxel::ChunkCoord{ 0, 0, 0 }) return chunk;
+		return nullptr;
+	});
+	indirect.rays = 8;
+	indirect.enabled = true;
+
+	Image onImage{};
+	for (int f{ 1 }; f <= 24; ++f)
+	{
+		draw();
+		onImage = render(static_cast<double>(f) / 60.0);
+	}
+	const auto onPixel{ onImage.at(64, 64) };
+	EXPECT_GT(onPixel[0], onPixel[2] + 15) << "white ceiling should pick up red bounce light (r=" << onPixel[0]
+		<< ", g=" << onPixel[1] << ", b=" << onPixel[2] << ")";
+}
+
+TEST_F(SceneRendererTest, IndirectLightTintsThroughGlass)
+{
+	// A white box enclosed on 5 sides with a green tinted glass front wall: sky light entering through the glass tints
+	// the interior white back wall green.
+	constexpr std::uint32_t texSize{ 4 };
+	constexpr std::size_t layerBytes{ texSize * texSize * 4 };
+	std::vector<std::uint8_t> colours(layerBytes), details(layerBytes);
+	for (std::size_t i{}; i < texSize * texSize; ++i)
+	{
+		colours[i * 4 + 0] = 235; colours[i * 4 + 1] = 235; colours[i * 4 + 2] = 235; colours[i * 4 + 3] = 255;
+		details[i * 4 + 0] = 128; details[i * 4 + 1] = 128; details[i * 4 + 2] = 240; details[i * 4 + 3] = 0;
+	}
+	m_voxels.set_textures(texSize, texSize, 1, colours, details);
+	std::array<ax::VoxelMaterial, 1> mats{};
+	m_voxels.set_materials(mats);
+
+	auto chunk{ std::make_shared<ax::voxel::VoxelChunk>() };
+	// Hollow room at x=12..19, y=10..17, z=10..17: solid white walls/floor/ceiling, green glass on the +Z wall (z=17).
+	for (int y{ 10 }; y <= 17; ++y)
+		for (int z{ 10 }; z <= 17; ++z)
+			for (int x{ 12 }; x <= 19; ++x)
+			{
+				const bool onWall{ x == 12 || x == 19 || y == 10 || y == 17 || z == 10 };
+				if (onWall) chunk->set(x, y, z, 1);
+				else if (z == 17) chunk->set(x, y, z, 2);
+			}
+
+	// Only mesh the solid white walls (block 1) so the camera inside looks directly at the back wall (z=10).
+	std::array<ax::voxel::BlockAppearance, 3> appearance{};
+	appearance[1] = { .layers = { 0, 0, 0, 0, 0, 0 }, .visible = true, .opaque = true };
+	ax::voxel::PaddedBlocks padded{};
+	std::array<const ax::voxel::VoxelChunk*, 27> neighbours{};
+	neighbours[13] = chunk.get();
+	ax::voxel::gather_padded(neighbours, padded);
+	ax::voxel::VoxelMesh voxelMesh{};
+	ax::voxel::mesh_chunk(padded, appearance, voxelMesh);
+	const auto mesh{ m_voxels.upload(voxelMesh) };
+	ASSERT_NE(mesh, ax::invalid_voxel_mesh);
+
+	auto& env{ m_scene.environment() };
+	env.temporalAntiAliasing = false;
+	env.tonemap.autoExposure = false;
+	env.tonemap.bloom = false;
+	env.clouds = false;
+	env.lightShafts = 0.0f;
+	env.reflections = false;
+	env.ambient = { 0.9f, 0.9f, 0.9f };
+	env.sunColour = { 0.0f, 0.0f, 0.0f };
+
+	// Camera inside the room looking at the back wall (z=11 face, facing +Z).
+	m_scene.camera().position = { 16.0, 14.0, 15.0 };
+	m_scene.camera().yaw = 0.0f;
+	m_scene.camera().pitch = 0.0f;
+
+	auto& indirect{ m_scene.indirect_light() };
+	std::array<ax::IndirectMaterial, 3> indirectMats{
+		ax::IndirectMaterial{ .colour = {}, .kind = ax::IndirectKind::Empty },
+		ax::IndirectMaterial{ .colour = { 0.85f, 0.85f, 0.85f }, .kind = ax::IndirectKind::Solid },
+		ax::IndirectMaterial{ .colour = { 0.04f, 0.95f, 0.04f }, .kind = ax::IndirectKind::Tint },
+	};
+	indirect.set_materials(indirectMats);
+	indirect.set_source([chunk](ax::voxel::ChunkCoord coord) -> std::shared_ptr<const ax::voxel::VoxelChunk>
+	{
+		if (coord == ax::voxel::ChunkCoord{ 0, 0, 0 }) return chunk;
+		return nullptr;
+	});
+	indirect.rays = 8;
+	indirect.enabled = true;
+
+	Image image{};
+	for (int f{ 1 }; f <= 24; ++f)
+	{
+		m_voxels.draw(mesh, glm::dmat4{ 1.0 }, glm::vec3{ 0.0f }, glm::vec3{ 32.0f });
+		image = render(static_cast<double>(f) / 60.0);
+	}
+	const auto px{ image.at(64, 64) };
+	EXPECT_GT(px[1], px[0] + 15) << "interior wall should be tinted green through glass (r=" << px[0]
+		<< ", g=" << px[1] << ", b=" << px[2] << ")";
+	EXPECT_GT(px[1], px[2] + 15) << "interior wall should be tinted green through glass (r=" << px[0]
+		<< ", g=" << px[1] << ", b=" << px[2] << ")";
+}

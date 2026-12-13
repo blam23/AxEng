@@ -35,6 +35,8 @@ struct Frame
 	moonLight: vec4f,	// xyz: towards what lights the moon (its phase)
 	twilight: vec4f,	// xyz: towards the sun, even below the horizon; w: the sunrise or sunset glow's strength (0 none)
 	shadowTint: vec4f,	// x: 1 when the shadow tint maps are drawn (translucent casters colour the sun's light); yzw: unused
+	indirectOffset: vec4f,	// xyz: camera position relative to the indirect volume's origin; w: 1 when active (0 off)
+	indirectOrigin: vec4i,	// xyz: the indirect volume's least corner in world voxels; w: unused
 };
 
 struct PointLight
@@ -56,6 +58,9 @@ struct PointLight
 // Shadowed point lights' cubes: six layers each (+X, -X, +Y, -Y, +Z, -Z), and each layer's camera-relative view-projection.
 @group(0) @binding(7) var pointShadowMap: texture_depth_2d_array;
 @group(0) @binding(8) var<storage, read> pointShadowMatrices: array<mat4x4f>;
+// Indirect light volume (IndirectLight): per-voxel gathered light and direction, and the wrapped 3D voxel material volume.
+@group(0) @binding(9) var<storage, read> indirectState: array<vec4u>;
+@group(0) @binding(10) var indirectVoxels: texture_3d<f32>;
 
 const pi = 3.14159265;
 
@@ -643,4 +648,83 @@ fn pixel_noise(pixel: vec2f) -> f32
 {
 	let p = pixel + vec2f(5.588238, 5.588238) * (frame.time.z % 64.0);
 	return fract(52.9829189 * fract(dot(p, vec2f(0.06711056, 0.00583715))));
+}
+
+// Indirect light volume helpers (keep indirect_size in step with ax::IndirectLight::size).
+const indirect_size = vec3i(128, 64, 128);
+
+fn indirect_wrap(world: vec3i) -> vec3i
+{
+	return vec3i(world.x & 127, world.y & 63, world.z & 127);
+}
+
+fn indirect_index(wrapped: vec3i) -> u32
+{
+	return u32(wrapped.x) + 128u * (u32(wrapped.z) + 128u * u32(wrapped.y));
+}
+
+fn indirect_tag(world: vec3i) -> u32
+{
+	let kx = u32(world.x >> 7u) & 0x3FFu;
+	let ky = u32(world.y >> 6u) & 0x3FFu;
+	let kz = u32(world.z >> 7u) & 0x3FFu;
+	return kx | (ky << 10u) | (kz << 20u) | 0x80000000u;
+}
+
+fn indirect_eval(irradiance: vec3f, dir: vec3f, n: vec3f) -> vec3f
+{
+	let directional = clamp(1.0 + dot(n, dir) * 0.65, 0.25, 1.65);
+	return irradiance * directional;
+}
+
+// Samples indirect light for a surface at camera-relative `relative` with geometric normal `geomNormal` and shading
+// normal `shadeNormal`, reading only open voxels in front of the surface so light does not leak through walls.
+// Falls back smoothly to `fallback` outside the volume, while disabled, or where voxels have not gathered light yet.
+fn indirect_light(relative: vec3f, geomNormal: vec3f, shadeNormal: vec3f, fallback: vec3f, occlusion: f32) -> vec3f
+{
+	if (frame.indirectOffset.w < 0.5) { return fallback; }
+	let local = relative + frame.indirectOffset.xyz;
+	let margin = min(local, vec3f(indirect_size) - local);
+	let edgeFade = clamp(min(min(margin.x, margin.y), margin.z) / 8.0, 0.0, 1.0);
+	if (edgeFade <= 0.0) { return fallback; }
+
+	let samplePos = local + geomNormal * 0.5;
+	let p = samplePos - vec3f(0.5);
+	let base = vec3i(floor(p));
+	let f = fract(p);
+
+	var sum = vec3f(0.0);
+	var totalWeight = 0.0;
+	for (var dy = 0; dy <= 1; dy++)
+	{
+		let wy = select(1.0 - f.y, f.y, dy == 1);
+		for (var dz = 0; dz <= 1; dz++)
+		{
+			let wz = select(1.0 - f.z, f.z, dz == 1);
+			for (var dx = 0; dx <= 1; dx++)
+			{
+				let wx = select(1.0 - f.x, f.x, dx == 1);
+				let w = wx * wy * wz;
+				if (w <= 1e-5) { continue; }
+				let cell = base + vec3i(dx, dy, dz);
+				if (any(cell < vec3i(0)) || any(cell >= indirect_size)) { continue; }
+				let toCenter = (vec3f(cell) + vec3f(0.5)) - local;
+				if (dot(toCenter, geomNormal) < -0.05) { continue; }
+				let world = frame.indirectOrigin.xyz + cell;
+				let wrapped = indirect_wrap(world);
+				if (textureLoad(indirectVoxels, wrapped, 0).a > 0.75) { continue; }
+				let state = indirectState[indirect_index(wrapped)];
+				if (state.w != indirect_tag(world)) { continue; }
+				let rg = unpack2x16float(state.x);
+				let bw = unpack2x16float(state.y);
+				let dir = unpack4x8snorm(state.z).xyz;
+				sum += indirect_eval(vec3f(rg.x, rg.y, bw.x), dir, shadeNormal) * w;
+				totalWeight += w;
+			}
+		}
+	}
+	if (totalWeight <= 1e-4) { return fallback; }
+	let floorAmbient = frame.ambient.rgb * frame.lighting.y;
+	let gathered = max(sum / totalWeight, floorAmbient) * occlusion;
+	return mix(fallback, gathered, edgeFade);
 }

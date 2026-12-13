@@ -6,6 +6,7 @@
 // Window::get_scene_underlay_event_handler(). See docs/3d.md.
 
 #include "axeng/core/render3d/camera3d.h"
+#include "axeng/core/render3d/indirect_light.h"
 #include "axeng/debug/gpu_memory.h"
 
 #include <glm/glm.hpp>
@@ -340,6 +341,9 @@ namespace ax
 		const SceneEnvironment& environment() const noexcept { return m_environment; }
 		// This frame's point lights (the nearest max_point_lights to each view are used); the caller refills them.
 		std::vector<ScenePointLight>& point_lights() noexcept { return m_pointLights; }
+		// Voxel-traced indirect lighting volume around the camera (off by default).
+		IndirectLight& indirect_light() noexcept { return m_indirect; }
+		const IndirectLight& indirect_light() const noexcept { return m_indirect; }
 
 		// For layers: the frame group's layout, and WGSL to put before their own source (struct Frame, its binding at
 		// group 0, struct SceneSurface, fog and lighting helpers).
@@ -578,5 +582,6 @@ namespace ax
 		ViewTargets m_main{};
 		std::vector<InsetSlot> m_insets{};
 		SceneInsetId m_nextInset{ 1 };
+		IndirectLight m_indirect{};
 	};
 }

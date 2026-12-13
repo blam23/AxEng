@@ -105,8 +105,10 @@ namespace
 		glm::vec4 moonLight;
 		glm::vec4 twilight;
 		glm::vec4 shadowTint;
+		glm::vec4 indirectOffset;
+		glm::ivec4 indirectOrigin;
 	};
-	static_assert(sizeof(FrameGpu) == 10 * 64 + 28 * 16);
+	static_assert(sizeof(FrameGpu) == 10 * 64 + 30 * 16);
 
 	// struct PointLight in scene_common.wgsl.
 	struct PointLightGpu
@@ -437,9 +439,9 @@ namespace ax
 		constexpr auto fragment{ wgpu::ShaderStage::Fragment };
 
 		{
-			// Lighting is read where surfaces are shaded, and by compute passes lighting the world (in time, indirect light).
+			// Lighting is read where surfaces are shaded, and by compute passes lighting the world.
 			constexpr auto lit{ wgpu::ShaderStage::Fragment | wgpu::ShaderStage::Compute };
-			std::array<wgpu::BindGroupLayoutEntry, 9> entries{};
+			std::array<wgpu::BindGroupLayoutEntry, 11> entries{};
 			entries[0] = buffer_entry(0, wgpu::ShaderStage::Vertex | wgpu::ShaderStage::Fragment | wgpu::ShaderStage::Compute,
 				wgpu::BufferBindingType::Uniform);
 			entries[0].buffer.minBindingSize = sizeof(FrameGpu);
@@ -458,6 +460,11 @@ namespace ax
 			entries[7] = texture_entry(7, lit, wgpu::TextureSampleType::Depth);
 			entries[7].texture.viewDimension = wgpu::TextureViewDimension::e2DArray;
 			entries[8] = buffer_entry(8, lit, wgpu::BufferBindingType::ReadOnlyStorage);
+			entries[9] = buffer_entry(9, lit, wgpu::BufferBindingType::ReadOnlyStorage);
+			entries[10].binding = 10;
+			entries[10].visibility = lit;
+			entries[10].texture.sampleType = wgpu::TextureSampleType::Float;
+			entries[10].texture.viewDimension = wgpu::TextureViewDimension::e3D;
 			m_frameLayout = create_layout(device, "SceneFrame", entries);
 			m_shadowFrameLayout = create_layout(device, "SceneShadowFrame", std::span{ entries.data(), 1 });
 
@@ -474,6 +481,7 @@ namespace ax
 			linearDesc.minFilter = wgpu::FilterMode::Linear;
 			m_linearSampler = device.CreateSampler(&linearDesc);
 		}
+		const bool indirectReady{ m_indirect.init(device, queue, m_shadowFrameLayout, common_shader_source()) };
 		{
 			const std::array entries{ texture_entry(0, fragment), texture_entry(1, fragment, wgpu::TextureSampleType::Depth),
 				sampler_entry(2, fragment) };
@@ -687,13 +695,14 @@ namespace ax
 			desc.usage = wgpu::BufferUsage::Uniform | wgpu::BufferUsage::CopyDst;
 			m_effectBuffer = gpu::create_buffer(device, desc, "Scene3D");
 		}
-		return m_frameLayout != nullptr && m_skyPipeline != nullptr && m_cloudPipeline != nullptr
+		return indirectReady && m_frameLayout != nullptr && m_skyPipeline != nullptr && m_cloudPipeline != nullptr
 			&& m_precipPipeline != nullptr && m_lightningPipeline != nullptr && m_tonemapShader != nullptr
 			&& create_view(m_main, shadow_resolution, "Scene");
 	}
 
 	void SceneRenderer::shutdown()
 	{
+		m_indirect.shutdown();
 		*this = {};
 	}
 
@@ -802,7 +811,8 @@ namespace ax
 
 		const std::array entries{ bind(0, view.frameBuffer, sizeof(FrameGpu)), bind(1, view.shadowView), bind(2, m_shadowSampler),
 			bind(3, view.pointLightBuffer, sizeof(PointLightGpu) * max_point_lights), bind(4, view.cloudShadowView), bind(5, m_linearSampler),
-			bind(6, view.shadowTintView), bind(7, view.pointShadowView), bind(8, view.pointShadowMatrices, sizeof(glm::mat4) * point_shadow_layers) };
+			bind(6, view.shadowTintView), bind(7, view.pointShadowView), bind(8, view.pointShadowMatrices, sizeof(glm::mat4) * point_shadow_layers),
+			bind(9, m_indirect.state(), m_indirect.state_bytes()), bind(10, m_indirect.voxels_view()) };
 		view.frameGroup = create_group(m_device, m_frameLayout, entries);
 		view.shadowFrameGroup = create_group(m_device, m_shadowFrameLayout, std::span{ entries.data(), 1 });
 		return view.frameGroup != nullptr && view.shadowFrameGroup != nullptr;
@@ -1303,6 +1313,10 @@ namespace ax
 		const double cloudOriginZ{ wrap_period(camera.position.z - static_cast<double>(env.cloudOffset.y), cloud_period) };
 		const float precip{ env.cameraInVolume ? 0.0f : std::clamp(env.precipitation, 0.0f, 1.0f) };
 		const float lightning{ std::max(env.lightningIntensity, 0.0f) };
+		if (viewIndex == 0)
+			m_indirect.update(camera.position);
+		const bool indirectActive{ m_indirect.active() };
+		const auto indirectOrigin{ m_indirect.origin() };
 		FrameGpu frameData{
 			.viewProjection = viewProjection,
 			.inverseViewProjection = glm::inverse(viewProjection),
@@ -1340,6 +1354,9 @@ namespace ax
 			.moonColour = { env.moonColour, 0.0f },
 			.moonLight = { glm::normalize(env.moonLightDirection), 0.0f },
 			.twilight = { glm::normalize(env.twilightDirection), std::clamp(env.twilight, 0.0f, 1.0f) },
+			.shadowTint = {},
+			.indirectOffset = { glm::vec3{ camera.position - glm::dvec3{ indirectOrigin } }, indirectActive ? 1.0f : 0.0f },
+			.indirectOrigin = { indirectOrigin, 0 },
 		};
 		for (std::uint32_t index{}; index < shadow_cascades; ++index)
 		{
@@ -1356,6 +1373,8 @@ namespace ax
 			.previousCameraPosition = view.previousPosition, .time = time };
 		for (auto* layer : m_layers)
 			layer->prepare(encoder, frame);
+		if (viewIndex == 0)
+			m_indirect.encode(encoder, view.shadowFrameGroup, timing("GPU ms: 3D indirect light"));
 
 		// The clouds' shadow map, for every surface the sun lights (nothing to draw without clouds casting shadows).
 		// (The clouds' own march uses it too, to skip empty sky.)

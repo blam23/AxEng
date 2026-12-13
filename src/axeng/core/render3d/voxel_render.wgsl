@@ -704,10 +704,11 @@ fn diffuse_light(in: VoxelOut, n: vec3f, occlusion: f32) -> vec3f
 {
 	let hemisphere = mix(0.45, 1.0, n.y * 0.5 + 0.5);
 	let sky = frame.ambient.rgb * hemisphere * occlusion * sky_light_factor(in.light.w);
+	let ambient = indirect_light(in.relative, in.normal, n, sky, occlusion);
 	let block = in.light.rgb;
 	let points = point_lighting_shaded(in.relative, n);
 	let blockLight = block * block * frame.lighting.x * mix(0.5, 1.0, in.ambient) * points.w;
-	return sky + blockLight + points.rgb;
+	return ambient + blockLight + points.rgb;
 }
 
 // The sun's direct light reaching a point (its shadow, and none where the sky cannot be seen).
@@ -950,7 +951,8 @@ fn fs_voxel_translucent(in: VoxelOut) -> @location(0) vec4f
 
 	let sun = frame.sunDirection.xyz;
 	let reach = select(0.0, sun_visibility(in.relative, geometric) * smoothstep(0.05, 0.45, in.light.w), dot(n, sun) > 0.0);
-	let lightOnSurface = frame.ambient.rgb * skyLight + frame.sunColour.rgb * reach * max(dot(geometric, sun), 0.0)
+	let ambient = indirect_light(in.relative, geometric, n, frame.ambient.rgb * skyLight, 1.0);
+	let lightOnSurface = ambient + frame.sunColour.rgb * reach * max(dot(geometric, sun), 0.0)
 		+ in.light.rgb * in.light.rgb * frame.lighting.x;
 
 	// What comes through: a body absorbs over its depth and scatters its own colour; a pane is tinted by its colour.
