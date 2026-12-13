@@ -113,8 +113,27 @@ namespace
 	{
 		glm::vec4 position;
 		glm::vec4 colour;
+		glm::vec4 shadow;	// x: its shadow cube's index (-1 for none), y: how much it shadows voxel light, z: its shadow's near distance
 	};
-	static_assert(sizeof(PointLightGpu) == 32);
+	static_assert(sizeof(PointLightGpu) == 48);
+
+	// A point light's cube face looking along +X, -X, +Y, -Y, +Z, -Z from a camera-relative position, out to `far`: depth
+	// 0 at `near`, 1 at `far` (right-handed, zero to one).
+	glm::mat4 point_face_matrix(const glm::vec3& position, std::uint32_t face, float near, float far)
+	{
+		static constexpr std::array<glm::vec3, 6> forward{ glm::vec3{ 1, 0, 0 }, glm::vec3{ -1, 0, 0 }, glm::vec3{ 0, 1, 0 },
+			glm::vec3{ 0, -1, 0 }, glm::vec3{ 0, 0, 1 }, glm::vec3{ 0, 0, -1 } };
+		static constexpr std::array<glm::vec3, 6> up{ glm::vec3{ 0, -1, 0 }, glm::vec3{ 0, -1, 0 }, glm::vec3{ 0, 0, 1 },
+			glm::vec3{ 0, 0, -1 }, glm::vec3{ 0, -1, 0 }, glm::vec3{ 0, -1, 0 } };
+		const auto view{ glm::lookAt(position, position + forward[face], up[face]) };
+		glm::mat4 projection{ 0.0f };
+		projection[0][0] = 1.0f;
+		projection[1][1] = 1.0f;
+		projection[2][2] = far / (near - far);
+		projection[2][3] = -1.0f;
+		projection[3][2] = near * far / (near - far);
+		return projection * view;
+	}
 
 	// struct Tonemap in scene_tonemap.wgsl.
 	struct TonemapGpu
@@ -420,7 +439,7 @@ namespace ax
 		{
 			// Lighting is read where surfaces are shaded, and by compute passes lighting the world (in time, indirect light).
 			constexpr auto lit{ wgpu::ShaderStage::Fragment | wgpu::ShaderStage::Compute };
-			std::array<wgpu::BindGroupLayoutEntry, 7> entries{};
+			std::array<wgpu::BindGroupLayoutEntry, 9> entries{};
 			entries[0] = buffer_entry(0, wgpu::ShaderStage::Vertex | wgpu::ShaderStage::Fragment | wgpu::ShaderStage::Compute,
 				wgpu::BufferBindingType::Uniform);
 			entries[0].buffer.minBindingSize = sizeof(FrameGpu);
@@ -436,6 +455,9 @@ namespace ax
 			entries[5] = sampler_entry(5, lit);
 			entries[6] = texture_entry(6, lit);
 			entries[6].texture.viewDimension = wgpu::TextureViewDimension::e2DArray;
+			entries[7] = texture_entry(7, lit, wgpu::TextureSampleType::Depth);
+			entries[7].texture.viewDimension = wgpu::TextureViewDimension::e2DArray;
+			entries[8] = buffer_entry(8, lit, wgpu::BufferBindingType::ReadOnlyStorage);
 			m_frameLayout = create_layout(device, "SceneFrame", entries);
 			m_shadowFrameLayout = create_layout(device, "SceneShadowFrame", std::span{ entries.data(), 1 });
 
@@ -750,13 +772,37 @@ namespace ax
 			view.shadowTintLayers.push_back(view.shadowTint.CreateView(&layerView));
 		}
 
+		// Shadowed point lights' cubes, and the kept maps of their still casters.
+		wgpu::TextureDescriptor pointDesc{};
+		pointDesc.label = "ScenePointShadows";
+		pointDesc.size = { point_shadow_resolution, point_shadow_resolution, point_shadow_layers };
+		pointDesc.format = shadow_format;
+		pointDesc.usage = wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::CopyDst;
+		view.pointShadowMap = gpu::create_texture(m_device, pointDesc, "Scene3D");
+		pointDesc.usage = wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::CopySrc;
+		view.pointStillMap = gpu::create_texture(m_device, pointDesc, "Scene3D");
+		view.pointShadowView = view.pointShadowMap.CreateView(&arrayView);
+		view.pointShadowLayers.clear();
+		view.pointStillLayers.clear();
+		for (std::uint32_t layer{}; layer < point_shadow_layers; ++layer)
+		{
+			wgpu::TextureViewDescriptor layerView{};
+			layerView.dimension = wgpu::TextureViewDimension::e2D;
+			layerView.baseArrayLayer = layer;
+			layerView.arrayLayerCount = 1;
+			view.pointShadowLayers.push_back(view.pointShadowMap.CreateView(&layerView));
+			view.pointStillLayers.push_back(view.pointStillMap.CreateView(&layerView));
+		}
+		view.pointSlots = {};
+		view.pointShadowMatrices = buffer(sizeof(glm::mat4) * point_shadow_layers, wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopyDst);
+
 		view.cloudShadow = create_target(m_device, "SceneCloudShadow", cloud_shadow_texels, cloud_shadow_texels, wgpu::TextureFormat::R16Float,
 			wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::TextureBinding);
 		view.cloudShadowView = view.cloudShadow.CreateView();
 
 		const std::array entries{ bind(0, view.frameBuffer, sizeof(FrameGpu)), bind(1, view.shadowView), bind(2, m_shadowSampler),
 			bind(3, view.pointLightBuffer, sizeof(PointLightGpu) * max_point_lights), bind(4, view.cloudShadowView), bind(5, m_linearSampler),
-			bind(6, view.shadowTintView) };
+			bind(6, view.shadowTintView), bind(7, view.pointShadowView), bind(8, view.pointShadowMatrices, sizeof(glm::mat4) * point_shadow_layers) };
 		view.frameGroup = create_group(m_device, m_frameLayout, entries);
 		view.shadowFrameGroup = create_group(m_device, m_shadowFrameLayout, std::span{ entries.data(), 1 });
 		return view.frameGroup != nullptr && view.shadowFrameGroup != nullptr;
@@ -1186,8 +1232,10 @@ namespace ax
 		}
 		if (keepOlder && blending) olderInPlace = view.olderShadowsValid;
 
-		// The nearest point lights, camera-relative.
+		// The nearest point lights, camera-relative. In the main view, the nearest that ask for shadows get a cube of shadow
+		// maps each: a light keeps the slot it had (and its maps) while it stays put.
 		std::vector<PointLightGpu> lights{};
+		std::array<const ScenePointLight*, max_shadowed_point_lights> shadowedLights{};
 		{
 			std::vector<std::pair<double, const ScenePointLight*>> nearest{};
 			for (const auto& light : m_pointLights)
@@ -1198,10 +1246,44 @@ namespace ax
 			const auto count{ std::min<std::size_t>(nearest.size(), max_point_lights) };
 			std::partial_sort(nearest.begin(), nearest.begin() + static_cast<std::ptrdiff_t>(count), nearest.end(),
 				[](const auto& a, const auto& b) { return a.first < b.first; });
+			std::vector<std::int32_t> slotOf(count, -1);
+			if (viewIndex == 0)
+			{
+				std::vector<std::size_t> wanted{};
+				for (std::size_t index{}; index < count && wanted.size() < max_shadowed_point_lights; ++index)
+					if (nearest[index].second->shadows && nearest[index].second->radius > nearest[index].second->shadowNear) wanted.push_back(index);
+				std::array<bool, max_shadowed_point_lights> taken{};
+				for (const auto index : wanted)
+				{
+					const auto& light{ *nearest[index].second };
+					for (std::uint32_t slot{}; slot < max_shadowed_point_lights; ++slot)
+					{
+						const auto& state{ view.pointSlots[slot] };
+						if (taken[slot] || !state.valid || state.position != light.position || state.radius != light.radius) continue;
+						taken[slot] = true;
+						slotOf[index] = static_cast<std::int32_t>(slot);
+						break;
+					}
+				}
+				for (const auto index : wanted)
+				{
+					if (slotOf[index] >= 0) continue;
+					for (std::uint32_t slot{}; slot < max_shadowed_point_lights; ++slot)
+					{
+						if (taken[slot]) continue;
+						taken[slot] = true;
+						view.pointSlots[slot].valid = false;
+						slotOf[index] = static_cast<std::int32_t>(slot);
+						break;
+					}
+				}
+			}
 			for (std::size_t index{}; index < count; ++index)
 			{
 				const auto& light{ *nearest[index].second };
-				lights.push_back({ .position = { glm::vec3{ light.position - camera.position }, light.radius }, .colour = { light.colour, 0.0f } });
+				if (slotOf[index] >= 0) shadowedLights[static_cast<std::size_t>(slotOf[index])] = &light;
+				lights.push_back({ .position = { glm::vec3{ light.position - camera.position }, light.radius }, .colour = { light.colour, 0.0f },
+					.shadow = { static_cast<float>(slotOf[index]), std::clamp(light.voxelShadow, 0.0f, 1.0f), light.shadowNear, 0.0f } });
 			}
 			if (!lights.empty())
 				m_queue.WriteBuffer(view.pointLightBuffer, 0, lights.data(), lights.size() * sizeof(PointLightGpu));
@@ -1387,6 +1469,73 @@ namespace ax
 			}
 		const glm::vec4 shadowTint{ tinted ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f };
 		m_queue.WriteBuffer(view.frameBuffer, offsetof(FrameGpu, shadowTint), &shadowTint, sizeof(shadowTint));
+
+		// Shadowed point lights: a cube of maps each. What holds still is kept while the light stays put (redrawn when it
+		// changes, at most every few frames, and now and then anyway); what moves near it is drawn over a copy each frame.
+		{
+			std::array<glm::mat4, point_shadow_layers> faceMatrices{};
+			bool anyShadowed{ false };
+			for (std::uint32_t slot{}; slot < max_shadowed_point_lights; ++slot)
+			{
+				const auto* light{ shadowedLights[slot] };
+				if (light == nullptr) continue;
+				anyShadowed = true;
+				const glm::vec3 centre{ light->position - camera.position };
+				const float near{ light->shadowNear }, radius{ light->radius };
+				for (std::uint32_t face{}; face < 6; ++face) faceMatrices[slot * 6 + face] = point_face_matrix(centre, face, near, radius);
+				auto& state{ view.pointSlots[slot] };
+				const bool moved{ !state.valid || state.position != light->position || state.radius != radius || state.near != near };
+				bool stillNear{ false };
+				if (changes.stillChanged && !moved)
+					for (const auto* layer : m_layers)
+						stillNear = stillNear || layer->still_changed_near(frame, centre, radius);
+				const bool redrawStill{ moved || stillNear || state.age >= 240 };
+				bool movingNear{ false };
+				if (changes.moving)
+					for (const auto* layer : m_layers)
+						movingNear = movingNear || layer->moving_casters_near(frame, centre, radius);
+				const auto point_pass{ [&](const wgpu::TextureView& target, bool clear, std::uint32_t face, ShadowCasters casters)
+				{
+					ZoneScopedN("SceneRenderer::point-shadow-pass");
+					wgpu::RenderPassDepthStencilAttachment depth{};
+					depth.view = target;
+					depth.depthLoadOp = clear ? wgpu::LoadOp::Clear : wgpu::LoadOp::Load;
+					depth.depthStoreOp = wgpu::StoreOp::Store;
+					depth.depthClearValue = 1.0f;
+					wgpu::RenderPassDescriptor passDesc{};
+					passDesc.label = "ScenePointShadow";
+					passDesc.depthStencilAttachment = &depth;
+					passDesc.timestampWrites = timing("GPU ms: 3D point light shadows");
+					auto pass{ encoder.BeginRenderPass(&passDesc) };
+					for (auto* layer : m_layers)
+						layer->draw_shadow(pass, frame, { .viewProjection = faceMatrices[slot * 6 + face], .index = slot,
+							.slot = shadow_slots + slot * 6 + face, .casters = casters, .source = ShadowSource::Point, .light = { centre, radius } });
+					pass.End();
+				} };
+				if (redrawStill)
+				{
+					for (std::uint32_t face{}; face < 6; ++face) point_pass(view.pointStillLayers[slot * 6 + face], true, face, ShadowCasters::Still);
+					state = { .position = light->position, .radius = radius, .near = near, .valid = true, .movingDrawn = state.movingDrawn, .age = 0 };
+				}
+				else
+					++state.age;
+				if (redrawStill || movingNear || state.movingDrawn)
+				{
+					wgpu::TexelCopyTextureInfo source{}, destination{};
+					source.texture = view.pointStillMap;
+					source.origin.z = slot * 6;
+					destination.texture = view.pointShadowMap;
+					destination.origin.z = slot * 6;
+					const wgpu::Extent3D size{ point_shadow_resolution, point_shadow_resolution, 6 };
+					encoder.CopyTextureToTexture(&source, &destination, &size);
+					if (movingNear)
+						for (std::uint32_t face{}; face < 6; ++face) point_pass(view.pointShadowLayers[slot * 6 + face], false, face, ShadowCasters::Moving);
+					state.movingDrawn = movingNear;
+				}
+			}
+			if (anyShadowed)
+				m_queue.WriteBuffer(view.pointShadowMatrices, 0, faceMatrices.data(), sizeof(faceMatrices));
+		}
 		if (keepOlder)
 		{
 			if (blending && !olderInPlace)

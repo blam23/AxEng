@@ -705,8 +705,9 @@ fn diffuse_light(in: VoxelOut, n: vec3f, occlusion: f32) -> vec3f
 	let hemisphere = mix(0.45, 1.0, n.y * 0.5 + 0.5);
 	let sky = frame.ambient.rgb * hemisphere * occlusion * sky_light_factor(in.light.w);
 	let block = in.light.rgb;
-	let blockLight = block * block * frame.lighting.x * mix(0.5, 1.0, in.ambient);
-	return sky + blockLight + point_lighting(in.relative, n);
+	let points = point_lighting_shaded(in.relative, n);
+	let blockLight = block * block * frame.lighting.x * mix(0.5, 1.0, in.ambient) * points.w;
+	return sky + blockLight + points.rgb;
 }
 
 // The sun's direct light reaching a point (its shadow, and none where the sky cannot be seen).

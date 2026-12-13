@@ -41,6 +41,7 @@ struct PointLight
 {
 	position: vec4f,	// camera-relative; w: radius (no light beyond it)
 	colour: vec4f,	// linear radiance at one block
+	shadow: vec4f,	// x: its shadow cube (-1 for none), y: how much its shadow darkens voxel light, z: its shadow's near distance
 };
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -52,6 +53,9 @@ struct PointLight
 @group(0) @binding(5) var cloudShadowSampler: sampler;
 // Per cascade: the sun's light let through translucent casters (rgb) and the nearest one's depth (alpha).
 @group(0) @binding(6) var shadowTintMap: texture_2d_array<f32>;
+// Shadowed point lights' cubes: six layers each (+X, -X, +Y, -Y, +Z, -Z), and each layer's camera-relative view-projection.
+@group(0) @binding(7) var pointShadowMap: texture_depth_2d_array;
+@group(0) @binding(8) var<storage, read> pointShadowMatrices: array<mat4x4f>;
 
 const pi = 3.14159265;
 
@@ -569,10 +573,40 @@ fn ggx_specular(n: vec3f, v: vec3f, l: vec3f, roughness: f32, f0: vec3f) -> vec3
 	return fresnel_schlick(max(dot(h, v), 0.0), f0) * (d * visibility * nl * pi);
 }
 
-// Diffuse light from the frame's point lights on a camera-relative point with normal n (no shadows).
-fn point_lighting(relative: vec3f, n: vec3f) -> vec3f
+// How lit a camera-relative point (pushed off its surface along n) is in a shadowed point light's cube (1 lit).
+fn point_shadow(light: PointLight, relative: vec3f, n: vec3f) -> f32
+{
+	let cube = u32(light.shadow.x);
+	let fromLight = relative - light.position.xyz;
+	let distance = length(fromLight);
+	// Pushed out by about a texel at that distance (a 90 degree face of point_shadow_resolution texels).
+	let p = relative + n * (0.012 * distance + 0.02);
+	let a = abs(fromLight);
+	var face = 0u;
+	if (a.x >= a.y && a.x >= a.z) { face = select(1u, 0u, fromLight.x > 0.0); }
+	else if (a.y >= a.z) { face = select(3u, 2u, fromLight.y > 0.0); }
+	else { face = select(5u, 4u, fromLight.z > 0.0); }
+	let layer = cube * 6u + face;
+	let clip = pointShadowMatrices[layer] * vec4f(p, 1.0);
+	if (clip.w <= light.shadow.z) { return 1.0; }
+	let ndc = clip.xyz / clip.w;
+	let uv = vec2f(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+	let depth = ndc.z - 0.0002;
+	let size = f32(textureDimensions(pointShadowMap).x);
+	let offset = 0.5 / size;
+	var lit = textureSampleCompareLevel(pointShadowMap, shadowSampler, uv + vec2f(-offset, -offset), layer, depth);
+	lit += textureSampleCompareLevel(pointShadowMap, shadowSampler, uv + vec2f(offset, -offset), layer, depth);
+	lit += textureSampleCompareLevel(pointShadowMap, shadowSampler, uv + vec2f(-offset, offset), layer, depth);
+	lit += textureSampleCompareLevel(pointShadowMap, shadowSampler, uv + vec2f(offset, offset), layer, depth);
+	return lit * 0.25;
+}
+
+// Diffuse light from the frame's point lights on a camera-relative point with normal n (rgb), and (w) how much of the
+// voxel light there is left by the shadows of lights standing in for glowing blocks (PointLight shadow.y).
+fn point_lighting_shaded(relative: vec3f, n: vec3f) -> vec4f
 {
 	var total = vec3f(0.0);
+	var voxel = 1.0;
 	let count = u32(frame.jitter.z);
 	for (var i = 0u; i < count; i++)
 	{
@@ -584,9 +618,24 @@ fn point_lighting(relative: vec3f, n: vec3f) -> vec3f
 		let l = offset * inverseSqrt(distance2);
 		// Inverse square, windowed to reach 0 at the radius.
 		let window = pow(clamp(1.0 - pow(distance2 / (radius * radius), 2.0), 0.0, 1.0), 2.0);
-		total += light.colour.rgb * (max(dot(n, l), 0.0) * window / distance2);
+		let facing = max(dot(n, l), 0.0);
+		var lit = 1.0;
+		if (light.shadow.x >= 0.0)
+		{
+			lit = point_shadow(light, relative, n);
+			// Voxel light near the light is mostly its own: its shadow darkens that too, less towards its radius.
+			let share = light.shadow.y * clamp(1.0 - sqrt(distance2) / radius, 0.0, 1.0);
+			voxel *= mix(1.0, lit, share);
+		}
+		total += light.colour.rgb * (facing * window * lit / distance2);
 	}
-	return total;
+	return vec4f(total, voxel);
+}
+
+// Diffuse light from the frame's point lights on a camera-relative point with normal n (shadowed where they cast one).
+fn point_lighting(relative: vec3f, n: vec3f) -> vec3f
+{
+	return point_lighting_shaded(relative, n).rgb;
 }
 
 // A per-pixel value in [0, 1) that changes every frame (interleaved gradient noise), to dither ray marches.

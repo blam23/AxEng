@@ -130,6 +130,8 @@ namespace ax
 		void draw_shadow(wgpu::RenderPassEncoder&, const SceneFrame&, const ShadowCascade&) override;
 		ShadowChanges shadow_changes(const SceneFrame&) const override;
 		void draw_shadow_tint(wgpu::RenderPassEncoder&, const SceneFrame&, const ShadowCascade&) override;
+		bool moving_casters_near(const SceneFrame&, const glm::vec3& centre, float radius) const override;
+		bool still_changed_near(const SceneFrame&, const glm::vec3& centre, float radius) const override;
 		void draw_opaque(wgpu::RenderPassEncoder&, const SceneFrame&) override;
 		void draw_translucent(wgpu::RenderPassEncoder&, const SceneFrame&) override;
 		void end_frame() override;
@@ -195,6 +197,8 @@ namespace ax
 			std::uint32_t opaque;
 			glm::mat4 model;
 			glm::vec3 boundsMin, boundsMax;
+			// Camera-relative centre and radius of a sphere round it.
+			glm::vec4 sphere{ 0.0f };
 		};
 		// Read back from the GPU's culling counters, a few frames late.
 		struct Readback
@@ -225,6 +229,10 @@ namespace ax
 				std::uint32_t firstVertex;
 			};
 			std::vector<Pane> panes{};
+			// Each shadowed point light's still casters within its reach (indices into casters), found once a frame: for the
+			// light (camera-relative centre, radius) in `pointLights`.
+			std::array<std::vector<std::uint32_t>, SceneRenderer::max_shadowed_point_lights> pointCasters{};
+			std::array<glm::vec4, SceneRenderer::max_shadowed_point_lights> pointLights{};
 			// The GPU path: what the culling writes (each pass's draw and list of batches) and its parameters.
 			bool gpu{};
 			gpu::TrackedBuffer cullParams{}, draws{}, batches{};
@@ -296,8 +304,16 @@ namespace ax
 		std::vector<PreviousEntry> m_previous{};
 		std::uint32_t m_previousStamp{};
 		const PreviousEntry* previous_of(std::uint64_t key) const noexcept;
-		// A digest of the still draws (meshes and transforms), to tell when the kept shadow maps need redrawing.
+		// A digest of the still draws (meshes and transforms), to tell when the kept shadow maps need redrawing. Each still
+		// draw's hash and world-space sphere (sorted by hash when it changed); where the draws that came or went were.
 		std::uint64_t m_stillDigest{}, m_lastStillDigest{};
+		struct StillDraw
+		{
+			std::uint64_t hash;
+			glm::dvec4 sphere;
+		};
+		std::vector<StillDraw> m_still{}, m_stillBefore{};
+		std::vector<glm::dvec4> m_stillChanges{};
 		VoxelRendererStats m_stats{};
 	};
 }

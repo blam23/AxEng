@@ -683,6 +683,31 @@ namespace ax
 			.tinted = found != m_views.end() && !found->second.panes.empty() };
 	}
 
+	bool VoxelRenderer::moving_casters_near(const SceneFrame& frame, const glm::vec3& centre, float radius) const
+	{
+		const auto found{ m_views.find(frame.view) };
+		if (found == m_views.end()) return false;
+		for (const auto& mover : found->second.movers)
+		{
+			const glm::vec3 offset{ glm::vec3{ mover.sphere } - centre };
+			const float reach{ mover.sphere.w + radius };
+			if (glm::dot(offset, offset) < reach * reach) return true;
+		}
+		return false;
+	}
+
+	bool VoxelRenderer::still_changed_near(const SceneFrame& frame, const glm::vec3& centre, float radius) const
+	{
+		const glm::dvec3 world{ frame.camera.position + glm::dvec3{ centre } };
+		for (const auto& change : m_stillChanges)
+		{
+			const auto offset{ glm::dvec3{ change } - world };
+			const double reach{ change.w + static_cast<double>(radius) };
+			if (glm::dot(offset, offset) < reach * reach) return true;
+		}
+		return false;
+	}
+
 	bool VoxelRenderer::pane_mesh(const Mesh& mesh) const noexcept
 	{
 		for (const auto layer : mesh.translucentLayers)
@@ -714,7 +739,7 @@ namespace ax
 		{
 			wgpu::BufferDescriptor bufferDesc{};
 			bufferDesc.label = "VoxelCascade";
-			bufferDesc.size = s_cascade_stride * SceneRenderer::shadow_slots;
+			bufferDesc.size = s_cascade_stride * SceneRenderer::max_shadow_slots;
 			bufferDesc.usage = wgpu::BufferUsage::Uniform | wgpu::BufferUsage::CopyDst;
 			v.cascadeBuffer = gpu::create_buffer(m_device, bufferDesc, "Voxels");
 			wgpu::BindGroupEntry groupEntry{};
@@ -907,6 +932,7 @@ namespace ax
 		v.casters.clear();
 		v.movers.clear();
 		v.panes.clear();
+		v.pointLights.fill(glm::vec4{ 0.0f, 0.0f, 0.0f, -1.0f });
 		v.sectionCount = 0;
 		v.gpu = m_gpuCullingAvailable && m_gpuCullingWanted;
 		if (frame.view == 0)
@@ -918,6 +944,7 @@ namespace ax
 			// Each draw's hash is summed, so the order they come in does not matter.
 			m_lastStillDigest = m_stillDigest;
 			std::uint64_t digest{};
+			m_still.clear();
 			for (const auto& draw : m_draws)
 			{
 				if (draw.moving) continue;
@@ -929,8 +956,33 @@ namespace ax
 						mix(std::bit_cast<std::uint64_t>(draw.localToWorld[column][row]));
 				hash ^= hash >> 31;
 				digest += hash * 0x9E3779B97F4A7C15ull;
+				const glm::dvec3 half{ glm::dvec3{ draw.boundsMax - draw.boundsMin } * 0.5 };
+				const double scale{ std::max({ glm::length(glm::dvec3{ draw.localToWorld[0] }), glm::length(glm::dvec3{ draw.localToWorld[1] }),
+					glm::length(glm::dvec3{ draw.localToWorld[2] }) }) };
+				m_still.push_back({ hash, { glm::dvec3{ draw.localToWorld * glm::dvec4{ glm::dvec3{ draw.boundsMin } + half, 1.0 } },
+					glm::length(half) * scale } });
 			}
 			m_stillDigest = digest;
+			// Where still draws came or went: what is in one frame's sorted list and not the other's.
+			m_stillChanges.clear();
+			if (m_stillDigest != m_lastStillDigest)
+			{
+				std::sort(m_still.begin(), m_still.end(), [](const StillDraw& a, const StillDraw& b) { return a.hash < b.hash; });
+				std::size_t a{}, b{};
+				while (a < m_still.size() || b < m_stillBefore.size())
+				{
+					if (b == m_stillBefore.size() || (a < m_still.size() && m_still[a].hash < m_stillBefore[b].hash))
+						m_stillChanges.push_back(m_still[a++].sphere);
+					else if (a == m_still.size() || m_stillBefore[b].hash < m_still[a].hash)
+						m_stillChanges.push_back(m_stillBefore[b++].sphere);
+					else
+					{
+						++a;
+						++b;
+					}
+				}
+				std::swap(m_still, m_stillBefore);
+			}
 		}
 
 		// Every draw becomes a section, nearest first (so opaque draws go front to back, and translucent ones, taken in
@@ -1038,20 +1090,26 @@ namespace ax
 				}
 				// The GPU path culls the opaque quads; translucent ones are culled here either way (they are drawn a section at
 				// a time, back to front). Moving casters are drawn into the shadows here either way too.
-				const Caster caster{ .section = section, .opaque = mesh.opaque, .model = model, .boundsMin = draw.boundsMin, .boundsMax = draw.boundsMax };
+				// A sphere round it (camera-relative), for point lights' shadows.
+				const glm::vec3 halfSize{ (draw.boundsMax - draw.boundsMin) * 0.5f };
+				const float scale{ std::max({ glm::length(glm::vec3{ model[0] }), glm::length(glm::vec3{ model[1] }), glm::length(glm::vec3{ model[2] }) }) };
+				const glm::vec4 sphere{ glm::vec3{ model * glm::vec4{ draw.boundsMin + halfSize, 1.0f } }, glm::length(halfSize) * scale };
+				const Caster caster{ .section = section, .opaque = mesh.opaque, .model = model, .boundsMin = draw.boundsMin, .boundsMax = draw.boundsMax,
+					.sphere = sphere };
 				if (mesh.opaque > 0 && draw.moving)
 					v.movers.push_back(caster);
+				// Still casters: for the sun on the CPU path, and for point lights either way.
+				if (mesh.opaque > 0 && !draw.moving)
+					v.casters.push_back(caster);
 				if (mesh.translucent > 0 && pane_mesh(mesh))
 					v.panes.push_back({ .caster = { .section = section, .opaque = mesh.translucent, .model = model, .boundsMin = draw.boundsMin,
-						.boundsMax = draw.boundsMax }, .firstVertex = mesh.opaque * 6 });
+						.boundsMax = draw.boundsMax, .sphere = sphere }, .firstVertex = mesh.opaque * 6 });
 				if (v.gpu)
 				{
 					if (mesh.translucent > 0 && !outside_view(frame.viewProjection * model, draw.boundsMin, draw.boundsMax))
 						v.visible.push_back({ .section = section, .opaque = mesh.opaque, .translucent = mesh.translucent });
 					continue;
 				}
-				if (mesh.opaque > 0 && !draw.moving)
-					v.casters.push_back(caster);
 				if (outside_view(frame.viewProjection * model, draw.boundsMin, draw.boundsMax))
 				{
 					++culled;
@@ -1174,16 +1232,40 @@ namespace ax
 		pass.SetBindGroup(0, frame.shadowFrameGroup);
 		pass.SetBindGroup(1, v.group);
 		pass.SetBindGroup(2, v.cascadeGroup, 1, &offset);
+		const bool point{ cascade.source == ShadowSource::Point };
+		const auto near_light{ [&](const Caster& caster)
+		{
+			const glm::vec3 offset{ glm::vec3{ caster.sphere } - glm::vec3{ cascade.light } };
+			const float reach{ caster.sphere.w + cascade.light.w };
+			return glm::dot(offset, offset) < reach * reach;
+		} };
+		const auto draw_caster{ [&](const Caster& caster)
+		{
+			// Inside the map's frustum (the sun's box on every side, its depth running from the sun to past the view; a point
+			// light's face, which has no far plane here: its reach was tested first).
+			if (outside_view(cascade.viewProjection * caster.model, caster.boundsMin, caster.boundsMax)) return;
+			pass.Draw(caster.opaque * 6, 1, 0, caster.section);
+		} };
 		const auto draw_casters{ [&](const std::vector<Caster>& casters)
 		{
 			for (const auto& caster : casters)
-			{
-				// Orthographic: inside the cascade's box on every side (its depth runs from the sun to past the view).
-				if (outside_view(cascade.viewProjection * caster.model, caster.boundsMin, caster.boundsMax)) continue;
-				pass.Draw(caster.opaque * 6, 1, 0, caster.section);
-			}
+				if (!point || near_light(caster)) draw_caster(caster);
 		} };
-		if (cascade.casters != ShadowCasters::Moving)
+		if (point && cascade.casters != ShadowCasters::Moving && cascade.index < v.pointCasters.size())
+		{
+			// The light's still casters, found once a frame (the first of its faces drawn).
+			auto& list{ v.pointCasters[cascade.index] };
+			if (v.pointLights[cascade.index] != cascade.light)
+			{
+				v.pointLights[cascade.index] = cascade.light;
+				list.clear();
+				for (std::uint32_t index{}; index < static_cast<std::uint32_t>(v.casters.size()); ++index)
+					if (near_light(v.casters[index])) list.push_back(index);
+			}
+			pass.SetPipeline(m_shadowPipeline);
+			for (const auto index : list) draw_caster(v.casters[index]);
+		}
+		else if (cascade.casters != ShadowCasters::Moving)
 		{
 			if (v.gpu)
 			{

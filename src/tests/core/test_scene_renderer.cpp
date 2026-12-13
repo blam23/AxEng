@@ -775,6 +775,58 @@ TEST_F(SceneRendererTest, SunlightThroughColouredGlassIsTinted)
 	EXPECT_LT(std::abs(water[0] - water[1]), 12) << water[0] << "," << water[1] << "," << water[2];
 }
 
+TEST_F(SceneRendererTest, PointLightsCastShadowsThatFollowWhatMoves)
+{
+	material_blocks();
+	darkness();
+	auto& env{ m_scene.environment() };
+	env.temporalAntiAliasing = false;
+	env.reflections = false;
+	env.tonemap.autoExposure = false;
+	env.tonemap.bloom = false;
+	// A floor lit by a light six blocks above it, with a slab hanging between them.
+	std::vector<std::pair<glm::ivec3, ax::voxel::BlockId>> floor{};
+	for (int z{}; z < 32; ++z)
+		for (int x{}; x < 32; ++x) floor.push_back({ { x, 0, z }, 1 });
+	const auto floorMesh{ material_mesh(floor) };
+	std::vector<std::pair<glm::ivec3, ax::voxel::BlockId>> slab{};
+	for (int z{}; z < 3; ++z)
+		for (int x{}; x < 3; ++x) slab.push_back({ { x, 0, z }, 1 });
+	const auto slabMesh{ material_mesh(slab) };
+	// High above, so the shadow (wider than the slab, the light being close) shows round the slab's top.
+	m_scene.camera().position = { 0.0, 30.0, 0.5 };
+	m_scene.camera().pitch = -1.5707f;
+	const auto red{ [&](const Image& image, double x, double z)
+	{
+		const auto at{ pixel_of(glm::vec3{ glm::dvec3{ x, 1.0, z } - m_scene.camera().position }) };
+		return image.at(at.x, at.y)[0];
+	} };
+	const auto frame{ [&](bool shadows, double slabX, bool moving)
+	{
+		m_scene.point_lights().clear();
+		m_scene.point_lights().push_back({ .position = { 0.5, 7.5, 0.5 }, .colour = glm::vec3{ 60.0f }, .radius = 20.0f, .shadows = shadows });
+		m_voxels.draw(floorMesh, glm::translate(glm::dmat4{ 1.0 }, glm::dvec3{ -16.0, 0.0, -16.0 }));
+		const auto at{ glm::translate(glm::dmat4{ 1.0 }, glm::dvec3{ slabX - 1.0, 4.0, -1.0 }) };
+		if (moving) m_voxels.draw_moving(slabMesh, at, glm::vec3{ 0.0f }, glm::vec3{ 3.0f, 1.0f, 3.0f });
+		else m_voxels.draw(slabMesh, at, glm::vec3{ 0.0f }, glm::vec3{ 3.0f, 1.0f, 3.0f });
+		return render();
+	} };
+	const auto unshadowed{ frame(false, 0.0, false) };
+	auto shadowed{ frame(true, 0.0, false) };
+	// Round the slab is lit without shadows and dark with them; well beside it, lit either way.
+	EXPECT_GT(red(unshadowed, -1.8, 0.5), red(shadowed, -1.8, 0.5) + 40);
+	EXPECT_LT(std::abs(red(unshadowed, 5.0, 0.5) - red(shadowed, 5.0, 0.5)), 8);
+	// The slab slides along: its shadow follows it at once, still or moving.
+	for (const bool moving : { true, false })
+	{
+		for (int settle{}; settle < 3; ++settle) shadowed = frame(true, 0.0, moving);
+		const int before{ red(shadowed, -1.8, 0.5) };
+		shadowed = frame(true, 4.0, moving);
+		EXPECT_GT(red(shadowed, -1.8, 0.5), before + 40) << (moving ? "moving" : "still");
+		EXPECT_LT(red(shadowed, 8.5, 0.5) + 40, red(unshadowed, 8.5, 0.5)) << (moving ? "moving" : "still");
+	}
+}
+
 TEST_F(SceneRendererTest, CrossBlocksSwayInTheWind)
 {
 	const std::array<std::uint8_t, 8> layers{ 255, 255, 255, 255, 220, 30, 30, 255 };

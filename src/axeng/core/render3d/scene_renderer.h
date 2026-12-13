@@ -153,12 +153,19 @@ namespace ax
 		TonemapSettings tonemap{};
 	};
 
-	// A light at a point (no shadows), for a few small moving lights; set per frame with SceneRenderer::point_lights().
+	// A light at a point, set per frame with SceneRenderer::point_lights().
 	struct ScenePointLight
 	{
 		glm::dvec3 position{};
 		glm::vec3 colour{};	// radiance at one block's distance
 		float radius{ 16.0f };	// no light beyond this
+		// Cast shadows (the nearest SceneRenderer::max_shadowed_point_lights that ask for them, in the main view): a cube of
+		// shadow maps round it, out to its radius. Nothing within `shadowNear` of it casts one (the light's own fitting).
+		bool shadows{ false };
+		float shadowNear{ 0.55f };
+		// How much its shadow also darkens the voxel light round it (0..1), fading out towards its radius: for a light
+		// standing in for a glowing block, whose voxel light (spread round corners, without shadows) is mostly its own.
+		float voxelShadow{ 0.0f };
 	};
 
 	// Which of its shadow casters a layer draws into a shadow pass. Maps of what holds still are kept between frames (and
@@ -170,15 +177,28 @@ namespace ax
 		Moving = 2,
 	};
 
-	// One cascade of the sun's shadow map: what a layer draws into it, camera-relative like the scene.
+	// What a shadow map is cast from.
+	enum class ShadowSource : std::uint32_t
+	{
+		Sun = 0,	// a cascade: orthographic
+		Point = 1,	// a face of a point light's cube: perspective, out to its radius
+	};
+
+	// One shadow map being drawn (a cascade of the sun's, or a face of a point light's): what a layer draws into it,
+	// camera-relative like the scene.
 	struct ShadowCascade
 	{
 		glm::mat4 viewProjection;
+		// The sun's cascade (0 nearest); for a point light, its index among the shadowed ones.
 		std::uint32_t index;
-		// Which shadow map is being drawn: a cascade has one for each of the two sun directions being blended between, so a
-		// layer keeping data per draw keys it by this, and what it keeps per cascade (culling lists) by index.
+		// Which shadow map is being drawn (below SceneRenderer::max_shadow_slots): a cascade has one for each of the two sun
+		// directions being blended between, so a layer keeping data per draw keys it by this, and what it keeps per cascade
+		// (culling lists) by index. Point lights' faces follow the sun's.
 		std::uint32_t slot;
 		ShadowCasters casters{ ShadowCasters::All };
+		ShadowSource source{ ShadowSource::Sun };
+		// A point light's camera-relative position and radius (what lies outside cannot shadow it).
+		glm::vec4 light{ 0.0f };
 	};
 
 	// What a layer says about its shadow casters after prepare (SceneLayer::shadow_changes).
@@ -225,6 +245,15 @@ namespace ax
 		virtual void draw_shadow(wgpu::RenderPassEncoder&, const SceneFrame&, const ShadowCascade&) {}
 		// After prepare: whether it has moving casters, and whether its still ones changed since last frame.
 		virtual ShadowChanges shadow_changes(const SceneFrame&) const { return {}; }
+		// Whether any of its moving casters may lie within a camera-relative sphere (a point light's reach). Saying so when
+		// unsure is safe; saying not when one does leaves its shadow out of that light's.
+		virtual bool moving_casters_near(const SceneFrame&, const glm::vec3& /*centre*/, float /*radius*/) const { return false; }
+		// When its still casters changed (shadow_changes), whether the change may lie within a camera-relative sphere: a
+		// point light whose sphere it misses keeps its kept maps. By default, any change might.
+		virtual bool still_changed_near(const SceneFrame& frame, const glm::vec3& /*centre*/, float /*radius*/) const
+		{
+			return shadow_changes(frame).stillChanged;
+		}
 		// In each cascade's tint pass (SceneRenderer::shadow_tint_format, no depth, SceneRenderer::shadow_tint_blend(),
 		// ShadowCasters::All), when a layer's shadow_changes() says `tinted`: what colours the sun's light through it
 		// (coloured glass). The fragment returns the light let through (rgb, multiplied into the map's) and its depth in
@@ -291,6 +320,12 @@ namespace ax
 		static constexpr std::uint32_t shadow_resolution{ 2048 };
 		static constexpr std::uint32_t inset_shadow_resolution{ 1024 };
 		static constexpr std::uint32_t max_point_lights{ 64 };
+		// Point lights with shadows: a cube of maps each (6 layers of point_shadow_resolution), drawn after the sun's slots.
+		static constexpr std::uint32_t max_shadowed_point_lights{ 8 };
+		static constexpr std::uint32_t point_shadow_resolution{ 256 };
+		static constexpr std::uint32_t point_shadow_layers{ max_shadowed_point_lights * 6 };
+		// Every shadow map a layer may be asked to draw (ShadowCascade::slot is below this).
+		static constexpr std::uint32_t max_shadow_slots{ shadow_slots + point_shadow_layers };
 
 		bool init(const wgpu::Device&, const wgpu::Queue&);
 		void shutdown();
@@ -367,6 +402,22 @@ namespace ax
 			gpu::TrackedTexture shadowTint{};
 			wgpu::TextureView shadowTintView{};
 			std::vector<wgpu::TextureView> shadowTintLayers{};
+			// Shadowed point lights' cubes (6 layers each), sampled, and their still casters' kept copies; each face's
+			// camera-relative view-projection (a storage buffer). Each slot remembers the light it was drawn for (world
+			// position and radius), so a light that stays put keeps its maps.
+			gpu::TrackedTexture pointShadowMap{}, pointStillMap{};
+			wgpu::TextureView pointShadowView{};
+			std::vector<wgpu::TextureView> pointShadowLayers{}, pointStillLayers{};
+			gpu::TrackedBuffer pointShadowMatrices{};
+			struct PointShadowSlot
+			{
+				glm::dvec3 position{};
+				float radius{}, near{};
+				bool valid{ false };
+				bool movingDrawn{ false };
+				std::uint32_t age{};
+			};
+			std::array<PointShadowSlot, max_shadowed_point_lights> pointSlots{};
 			wgpu::TextureView shadowView{};
 			std::uint32_t shadowResolution{};
 			// The older direction's maps (slots shadow_cascades and up) are drawn once, not every frame: when the sun steps
