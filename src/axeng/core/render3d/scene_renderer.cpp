@@ -871,7 +871,10 @@ namespace ax
 			const auto worldCentre{ camera.position + glm::dvec3{ centreRelative } };
 			const auto anchor{ glm::round(camera.position / shadow_anchor_spacing) * shadow_anchor_spacing };
 			const auto offset{ worldCentre - anchor };
-			const auto snap{ [texel](double v) { return std::floor(v / texel) * texel; } };
+			// Snap to whole tint-map texels (a multiple of shadow texels too) so neither shadow map nor shadow tint map
+			// shifts by a fractional texel as the camera moves.
+			const float snapStep{ texel * static_cast<float>(shadow_tint_divisor) };
+			const auto snap{ [snapStep](double v) { return std::floor(v / snapStep) * snapStep; } };
 			const glm::dvec3 lr{ lightRight }, lu{ lightUp }, ld{ -sun };
 			const auto snapped{ anchor + lr * snap(glm::dot(offset, lr)) + lu * snap(glm::dot(offset, lu)) + ld * snap(glm::dot(offset, ld)) };
 			const glm::vec3 centre{ snapped - camera.position };
@@ -1206,13 +1209,20 @@ namespace ax
 		const double delta{ view.hasPrevious ? std::clamp(time - view.lastTime, 0.0, 0.25) : 0.0 };
 
 		const auto sun{ glm::normalize(env.sunDirection) };
-		// No sun shadows with the sun below the horizon (or turned off).
-		const bool shadows{ shadowsWanted && env.shadowDistance > 0.0f && env.shadowStrength > 0.0f && sun.y > 0.02f };
+		// Sun shadows stay active right down to the horizon so dawn and dusk foliage cast 3D shadows and light shafts.
+		const float horizonFade{ glm::smoothstep(-0.02f, 0.02f, sun.y) };
+		const bool shadows{ shadowsWanted && env.shadowDistance > 0.0f && env.shadowStrength > 0.0f && horizonFade > 0.0f };
 		glm::vec4 splits{}, texels{};
-		const auto cascades{ cascade_matrices(camera, aspect, glm::vec3{ m_shadowSunTo }, view.shadowResolution, splits, texels) };
-		const auto olderCascades{ cascade_matrices(camera, aspect, glm::vec3{ m_shadowSunFrom }, view.shadowResolution, splits, texels) };
+		const auto lift_sun{ [](const glm::dvec3& dir) -> glm::vec3
+		{
+			glm::vec3 s{ dir };
+			if (s.y < 0.04f) { s.y = 0.04f; s = glm::normalize(s); }
+			return s;
+		} };
+		const auto cascades{ cascade_matrices(camera, aspect, lift_sun(m_shadowSunTo), view.shadowResolution, splits, texels) };
+		const auto olderCascades{ cascade_matrices(camera, aspect, lift_sun(m_shadowSunFrom), view.shadowResolution, splits, texels) };
 		texels.w = m_shadowBlend;
-		splits.w = shadows ? env.shadowStrength : 0.0f;
+		splits.w = shadows ? env.shadowStrength * horizonFade : 0.0f;
 
 		// The older direction's maps: kept from when they were drawn, in the main view (the others redraw them, as they
 		// may not be drawn every frame). When the sun has just stepped, last frame's newer maps are the older direction's.
@@ -1736,7 +1746,7 @@ namespace ax
 			pass.End();
 		}
 
-		if (shadows && env.lightShafts > 0.0f)
+		if (env.lightShafts > 0.0f && env.fogDensity > 0.0f && (shadows || env.twilight > 0.01f))
 		{
 			ZoneScopedN("SceneRenderer::light-shafts");
 			{

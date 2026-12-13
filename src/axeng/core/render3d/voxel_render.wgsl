@@ -255,8 +255,8 @@ fn vs_voxel_tint(@builtin(vertex_index) vertex: u32, @builtin(instance_index) in
 @fragment
 fn fs_voxel_tint(in: ShadowCutoutOut) -> @location(0) vec4f
 {
+	let albedo = textureSample(blockTextures, smoothSampler, in.uv, in.layer);
 	if (any(materials[in.layer].absorption.xyz > vec3f(0.0))) { discard; }
-	let albedo = textureSampleLevel(blockTextures, blockSampler, in.uv, in.layer, 0.0);
 	return vec4f(albedo.rgb * (1.0 - albedo.a), in.position.z);
 }
 
@@ -344,6 +344,17 @@ fn expand(vertex: u32, instance: u32) -> VoxelOut
 		local[v] += corner.y * size.y;
 		normal[axis] = select(-1.0, 1.0, positive);
 		local.y -= corner_inset(lo, hi, cornerIndex);
+		// Sloped top faces (e.g. distant terrain LoDs and flowing liquids) take their true tilted normal.
+		if (quad_lowered(lo) && axis == 1u && positive)
+		{
+			let i0 = corner_inset(lo, hi, 0u);
+			let i1 = corner_inset(lo, hi, 1u);
+			let i2 = corner_inset(lo, hi, 2u);
+			let i3 = corner_inset(lo, hi, 3u);
+			let dhdx = ((i0 - i3) + (i1 - i2)) * 0.5;
+			let dhdz = ((i0 - i1) + (i3 - i2)) * 0.5;
+			normal = normalize(vec3f(-dhdx, 1.0, -dhdz));
+		}
 	}
 
 	// Textures run along the world's vertical on side faces.
@@ -445,6 +456,7 @@ struct Surface
 	emission: f32,	// the material texture's mask
 	tilt: vec2f,	// the tangent-space normal's x and y (refraction offsets)
 	height: f32,	// animated wave height (0..1, 0.5 at rest)
+	splash: f32,	// rain impact splash and ring crest highlight on open water
 };
 
 fn rotate_2d(v: vec2f, c: f32, s: f32) -> vec2f
@@ -517,6 +529,7 @@ fn surface_opaque(in: VoxelOut, n: vec3f, dist: f32) -> Surface
 	out.roughness = detail.b;
 	out.emission = detail.a;
 	out.height = 0.5;
+	out.splash = 0.0;
 	let normalFade = 1.0 - smoothstep(40.0, 140.0, dist);
 	var tilt = (detailRg * 2.0 - 1.0) * material.surface.z * normalFade;
 	let world = in.relative + frame.wrapped.xyz;
@@ -586,6 +599,7 @@ fn surface_scaled(in: VoxelOut, n: vec3f, cellScale: f32) -> Surface
 	out.roughness = detail.b;
 	out.emission = detail.a;
 	out.height = 0.5;
+	out.splash = 0.0;
 	var tilt = vec2f(0.0);
 	let waves = material.clear.z;
 	let world = in.relative + frame.wrapped.xyz;
@@ -614,6 +628,53 @@ fn surface_scaled(in: VoxelOut, n: vec3f, cellScale: f32) -> Surface
 	return out;
 }
 
+// Animated raindrop ripple rings and impact splashes on water: returns (slopeX, slopeZ, splashHighlight).
+fn rain_hash(cell: vec2i, seed: u32) -> vec3f
+{
+	var h = bitcast<u32>(cell.x) * 374761393u + bitcast<u32>(cell.y) * 668265263u + seed * 1442695041u;
+	h = (h ^ (h >> 13u)) * 1274126177u;
+	h = h ^ (h >> 16u);
+	return vec3f(f32(h & 1023u), f32((h >> 10u) & 1023u), f32((h >> 20u) & 1023u)) * (1.0 / 1023.0);
+}
+
+fn rain_layer(p: vec2f, t: f32, scale: f32, speed: f32, seed: u32) -> vec3f
+{
+	let q = p * scale;
+	let base = vec2i(floor(q - 0.5));
+	var slope = vec2f(0.0);
+	var splash = 0.0;
+	for (var dy = 0; dy <= 1; dy++)
+	{
+		for (var dx = 0; dx <= 1; dx++)
+		{
+			let cell = base + vec2i(dx, dy);
+			let rnd = rain_hash(cell, seed);
+			let cycle = t * speed + rnd.z;
+			let cycleId = u32(floor(cycle));
+			let age = fract(cycle);
+			// Re-randomise drop position each splash cycle so rings do not repeat at the exact same spot.
+			let posRnd = rain_hash(cell, seed + cycleId * 7919u);
+			let centre = vec2f(cell) + vec2f(0.25) + posRnd.xy * 0.5;
+			let diff = q - centre;
+			let d = length(diff);
+			let radius = age * 0.44;
+			let ringDist = d - radius;
+			let life = (1.0 - age) * (1.0 - age) * smoothstep(0.0, 0.05, age);
+			let env = exp(-ringDist * ringDist * 130.0) * life;
+			if (env > 0.002)
+			{
+				let dir = diff / max(d, 1e-4);
+				slope += dir * (sin(ringDist * 38.0) * env);
+				splash += max(cos(ringDist * 26.0), 0.0) * env * 0.45;
+			}
+			// Brief bright pinpoint crown right at drop impact.
+			let impact = (1.0 - smoothstep(0.0, 0.065, d)) * (1.0 - smoothstep(0.0, 0.14, age));
+			splash += impact * 1.1;
+		}
+	}
+	return vec3f(slope, splash);
+}
+
 // Surface evaluation for translucent faces (water with full parallax + multi-octave waves, or glass panes).
 fn surface_translucent(in: VoxelOut, n: vec3f) -> Surface
 {
@@ -639,6 +700,7 @@ fn surface_translucent(in: VoxelOut, n: vec3f) -> Surface
 		out.emission = detailSample.a;
 	}
 	out.height = 0.5;
+	out.splash = 0.0;
 	let dist = length(in.relative);
 	let normalFade = 1.0 - smoothstep(40.0, 140.0, dist);
 	var tilt = (detailRg * 2.0 - 1.0) * material.surface.z * normalFade;
@@ -682,6 +744,17 @@ fn surface_translucent(in: VoxelOut, n: vec3f) -> Surface
 		tilt = waveTilt * waves;
 		tilt *= mix(0.25, 1.0, smoothstep(0.02, 0.35, abs(dot(viewDir, n))));
 		out.height = swell.z;
+		// Expanding raindrop ripples and impact splashes on open-sky water during rain (none during snow or under cover).
+		let rain = frame.weather.x * (1.0 - frame.weather.y) * smoothstep(0.55, 0.85, in.light.w)
+			* (1.0 - smoothstep(22.0, 56.0, dist));
+		if (isWaterVolume && rain > 0.005 && abs(n.y) > 0.5)
+		{
+			let r1 = rain_layer(p, t, 0.85, 1.15, 17u);
+			let r2 = rain_layer(rotate_2d(p, 0.8, 0.6), t, 1.35, 1.45, 53u);
+			let r2Slope = rotate_2d(r2.xy, 0.8, -0.6);
+			tilt += (r1.xy + r2Slope * 0.75) * (0.42 * rain);
+			out.splash = clamp((r1.z + r2.z * 0.75) * rain, 0.0, 1.0);
+		}
 	}
 	out.tilt = tilt;
 	out.normal = n;
@@ -744,13 +817,21 @@ fn shade_voxel_opaque(in: VoxelOut, s: Surface, dist: f32, viewDir: vec3f) -> Sc
 	let roughness = clamp(s.roughness, 0.03, 1.0);
 
 	let sun = frame.sunDirection.xyz;
-	let reach = sun_reach(in, n, dist);
+	let geomNl = dot(in.normal, sun);
 	var colour = vec3f(0.0);
-	if (any(reach > vec3f(0.0)))
+	if (geomNl > 0.0)
 	{
-		let nl = max(dot(n, sun), 0.0);
-		colour += frame.sunColour.rgb * reach * (diffuseColour * nl * mix(0.55, 1.0, in.ambient)
-			+ ggx_specular(n, v, sun, roughness, f0));
+		// Grazing-angle horizon self-shadowing: soften normal-map tilt and fade direct sun smoothly as the sun
+		// skims the geometric surface, preventing harsh noisy bright/dark texel contrast at dawn and dusk.
+		let horizonFade = smoothstep(0.0, 0.28, geomNl);
+		let sunN = normalize(mix(in.normal, n, mix(0.22, 1.0, horizonFade)));
+		let reach = sun_reach(in, sunN, dist) * smoothstep(0.0, 0.14, geomNl);
+		if (any(reach > vec3f(0.0)))
+		{
+			let nl = max(dot(sunN, sun), 0.0);
+			colour += frame.sunColour.rgb * reach * (diffuseColour * nl * mix(0.55, 1.0, in.ambient)
+				+ ggx_specular(sunN, v, sun, roughness, f0));
+		}
 	}
 	colour += diffuseColour * diffuse_light(in, n, occlusion);
 	// The sky reflected, fading out on rough surfaces (screen-space reflections replace it where they find something).
@@ -759,12 +840,11 @@ fn shade_voxel_opaque(in: VoxelOut, s: Surface, dist: f32, viewDir: vec3f) -> Sc
 	let gloss = (1.0 - roughness) * (1.0 - roughness);
 	let reflectance = envFresnel * gloss * occlusion;
 	let r = reflect(viewDir, n);
-	colour += mix(frame.skyHorizon.rgb, frame.skyZenith.rgb, sqrt(clamp(r.y, 0.0, 1.0))) * skyLight * reflectance;
+	colour += sky_colour(r) * skyLight * reflectance;
 	colour += albedo * s.emission * material.surface.w;
 
-	let fogT = fog_transmittance(in.relative);
 	var out: SceneSurface;
-	out.colour = vec4f(mix(sky_colour(viewDir), colour, fogT), 1.0);
+	out.colour = vec4f(apply_fog(colour, in.relative), 1.0);
 	out.surface = vec4f(encode_normal(n), roughness, luminance(reflectance));
 	out.motion = vec4f(motion_vector(in.current, in.previous), in.light.w, 0.0);
 	return out;
@@ -825,13 +905,12 @@ fn shade_voxel_scaled(in: VoxelOut, s: Surface, lodFactor: f32) -> SceneSurface
 	let reflectance = envFresnel * gloss * occlusion;
 	let r = reflect(viewDir, n);
 	var envSky = mix(frame.skyHorizon.rgb, frame.skyZenith.rgb, sqrt(clamp(r.y, 0.0, 1.0)));
-	if (isWater) { envSky = sky_colour(r); }
+	if (isWater || roughness < frame.lighting.w) { envSky = sky_colour(r); }
 	colour += envSky * skyLight * reflectance;
 	colour += albedo * s.emission * material.surface.w;
 
-	let fogT = fog_transmittance(in.relative);
 	var out: SceneSurface;
-	out.colour = vec4f(mix(sky_colour(viewDir), colour, fogT), 1.0);
+	out.colour = vec4f(apply_fog(colour, in.relative), 1.0);
 	out.surface = vec4f(encode_normal(n), roughness, luminance(reflectance));
 	// w: how far this is a coarse distant cell (scene_ssao.wgsl darkens only those, as the baked AO is mostly off for them).
 	out.motion = vec4f(motion_vector(in.current, in.previous), in.light.w, lodFactor);
@@ -882,6 +961,26 @@ fn fs_voxel_cutout(in: VoxelOut) -> SceneSurface
 	let s = surface_opaque(in, in.normal, dist);
 	if (s.albedo.a < 0.5) { discard; }
 	return shade_voxel_opaque(in, s, dist, viewDir);
+}
+
+// Smooth 2D value noise for world-anchored shoreline foam breakup and shallow-water caustics.
+fn shore_hash(p: vec2i) -> f32
+{
+	var h = bitcast<u32>(p.x) * 374761393u + bitcast<u32>(p.y) * 668265263u + 1442695041u;
+	h = (h ^ (h >> 13u)) * 1274126177u;
+	return f32((h ^ (h >> 16u)) & 0xFFFFu) * (1.0 / 65535.0);
+}
+
+fn shore_noise(p: vec2f) -> f32
+{
+	let cell = vec2i(floor(p));
+	let f = fract(p);
+	let u = f * f * (3.0 - 2.0 * f);
+	let a = shore_hash(cell);
+	let b = shore_hash(cell + vec2i(1, 0));
+	let c = shore_hash(cell + vec2i(0, 1));
+	let d = shore_hash(cell + vec2i(1, 1));
+	return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
 }
 
 // Translucent faces (water, glass): the opaque scene behind is refracted through the surface and tinted (thin panes by
@@ -955,6 +1054,21 @@ fn fs_voxel_translucent(in: VoxelOut) -> @location(0) vec4f
 	let lightOnSurface = ambient + frame.sunColour.rgb * reach * max(dot(geometric, sun), 0.0)
 		+ in.light.rgb * in.light.rgb * frame.lighting.x;
 
+	let t = frame.time.x;
+	let worldPos = in.relative + frame.wrapped.xyz;
+	let shoreFade = 1.0 - smoothstep(48.0, 120.0, distance);
+
+	// Sunlit caustics dancing on shallow seabeds and riverbeds.
+	if (volume && !behind && reach > 0.01 && bodyDepth < 3.5 && shoreFade > 0.0)
+	{
+		let bedXZ = (in.relative + view * bodyDepth).xz + frame.wrapped.xz;
+		let cA = shore_noise(bedXZ * 1.9 + vec2f(t * 0.45, t * 0.25));
+		let cB = shore_noise(bedXZ * 2.3 + vec2f(-t * 0.35, t * 0.40) + vec2f(7.3, 2.9));
+		let caustic = pow(1.0 - abs(cA - cB), 5.0);
+		let shallow = (1.0 - smoothstep(0.3, 3.5, bodyDepth)) * smoothstep(0.03, 0.25, bodyDepth);
+		refracted += refracted * (frame.sunColour.rgb * caustic * reach * shallow * shoreFade * 0.32);
+	}
+
 	// What comes through: a body absorbs over its depth and scatters its own colour; a pane is tinted by its colour.
 	let absorption = material.absorption.xyz;
 	var transmittance: vec3f;
@@ -975,10 +1089,23 @@ fn fs_voxel_translucent(in: VoxelOut) -> @location(0) vec4f
 		+ frame.sunColour.rgb * reach * max(dot(n, sun), 0.0));
 	body = mix(body, coverColour, cover);
 
-	// Foam where the body is shallow, broken up by the waves and lapping with the wave height.
-	let waveDepth = max(depth + (s.height - 0.5) * 0.14 * material.clear.z, 0.0);
-	let foamAmount = material.absorption.w * (1.0 - smoothstep(0.0, 0.6, waveDepth)) * smoothstep(0.1, 0.5, s.tilt.x * 0.5 + 0.5 + (1.0 - smoothstep(0.0, 0.25, waveDepth)));
-	body = mix(body, lightOnSurface * 0.85, clamp(foamAmount, 0.0, 1.0));
+	// Shoreline foam: frothy contact edge where water meets land plus animated lapping ripple bands over shallow water.
+	let shoreDepth = depth * mix(0.45, 1.0, abs(view.y));
+	let waveDepth = max(shoreDepth + (s.height - 0.5) * 0.16 * material.clear.z, 0.0);
+	var foamAmount = 0.0;
+	if (volume && !behind && material.absorption.w > 0.0 && waveDepth < 1.3 && shoreFade > 0.0)
+	{
+		let n1 = shore_noise(worldPos.xz * 2.4 + vec2f(t * 0.22, -t * 0.16));
+		let n2 = shore_noise(worldPos.xz * 5.6 + vec2f(-t * 0.31, t * 0.27));
+		let foamNoise = n1 * 0.65 + n2 * 0.35;
+		let contact = (1.0 - smoothstep(0.02, 0.28, waveDepth))
+			* smoothstep(0.22, 0.62, foamNoise + (1.0 - smoothstep(0.0, 0.14, waveDepth)) * 0.55);
+		let rippleWave = sin(waveDepth * 13.0 - t * 2.4 + foamNoise * 3.8);
+		let rippleMask = (1.0 - smoothstep(0.10, 1.25, waveDepth)) * smoothstep(0.04, 0.16, waveDepth);
+		let ripples = rippleMask * smoothstep(0.48, 0.86, rippleWave) * smoothstep(0.28, 0.68, foamNoise);
+		foamAmount = clamp(material.absorption.w * (contact * 0.95 + ripples * 0.65) * shoreFade, 0.0, 1.0);
+		body = mix(body, lightOnSurface * 0.92, foamAmount);
+	}
 
 	// Reflection: the scene where a ray finds it on screen, else the sky (and clouds on water), dimmed by sky light.
 	let r = reflect(view, n);
@@ -997,14 +1124,20 @@ fn fs_voxel_translucent(in: VoxelOut) -> @location(0) vec4f
 		else { hit = trace_reflection(in.relative + geometric * 0.05, r); }
 		reflection = mix(reflection, max(hit.rgb, vec3f(0.0)), hit.a);
 	}
-	let rawSpecular = ggx_specular(n, v, sun, roughness, vec3f(f0)) * frame.sunColour.rgb * reach * select(1.0, 0.5, behind);
+	let foamMatte = 1.0 - clamp(foamAmount + s.splash * 0.55, 0.0, 1.0) * 0.85;
+	let rawSpecular = ggx_specular(n, v, sun, roughness, vec3f(f0)) * frame.sunColour.rgb * reach * select(1.0, 0.5, behind) * foamMatte;
 	let specular = rawSpecular / (1.0 + rawSpecular * 0.85);
-	let reflectAmount = select(fresnel, fresnel * 0.5, behind) * (1.0 - cover);
+	let reflectAmount = select(fresnel, fresnel * 0.5, behind) * (1.0 - cover) * foamMatte;
 
 	var colour = reflection * reflectAmount + body * (1.0 - reflectAmount) + specular * (1.0 - cover);
+	if (s.splash > 0.005)
+	{
+		let splashCol = max(lightOnSurface, frame.skyHorizon.rgb * skyLight * 0.8) * 1.15;
+		colour = mix(colour, splashCol, s.splash * 0.55);
+	}
 	colour += s.albedo.rgb * s.emission * material.surface.w;
 	// The shore: the surface fades into what is behind it where the body is very shallow.
-	let edge = select(smoothstep(0.0, 0.12, waveDepth), 1.0, behind || !volume);
+	let edge = select(smoothstep(0.0, 0.08, waveDepth), 1.0, behind || !volume);
 	let fogT = fog_transmittance(in.relative);
 	colour = max(mix(sky_colour(view), mix(straight, colour, edge), fogT), vec3f(0.0));
 

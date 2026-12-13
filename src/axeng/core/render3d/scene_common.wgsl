@@ -539,7 +539,18 @@ fn apply_fog(colour: vec3f, relative: vec3f) -> vec3f
 {
 	let transmittance = fog_transmittance(relative);
 	let direction = normalize(relative);
-	return mix(sky_colour(direction), colour, transmittance);
+	// Subtle Mie forward-scattering around the sun/twilight on distant silhouettes so backlit ridges soften into haze.
+	var t = transmittance;
+	if (frame.fog.x > 0.0)
+	{
+		let dist = length(relative);
+		let farFade = smoothstep(140.0, 1600.0, dist);
+		let sunDir = select(frame.sunDirection.xyz, frame.twilight.xyz, frame.twilight.w > 0.01);
+		let cosSun = max(dot(direction, sunDir), 0.0);
+		let scatter = pow(cosSun, 5.0) * farFade * (0.14 + 0.14 * frame.twilight.w);
+		t *= 1.0 - scatter;
+	}
+	return mix(sky_colour(direction), colour, t);
 }
 
 // Schlick's Fresnel, and its rough-surface form for light from the whole environment.
