@@ -103,6 +103,10 @@ namespace ax
 			bool sway = true);
 		void draw(VoxelMeshId, const glm::dmat4& localToWorld, const glm::vec3& boundsMin, const glm::vec3& boundsMax,
 			std::uint64_t motionKey, bool sway, const DrawFade& fade);
+		// A mesh that moves (or is about to): drawn like draw() without sway, but its shadow is drawn every frame over the
+		// kept shadow maps of what holds still (ShadowCasters), so it does not lag or leave a trail.
+		void draw_moving(VoxelMeshId, const glm::dmat4& localToWorld, const glm::vec3& boundsMin = glm::vec3{ 0.0f },
+			const glm::vec3& boundsMax = glm::vec3{ static_cast<float>(voxel::chunk_size) }, std::uint64_t motionKey = 0);
 
 		// Block textures: `layers` images of width x height RGBA8 (sRGB) pixels, packed one after another, and optionally
 		// as many material images (linear RGBA8: red and green the tangent-space normal's x and y, 128 flat; blue the
@@ -124,6 +128,7 @@ namespace ax
 
 		void prepare(wgpu::CommandEncoder&, const SceneFrame&) override;
 		void draw_shadow(wgpu::RenderPassEncoder&, const SceneFrame&, const ShadowCascade&) override;
+		ShadowChanges shadow_changes(const SceneFrame&) const override;
 		void draw_opaque(wgpu::RenderPassEncoder&, const SceneFrame&) override;
 		void draw_translucent(wgpu::RenderPassEncoder&, const SceneFrame&) override;
 		void end_frame() override;
@@ -173,6 +178,7 @@ namespace ax
 			std::uint64_t motionKey;
 			bool sway;
 			DrawFade fade;
+			bool moving{ false };
 		};
 		// A section drawn on the CPU path: its index (the instance) and quad counts.
 		struct Visible
@@ -205,9 +211,9 @@ namespace ax
 			wgpu::BindGroup group{};
 			gpu::TrackedBuffer cascadeBuffer{};
 			wgpu::BindGroup cascadeGroup{};
-			// The CPU path's lists.
+			// The CPU path's lists (casters: what holds still), and the moving sections' shadow casters (either path).
 			std::vector<Visible> visible{};
-			std::vector<Caster> casters{};
+			std::vector<Caster> casters{}, movers{};
 			// The GPU path: what the culling writes (each pass's draw and list of batches) and its parameters.
 			bool gpu{};
 			gpu::TrackedBuffer cullParams{}, draws{}, batches{};
@@ -275,6 +281,8 @@ namespace ax
 		std::vector<PreviousEntry> m_previous{};
 		std::uint32_t m_previousStamp{};
 		const PreviousEntry* previous_of(std::uint64_t key) const noexcept;
+		// A digest of the still draws (meshes and transforms), to tell when the kept shadow maps need redrawing.
+		std::uint64_t m_stillDigest{}, m_lastStillDigest{};
 		VoxelRendererStats m_stats{};
 	};
 }

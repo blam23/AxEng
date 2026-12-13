@@ -707,6 +707,18 @@ namespace ax
 			layerView.arrayLayerCount = 1;
 			view.shadowLayers.push_back(view.shadowMap.CreateView(&layerView));
 		}
+		shadowDesc.usage = wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::CopySrc | wgpu::TextureUsage::CopyDst;
+		view.stillShadowMap = gpu::create_texture(m_device, shadowDesc, "Scene3D");
+		view.stillShadowLayers.clear();
+		for (std::uint32_t layer{}; layer < shadow_slots; ++layer)
+		{
+			wgpu::TextureViewDescriptor layerView{};
+			layerView.dimension = wgpu::TextureViewDimension::e2D;
+			layerView.baseArrayLayer = layer;
+			layerView.arrayLayerCount = 1;
+			view.stillShadowLayers.push_back(view.stillShadowMap.CreateView(&layerView));
+		}
+		view.movingDrawn = {};
 
 		view.cloudShadow = create_target(m_device, "SceneCloudShadow", cloud_shadow_texels, cloud_shadow_texels, wgpu::TextureFormat::R16Float,
 			wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::TextureBinding);
@@ -1124,15 +1136,18 @@ namespace ax
 		{
 			if (view.shadowStepSeen + 1 == m_shadowStep && m_shadowStepSmooth && view.lastShadowsValid && blending)
 			{
+				// The still casters' maps: the moving ones are drawn over them every frame, whichever direction.
 				wgpu::TexelCopyTextureInfo source{}, destination{};
-				source.texture = view.shadowMap;
-				destination.texture = view.shadowMap;
+				source.texture = view.stillShadowMap;
+				destination.texture = view.stillShadowMap;
 				destination.origin.z = shadow_cascades;
 				const wgpu::Extent3D size{ view.shadowResolution, view.shadowResolution, shadow_cascades };
 				encoder.CopyTextureToTexture(&source, &destination, &size);
 				view.olderShadowMatrices = view.lastShadowMatrices;
 				view.olderShadowCamera = view.lastShadowCamera;
 				view.olderShadowsValid = true;
+				// The maps in use differ from the kept ones now: copied over below.
+				for (std::uint32_t slot{ shadow_cascades }; slot < shadow_slots; ++slot) view.movingDrawn[slot] = true;
 			}
 			else
 				view.olderShadowsValid = false;
@@ -1246,26 +1261,22 @@ namespace ax
 			pass.End();
 		}
 
-		// The sun's shadow map, a cascade at a time (cleared even without shadows, so sampling finds it lit).
-		// The older direction's maps only while they are blended in.
-		const auto slots{ blending && !olderInPlace ? shadow_slots : shadow_cascades };
-		for (std::uint32_t slot{}; slot < slots; ++slot)
+		// The sun's shadow map, a cascade at a time (cleared even without shadows, so sampling finds it lit). The older
+		// direction's maps only while they are blended in. What holds still is drawn into a kept map, only now and then
+		// (the nearest cascade every frame), or when it changes; each frame that is copied and what moves drawn over it.
+		ShadowChanges changes{};
+		for (const auto* layer : m_layers)
 		{
-			const auto index{ slot % shadow_cascades };
-			// A newer cascade that has not changed keeps its map, apart from now and then: the nearest every frame.
-			if (slot < shadow_cascades)
-			{
-				static constexpr std::array<std::uint32_t, shadow_cascades> periods{ 1, 4, 8 };
-				const bool unchanged{ shadows && view.shadowDrawn[slot] && view.drawnShadowMatrices[slot] == frameData.shadowMatrices[slot] };
-				if (unchanged && ++view.shadowAge[slot] < periods[slot]) continue;
-				view.shadowDrawn[slot] = shadows;
-				view.drawnShadowMatrices[slot] = frameData.shadowMatrices[slot];
-				view.shadowAge[slot] = 0;
-			}
+			const auto layerChanges{ layer->shadow_changes(frame) };
+			changes.moving = changes.moving || layerChanges.moving;
+			changes.stillChanged = changes.stillChanged || layerChanges.stillChanged;
+		}
+		const auto shadow_pass{ [&](const wgpu::TextureView& target, bool clear, std::uint32_t slot, ShadowCasters casters)
+		{
 			ZoneScopedN("SceneRenderer::shadow-pass");
 			wgpu::RenderPassDepthStencilAttachment depth{};
-			depth.view = view.shadowLayers[slot];
-			depth.depthLoadOp = wgpu::LoadOp::Clear;
+			depth.view = target;
+			depth.depthLoadOp = clear ? wgpu::LoadOp::Clear : wgpu::LoadOp::Load;
 			depth.depthStoreOp = wgpu::StoreOp::Store;
 			depth.depthClearValue = 1.0f;
 			wgpu::RenderPassDescriptor passDesc{};
@@ -1277,8 +1288,52 @@ namespace ax
 			auto pass{ encoder.BeginRenderPass(&passDesc) };
 			if (shadows)
 				for (auto* layer : m_layers)
-					layer->draw_shadow(pass, frame, { .viewProjection = frameData.shadowMatrices[slot], .index = index, .slot = slot });
+					layer->draw_shadow(pass, frame, { .viewProjection = frameData.shadowMatrices[slot], .index = slot % shadow_cascades,
+						.slot = slot, .casters = casters });
 			pass.End();
+		} };
+		const auto slots{ blending ? shadow_slots : shadow_cascades };
+		for (std::uint32_t slot{}; slot < slots; ++slot)
+		{
+			if (!shadows)
+			{
+				if (slot < shadow_cascades) view.shadowDrawn[slot] = false;
+				view.movingDrawn[slot] = false;
+				shadow_pass(view.shadowLayers[slot], true, slot, ShadowCasters::All);
+				continue;
+			}
+			// A newer cascade that has not changed keeps its still map, apart from now and then. The older direction's are
+			// kept in place while they are being blended (in the main view), else drawn each frame.
+			bool redrawStill{ true };
+			if (slot < shadow_cascades)
+			{
+				static constexpr std::array<std::uint32_t, shadow_cascades> periods{ 1, 4, 8 };
+				const bool unchanged{ !changes.stillChanged && view.shadowDrawn[slot]
+					&& view.drawnShadowMatrices[slot] == frameData.shadowMatrices[slot] };
+				redrawStill = !(unchanged && ++view.shadowAge[slot] < periods[slot]);
+				if (redrawStill)
+				{
+					view.shadowDrawn[slot] = true;
+					view.drawnShadowMatrices[slot] = frameData.shadowMatrices[slot];
+					view.shadowAge[slot] = 0;
+				}
+			}
+			else
+				redrawStill = !olderInPlace || changes.stillChanged;
+			// Nothing to do when the map in use is still the kept one.
+			if (!redrawStill && !changes.moving && !view.movingDrawn[slot]) continue;
+			if (redrawStill)
+				shadow_pass(view.stillShadowLayers[slot], true, slot, ShadowCasters::Still);
+			wgpu::TexelCopyTextureInfo source{}, destination{};
+			source.texture = view.stillShadowMap;
+			source.origin.z = slot;
+			destination.texture = view.shadowMap;
+			destination.origin.z = slot;
+			const wgpu::Extent3D size{ view.shadowResolution, view.shadowResolution, 1 };
+			encoder.CopyTextureToTexture(&source, &destination, &size);
+			view.movingDrawn[slot] = changes.moving;
+			if (changes.moving)
+				shadow_pass(view.shadowLayers[slot], false, slot, ShadowCasters::Moving);
 		}
 		if (keepOlder)
 		{

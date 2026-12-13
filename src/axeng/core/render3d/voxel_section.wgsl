@@ -9,7 +9,7 @@ struct Section
 	quadOffset: u32,
 	opaque: u32,	// quad counts
 	translucent: u32,
-	flags: u32,	// 1: has light, 2: no sway (scaled or rigid meshes)
+	flags: u32,	// 1: has light, 2: no sway (scaled or rigid meshes), 4: moving (its shadow is drawn every frame)
 	// Where each group of opaque quads starts, from the section's first quad: the six faces (+X, -X, +Y, -Y, +Z, -Z), then
 	// the crossed plants; [7] is the opaque count. Culling skips the faces looking away from the view or the sun.
 	faceStart: array<u32, 8>,

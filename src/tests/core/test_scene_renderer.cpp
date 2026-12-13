@@ -662,6 +662,58 @@ TEST_F(SceneRendererTest, ShadowEdgesHoldSteadyAsTheSunCreeps)
 	EXPECT_LT(flicker, 2000) << flicker << " over " << shadowed << " shadowed pixels, red " << smallest << ".." << largest;
 }
 
+TEST_F(SceneRendererTest, ShadowsFollowWhatMovesAtOnce)
+{
+	material_blocks();
+	auto& env{ m_scene.environment() };
+	env.temporalAntiAliasing = false;
+	env.lightShafts = 0.0f;
+	env.reflections = false;
+	env.tonemap.autoExposure = false;
+	env.tonemap.bloom = false;
+	env.sunDirection = glm::normalize(glm::vec3{ 1.0f, 1.0f, 0.0f });
+	// A floor 35 blocks below a still camera (in the middle cascade, which is kept between frames while nothing still
+	// changes), and a slab hovering over it whose shadow falls six blocks to its -X side.
+	std::vector<std::pair<glm::ivec3, ax::voxel::BlockId>> floor{};
+	for (int z{}; z < 32; ++z)
+		for (int x{}; x < 32; ++x) floor.push_back({ { x, 0, z }, 1 });
+	const auto floorMesh{ material_mesh(floor) };
+	std::vector<std::pair<glm::ivec3, ax::voxel::BlockId>> slab{};
+	for (int z{}; z < 4; ++z)
+		for (int y{}; y < 2; ++y)
+			for (int x{}; x < 4; ++x) slab.push_back({ { x, y, z }, 1 });
+	const auto slabMesh{ material_mesh(slab) };
+	m_scene.camera().position = { 0.0, 10.0, -35.0 };
+	m_scene.camera().pitch = -1.4f;
+	const auto slab_at{ [](double x) { return glm::translate(glm::dmat4{ 1.0 }, glm::dvec3{ x, -21.0, -37.0 }); } };
+	const auto lit{ [&](const Image& image, double x)
+	{
+		const auto pixel{ pixel_of(glm::vec3{ glm::dvec3{ x, -25.0, -35.0 } - m_scene.camera().position }) };
+		return image.at(pixel.x, pixel.y)[0];
+	} };
+	for (const bool moving : { true, false })
+	{
+		const auto frame{ [&](double x)
+		{
+			m_voxels.draw(floorMesh, glm::translate(glm::dmat4{ 1.0 }, glm::dvec3{ -16.0, -26.0, -51.0 }));
+			if (moving) m_voxels.draw_moving(slabMesh, slab_at(x), glm::vec3{ 0.0f }, glm::vec3{ 4.0f, 2.0f, 4.0f }, 7);
+			else m_voxels.draw(slabMesh, slab_at(x), glm::vec3{ 0.0f }, glm::vec3{ 4.0f, 2.0f, 4.0f }, 7, false);
+			return render();
+		} };
+		Image image{};
+		for (int settle{}; settle < 10; ++settle) image = frame(-4.0);
+		const int shadowedBefore{ lit(image, -7.0) }, litBefore{ lit(image, 7.0) };
+		EXPECT_LT(shadowedBefore + 40, litBefore) << (moving ? "moving" : "still");
+		// The slab moves fourteen blocks: in the very next frame its shadow has gone from where it was and is where it is.
+		image = frame(10.0);
+		EXPECT_GT(lit(image, -7.0), shadowedBefore + 40) << (moving ? "moving" : "still") << ": the old shadow lingers";
+		EXPECT_LT(lit(image, 7.0) + 40, litBefore) << (moving ? "moving" : "still") << ": the new shadow is missing";
+		for (int settle{}; settle < 10; ++settle) image = frame(10.0);
+		EXPECT_LT(lit(image, 7.0) + 40, litBefore) << (moving ? "moving" : "still") << ": the shadow went when the slab stopped";
+		for (int settle{}; settle < 10; ++settle) image = frame(-4.0);
+	}
+}
+
 TEST_F(SceneRendererTest, CrossBlocksSwayInTheWind)
 {
 	const std::array<std::uint8_t, 8> layers{ 255, 255, 255, 255, 220, 30, 30, 255 };

@@ -161,6 +161,15 @@ namespace ax
 		float radius{ 16.0f };	// no light beyond this
 	};
 
+	// Which of its shadow casters a layer draws into a shadow pass. Maps of what holds still are kept between frames (and
+	// only redrawn now and then, or when it changes); what moves is drawn over a copy of them every frame.
+	enum class ShadowCasters : std::uint32_t
+	{
+		All = 0,
+		Still = 1,
+		Moving = 2,
+	};
+
 	// One cascade of the sun's shadow map: what a layer draws into it, camera-relative like the scene.
 	struct ShadowCascade
 	{
@@ -169,6 +178,16 @@ namespace ax
 		// Which shadow map is being drawn: a cascade has one for each of the two sun directions being blended between, so a
 		// layer keeping data per draw keys it by this, and what it keeps per cascade (culling lists) by index.
 		std::uint32_t slot;
+		ShadowCasters casters{ ShadowCasters::All };
+	};
+
+	// What a layer says about its shadow casters after prepare (SceneLayer::shadow_changes).
+	struct ShadowChanges
+	{
+		// It has moving casters this frame (drawn in ShadowCasters::Moving passes).
+		bool moving{ false };
+		// Its still casters differ from last frame's (added, removed or moved): the kept maps are redrawn.
+		bool stillChanged{ false };
 	};
 
 	// What a layer gets each frame, once for each view drawn (the main view, then each visible inset).
@@ -199,8 +218,11 @@ namespace ax
 		virtual ~SceneLayer() = default;
 		// Before the scene pass: uploads and compute work.
 		virtual void prepare(wgpu::CommandEncoder&, const SceneFrame&) {}
-		// In each shadow cascade's depth-only pass (shadow_format, Less, cleared to 1): what casts shadows.
+		// In each shadow cascade's depth-only pass (shadow_format, Less): what casts shadows, of the kind the cascade asks
+		// for (ShadowCasters): a layer draws its still casters for Still, its moving ones for Moving, and both for All.
 		virtual void draw_shadow(wgpu::RenderPassEncoder&, const SceneFrame&, const ShadowCascade&) {}
+		// After prepare: whether it has moving casters, and whether its still ones changed since last frame.
+		virtual ShadowChanges shadow_changes(const SceneFrame&) const { return {}; }
 		// In the opaque pass: geometry writing depth and SceneRenderer::opaque_targets() (struct SceneSurface).
 		virtual void draw_opaque(wgpu::RenderPassEncoder&, const SceneFrame&) {}
 		// In the translucent pass, after the opaque scene, its reflections and sky are drawn and copied: blended geometry
@@ -324,6 +346,12 @@ namespace ax
 			wgpu::BindGroup frameGroup{}, shadowFrameGroup{};
 			gpu::TrackedTexture shadowMap{};
 			std::vector<wgpu::TextureView> shadowLayers{};
+			// The still casters' maps, kept between frames: each frame a slot's is copied into shadowMap and the moving
+			// casters drawn over it. `movingDrawn`: the slot's map in shadowMap differs from the kept one (it has moving casters
+			// in it, or the kept one was just copied from another slot).
+			gpu::TrackedTexture stillShadowMap{};
+			std::vector<wgpu::TextureView> stillShadowLayers{};
+			std::array<bool, shadow_slots> movingDrawn{};
 			wgpu::TextureView shadowView{};
 			std::uint32_t shadowResolution{};
 			// The older direction's maps (slots shadow_cascades and up) are drawn once, not every frame: when the sun steps

@@ -646,6 +646,19 @@ namespace ax
 		m_draws.push_back({ id, localToWorld, boundsMin - pad, boundsMax + pad, motionKey, sway, fade });
 	}
 
+	void VoxelRenderer::draw_moving(VoxelMeshId id, const glm::dmat4& localToWorld, const glm::vec3& boundsMin, const glm::vec3& boundsMax,
+		std::uint64_t motionKey)
+	{
+		if (id == invalid_voxel_mesh) return;
+		m_draws.push_back({ id, localToWorld, boundsMin, boundsMax, motionKey, false, DrawFade{}, true });
+	}
+
+	ShadowChanges VoxelRenderer::shadow_changes(const SceneFrame& frame) const
+	{
+		const auto found{ m_views.find(frame.view) };
+		return { .moving = found != m_views.end() && !found->second.movers.empty(), .stillChanged = m_stillDigest != m_lastStillDigest };
+	}
+
 	VoxelRenderer::View& VoxelRenderer::view(std::uint32_t index)
 	{
 		auto& v{ m_views[index] };
@@ -844,6 +857,7 @@ namespace ax
 		auto& v{ view(frame.view) };
 		v.visible.clear();
 		v.casters.clear();
+		v.movers.clear();
 		v.sectionCount = 0;
 		v.gpu = m_gpuCullingAvailable && m_gpuCullingWanted;
 		if (frame.view == 0)
@@ -851,6 +865,23 @@ namespace ax
 			m_stats.cpuMicroseconds = 0.0;
 			m_stats.gpuCulling = v.gpu;
 			collect_readbacks();
+			// What holds still, digested (its meshes and where they are), to tell when its kept shadows are out of date.
+			// Each draw's hash is summed, so the order they come in does not matter.
+			m_lastStillDigest = m_stillDigest;
+			std::uint64_t digest{};
+			for (const auto& draw : m_draws)
+			{
+				if (draw.moving) continue;
+				std::uint64_t hash{ 0xCBF29CE484222325ull };
+				const auto mix{ [&hash](std::uint64_t value) { hash = (hash ^ value) * 0x100000001B3ull; } };
+				mix(draw.mesh);
+				for (int column{}; column < 4; ++column)
+					for (int row{}; row < 3; ++row)
+						mix(std::bit_cast<std::uint64_t>(draw.localToWorld[column][row]));
+				hash ^= hash >> 31;
+				digest += hash * 0x9E3779B97F4A7C15ull;
+			}
+			m_stillDigest = digest;
 		}
 
 		// Every draw becomes a section, nearest first (so opaque draws go front to back, and translucent ones, taken in
@@ -940,7 +971,7 @@ namespace ax
 				dst.quadOffset = static_cast<std::uint32_t>(mesh.offset);
 				dst.opaque = mesh.opaque;
 				dst.translucent = mesh.translucent;
-				dst.flags = (mesh.lit ? 1u : 0u) | (draw.sway ? 0u : 2u);
+				dst.flags = (mesh.lit ? 1u : 0u) | (draw.sway ? 0u : 2u) | (draw.moving ? 4u : 0u);
 				std::memcpy(dst.faceStart, mesh.faceStart.data(), sizeof(dst.faceStart));
 				{
 					// The fade rectangles, camera-relative: x and z are the only ones that matter.
@@ -957,15 +988,18 @@ namespace ax
 					dst.boundsMax.w = dst.fadeIn.y > dst.fadeIn.x ? draw.fade.inBand : 0.0f;
 				}
 				// The GPU path culls the opaque quads; translucent ones are culled here either way (they are drawn a section at
-				// a time, back to front).
+				// a time, back to front). Moving casters are drawn into the shadows here either way too.
+				const Caster caster{ .section = section, .opaque = mesh.opaque, .model = model, .boundsMin = draw.boundsMin, .boundsMax = draw.boundsMax };
+				if (mesh.opaque > 0 && draw.moving)
+					v.movers.push_back(caster);
 				if (v.gpu)
 				{
 					if (mesh.translucent > 0 && !outside_view(frame.viewProjection * model, draw.boundsMin, draw.boundsMax))
 						v.visible.push_back({ .section = section, .opaque = mesh.opaque, .translucent = mesh.translucent });
 					continue;
 				}
-				if (mesh.opaque > 0)
-					v.casters.push_back({ .section = section, .opaque = mesh.opaque, .model = model, .boundsMin = draw.boundsMin, .boundsMax = draw.boundsMax });
+				if (mesh.opaque > 0 && !draw.moving)
+					v.casters.push_back(caster);
 				if (outside_view(frame.viewProjection * model, draw.boundsMin, draw.boundsMax))
 				{
 					++culled;
@@ -1088,23 +1122,35 @@ namespace ax
 		pass.SetBindGroup(0, frame.shadowFrameGroup);
 		pass.SetBindGroup(1, v.group);
 		pass.SetBindGroup(2, v.cascadeGroup, 1, &offset);
-		if (v.gpu)
+		const auto draw_casters{ [&](const std::vector<Caster>& casters)
 		{
-			pass.SetPipeline(m_shadowSolidBatchedPipeline);
-			pass.DrawIndirect(v.draws, (2 + cascade.index) * sizeof(DrawArgsGpu));
-			if (cascade.index < 2)
-			{
-				pass.SetPipeline(m_shadowBatchedPipeline);
-				pass.DrawIndirect(v.draws, (5 + cascade.index) * sizeof(DrawArgsGpu));
-			}
-		}
-		else
-			for (const auto& caster : v.casters)
+			for (const auto& caster : casters)
 			{
 				// Orthographic: inside the cascade's box on every side (its depth runs from the sun to past the view).
 				if (outside_view(cascade.viewProjection * caster.model, caster.boundsMin, caster.boundsMax)) continue;
 				pass.Draw(caster.opaque * 6, 1, 0, caster.section);
 			}
+		} };
+		if (cascade.casters != ShadowCasters::Moving)
+		{
+			if (v.gpu)
+			{
+				pass.SetPipeline(m_shadowSolidBatchedPipeline);
+				pass.DrawIndirect(v.draws, (2 + cascade.index) * sizeof(DrawArgsGpu));
+				if (cascade.index < 2)
+				{
+					pass.SetPipeline(m_shadowBatchedPipeline);
+					pass.DrawIndirect(v.draws, (5 + cascade.index) * sizeof(DrawArgsGpu));
+				}
+			}
+			else
+				draw_casters(v.casters);
+		}
+		if (cascade.casters != ShadowCasters::Still && !v.movers.empty())
+		{
+			pass.SetPipeline(m_shadowPipeline);
+			draw_casters(v.movers);
+		}
 		timed(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count(), frame.view);
 	}
 

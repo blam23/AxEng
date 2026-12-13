@@ -179,7 +179,8 @@ fn cs_cull(@builtin(global_invocation_id) id: vec3u)
 	{
 		atomicAdd(&counters.culled, 1u);
 	}
-	if (s.opaque == 0u || frame.shadowSplits.w <= 0.0) { return; }
+	// Moving sections (flag 4) cast their shadows in passes of their own, drawn on the CPU.
+	if (s.opaque == 0u || frame.shadowSplits.w <= 0.0 || (s.flags & 4u) != 0u) { return; }
 	let cutoutStart = s.faceStart[6u];
 	let cutoutEnd = s.faceStart[7u];
 	for (var c = 0u; c < 3u; c++)
