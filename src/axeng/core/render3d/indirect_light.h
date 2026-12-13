@@ -1,0 +1,107 @@
+#pragma once
+
+// Indirect light from a volume of voxels round the camera (owned by SceneRenderer; see docs/3d.md). The caller says
+// what each block id is like (IndirectMaterial: solid with a colour, see-through with a tint, or empty) and gives the
+// voxel chunks (a ChunkSource, asked for chunks as they come into the volume or are invalidated). Each frame a compute
+// pass updates an eighth of the volume's open voxels: each traces a few rays through the voxels, and what a ray finds is
+// the sky, or a surface lit by the sun (traced to it through the voxels) and by the light already gathered in front of
+// it (so light bounces again and again over frames). Rays through see-through voxels take their tint (coloured glass).
+// Each voxel keeps the average light reaching it and the direction most of it comes from; surfaces read it from the open
+// voxels in front of them (so light does not leak through a wall), falling back to the plain ambient light outside the
+// volume or where it has not gathered yet.
+
+#include "axeng/core/voxel/voxel_chunk.h"
+#include "axeng/debug/gpu_memory.h"
+
+#include <glm/glm.hpp>
+#include <webgpu/webgpu_cpp.h>
+
+#include <array>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <span>
+#include <string_view>
+#include <vector>
+
+namespace ax
+{
+	enum class IndirectKind : std::uint8_t
+	{
+		Empty = 0,	// light passes untouched
+		Solid = 1,	// light stops; surfaces scatter it in their colour
+		Tint = 2,	// light passes, multiplied by the colour (glass, water, leaves)
+	};
+
+	// What a block id is like to indirect light. Colours are linear.
+	struct IndirectMaterial
+	{
+		glm::vec3 colour{ 0.5f };
+		IndirectKind kind{ IndirectKind::Empty };
+	};
+
+	class IndirectLight
+	{
+	public:
+		// The volume, in voxels (whole chunks; keep in step with indirect_size in scene_common.wgsl).
+		static constexpr glm::ivec3 size{ 128, 64, 128 };
+		static constexpr glm::ivec3 chunks{ size / voxel::chunk_size };
+		static constexpr std::uint32_t voxel_count{ static_cast<std::uint32_t>(size.x * size.y * size.z) };
+		// Chunks brought into the volume each frame, at most.
+		static constexpr std::uint32_t uploads_per_frame{ 6 };
+
+		using ChunkSource = std::function<std::shared_ptr<const voxel::VoxelChunk>(voxel::ChunkCoord)>;
+
+		bool init(const wgpu::Device&, const wgpu::Queue&, const wgpu::BindGroupLayout& shadowFrameLayout, std::string_view commonShader);
+		void shutdown();
+
+		// Off, surfaces get the plain ambient light and nothing is traced.
+		bool enabled{ false };
+		// Rays traced from each updated voxel, each frame.
+		std::uint32_t rays{ 4 };
+
+		void set_source(ChunkSource);
+		// Indexed by block id (ids past the end are empty).
+		void set_materials(std::span<const IndirectMaterial>);
+		// A chunk changed: brought into the volume again.
+		void invalidate(voxel::ChunkCoord);
+		// Forgets every chunk and all gathered light (a new world).
+		void clear();
+
+		// For the scene renderer: before the frame, follow the camera and bring in chunks; in the frame, update the light.
+		void update(const glm::dvec3& camera);
+		void encode(wgpu::CommandEncoder&, const wgpu::BindGroup& shadowFrameGroup, const wgpu::PassTimestampWrites* timestamps = nullptr);
+		// The volume's least corner in world voxels.
+		glm::ivec3 origin() const noexcept { return m_origin; }
+		bool active() const noexcept { return enabled && m_device != nullptr && m_source != nullptr; }
+		const wgpu::Buffer& state() const noexcept { return m_state; }
+		const wgpu::TextureView& voxels_view() const noexcept { return m_voxelsView; }
+		std::uint64_t state_bytes() const noexcept { return std::uint64_t{ voxel_count } * 16; }
+
+	private:
+		void upload(const voxel::ChunkCoord&);
+
+		wgpu::Device m_device{};
+		wgpu::Queue m_queue{};
+		gpu::TrackedBuffer m_state{}, m_params{};
+		gpu::TrackedTexture m_voxels{};
+		wgpu::TextureView m_voxelsView{};
+		wgpu::BindGroupLayout m_layout{};
+		wgpu::BindGroup m_group{};
+		wgpu::ComputePipeline m_pipeline{};
+		ChunkSource m_source{};
+		std::vector<IndirectMaterial> m_materials{};
+		std::vector<std::uint32_t> m_materialColours{};
+		// Which chunk each slot of the volume holds, and whether it is up to date.
+		struct Slot
+		{
+			voxel::ChunkCoord coord{};
+			bool loaded{ false };
+		};
+		std::array<Slot, static_cast<std::size_t>(chunks.x * chunks.y * chunks.z)> m_slots{};
+		glm::ivec3 m_origin{};
+		std::uint32_t m_frame{};
+		bool m_cleared{ false };
+		std::vector<std::uint8_t> m_scratch{}, m_ordered{};
+	};
+}
