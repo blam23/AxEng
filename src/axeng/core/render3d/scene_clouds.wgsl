@@ -1,6 +1,6 @@
 // Volumetric clouds: raymarched through a horizontal slab above the scene, occluded by opaque geometry, with
 // 3D Worley cauliflower sculpting, multi-octave Beer-Lambert self-shadowing, sky ambient occlusion, forward scattering
-// (silver lining), storm darkening and in-cloud lightning glow.
+// (silver lining), storm darkening and in-cloud lightning glow, and grey veils of rain below rain clouds in the distance.
 // Blended premultiplied over the HDR target before reflections and translucent passes so water reflects the clouds.
 // Follows scene_common.wgsl.
 
@@ -43,11 +43,12 @@ fn sample_cloud(p: vec3f, baseY: f32, thickness: f32, detailed: bool) -> f32
 	let mapUv = (noiseXZ - cloud_shadow_origin()) / (cloud_shadow_cell * cloud_shadow_texels) + 0.5;
 	if (all(mapUv > vec2f(0.0)) && all(mapUv < vec2f(1.0)))
 	{
-		let raw = textureSampleLevel(cloudShadowMap, cloudShadowSampler, mapUv, 0.0).r;
-		if (raw <= 0.001) { return 0.0; }
+		let cell = textureSampleLevel(cloudShadowMap, cloudShadowSampler, mapUv, 0.0);
+		if (cell.r <= 0.001) { return 0.0; }
 		let detailWeight = select(0.0, 1.0 - smoothstep(450.0, 1200.0, sqrt(horizDist2)), detailed);
-		let base = clamp(raw / max(frame.cloudParams.y, 0.01), 0.0, 1.0);
-		return cloud_density_from_base(base, noiseXZ, hNorm, detailWeight);
+		let density = max(cell.g, 0.01);
+		let base = clamp(cell.r / density, 0.0, 1.0);
+		return cloud_density_from_base(base, noiseXZ, hNorm, detailWeight, density, cell.a);
 	}
 	let detailWeight = select(0.0, 1.0 - smoothstep(450.0, 1200.0, sqrt(horizDist2)), detailed);
 	return cloud_density_3d_weighted(noiseXZ, hNorm, detailWeight);
@@ -63,19 +64,97 @@ fn sample_cloud_coarse(p: vec3f, baseY: f32, thickness: f32) -> f32
 	let noiseXZ = p.xz + frame.cloudStyle.zw;
 	let mapUv = (noiseXZ - cloud_shadow_origin()) / (cloud_shadow_cell * cloud_shadow_texels) + 0.5;
 	var base = 0.0;
+	var density = 1.0;
+	var topScale = 1.0;
 	if (all(mapUv > vec2f(0.0)) && all(mapUv < vec2f(1.0)))
 	{
-		base = clamp(textureSampleLevel(cloudShadowMap, cloudShadowSampler, mapUv, 0.0).r / max(frame.cloudParams.y, 0.01), 0.0, 1.0);
+		let cell = textureSampleLevel(cloudShadowMap, cloudShadowSampler, mapUv, 0.0);
+		density = max(cell.g, 0.01);
+		base = clamp(cell.r / density, 0.0, 1.0);
+		topScale = cell.a;
 	}
 	else
 	{
-		base = cloud_base_density(noiseXZ);
+		let weather = cloud_weather(p.xz);
+		base = cloud_base_density(noiseXZ, weather.x);
+		density = weather.y;
+		topScale = cloud_top_scale(weather);
 	}
 	if (base <= 0.001) { return 0.0; }
 	let bottomFade = smoothstep(0.0, 0.14, hNorm);
-	let topHeight = mix(0.38, 1.0, sqrt(base));
+	let topHeight = mix(0.38, 1.0, sqrt(base)) * topScale;
 	let topFade = 1.0 - smoothstep(topHeight * 0.55, topHeight, hNorm);
-	return max(base * bottomFade * topFade - 0.12, 0.0) * 1.6 * frame.cloudParams.y;
+	return max(base * bottomFade * topFade - 0.12, 0.0) * 1.6 * density;
+}
+
+// How dark and heavy the clouds are at a camera-relative point (the local weather's darkness).
+fn cloud_darkness(p: vec3f) -> f32
+{
+	let noiseXZ = p.xz + frame.cloudStyle.zw;
+	let mapUv = (noiseXZ - cloud_shadow_origin()) / (cloud_shadow_cell * cloud_shadow_texels) + 0.5;
+	if (all(mapUv > vec2f(0.0)) && all(mapUv < vec2f(1.0)))
+	{
+		return textureSampleLevel(cloudShadowMap, cloudShadowSampler, mapUv, 0.0).b;
+	}
+	return cloud_weather(p.xz).z;
+}
+
+// Rain falling from clouds beyond the camera's own precipitation: grey veils from the cloud base down to the ground (or
+// whatever is in the way) where the weather map says it rains, streaked and slanting with the wind. Premultiplied colour
+// and alpha, for the stretch of the ray below the cloud base.
+fn rain_veils(rayDir: vec3f, sceneDist: f32, baseY: f32, maxDist: f32, dither: f32) -> vec4f
+{
+	if (frame.cloudWeather.w < 0.5) { return vec4f(0.0); }
+	// Below the base: from the camera (or where the ray comes down through the base) to the ground or the base.
+	var tStart = 0.0;
+	var tEnd = min(sceneDist, maxDist);
+	if (baseY <= 0.0)
+	{
+		if (rayDir.y >= -1e-4) { return vec4f(0.0); }
+		tStart = baseY / rayDir.y;
+	}
+	else if (rayDir.y > 1e-4)
+	{
+		tEnd = min(tEnd, baseY / rayDir.y);
+	}
+	// The camera's own precipitation is drawn as streaks nearby; the veils take over beyond it.
+	let near = 90.0;
+	tStart = max(tStart, near * 0.5);
+	if (tEnd <= tStart) { return vec4f(0.0); }
+
+	const steps = 14;
+	let stepLen = (tEnd - tStart) / f32(steps);
+	let wind = frame.wind.xy;
+	var transmittance = 1.0;
+	var colour = vec3f(0.0);
+	var t = tStart + dither * stepLen;
+	for (var i = 0; i < steps; i++)
+	{
+		let p = rayDir * t;
+		let weather = cloud_weather(p.xz);
+		let rain = weather.w;
+		if (rain > 0.01)
+		{
+			// Streaks hang from the base and lean downwind lower down; heavier near the ground, thinning into the base.
+			let below = max(baseY - p.y, 0.0);
+			let streakXZ = p.xz + frame.cloudStyle.zw + wind * below * 0.35;
+			let streak = cloud_noise2(streakXZ * (1.0 / 32.0) + vec2f(11.3, 4.7), 128) * 0.6 + cloud_noise2(streakXZ * (1.0 / 128.0), 32) * 0.4;
+			// (Fading into the distance by where the rain is, not where the ray ends.)
+			let fade = smoothstep(near * 0.5, near * 1.5, t) * (1.0 - smoothstep(maxDist * 0.6, maxDist * 0.98, t));
+			let shape = mix(0.35, 1.0, smoothstep(0.3, 0.7, streak)) * smoothstep(0.0, 40.0, below) * fade;
+			let sigma = rain * shape * 0.0035;
+			let stepTrans = exp(-sigma * stepLen);
+			// Grey, in the shadow of the cloud above, and still dark through the haze (it is what shows rain afar).
+			let darkness = weather.z;
+			let lit = (frame.ambient.rgb * 0.9 + frame.skyHorizon.rgb * 0.2 + frame.sunColour.rgb * 0.02) * (1.0 - darkness * 0.45);
+			let fogT = fog_transmittance(p);
+			colour += transmittance * mix(sky_colour(rayDir), lit, mix(0.6, 1.0, fogT)) * (1.0 - stepTrans);
+			transmittance *= stepTrans;
+			if (transmittance < 0.02) { break; }
+		}
+		t += stepLen;
+	}
+	return vec4f(colour, 1.0 - transmittance);
 }
 
 // 4-step exponentially-spaced sun march for local crevice self-shadowing AND deep whole-cloud shadows.
@@ -144,6 +223,9 @@ fn fs_clouds(in: CloudOut) -> CloudTargets
 
 	let topY = baseY + thickness;
 	let maxDist = 5200.0;
+	let dither = pixel_noise(in.position.xy);
+	let veils = rain_veils(rayDir, sceneDist, baseY, maxDist, dither);
+	out.colour = veils;
 
 	// Intersect the view ray with the horizontal cloud slab [baseY, topY].
 	var tEnter = 0.0;
@@ -168,21 +250,17 @@ fn fs_clouds(in: CloudOut) -> CloudTargets
 	let span = tExit - tEnter;
 	let steps = clamp(i32(span / 18.0), 12, 20);
 	let stepLen = min(span / f32(steps), 200.0);
-	let dither = pixel_noise(in.position.xy);
 
 	let sunDir = frame.sunDirection.xyz;
 	let cosTheta = dot(rayDir, sunDir);
 	let phaseVal = cloud_phase(cosTheta);
-	let darkness = frame.cloudStyle.y;
 	// Sunlit right down to the horizon (and a little past it, for high clouds), so they catch a sunset.
 	let sunLift = smoothstep(-0.14, 0.03, sunDir.y);
 
-	// High-contrast cloud lighting: bright sunlit tops, deep cool sky-shadowed undersides.
+	// High-contrast cloud lighting: bright sunlit tops, deep cool sky-shadowed undersides, darker where the weather is
+	// heavier.
 	let extinction = 0.14;
-	let directLight = frame.sunColour.rgb * (1.55 - darkness * 0.55);
-	let ambientTop = (frame.skyZenith.rgb * 0.45 + frame.skyHorizon.rgb * 0.42 + frame.ambient.rgb * 0.45) * (1.0 - darkness * 0.58);
-	let ambientBottom = (frame.skyZenith.rgb * 0.16 + frame.groundColour.rgb * 0.14 + frame.ambient.rgb * 0.28) * (1.0 - darkness * 0.72);
-	let twilight = twilight_glow(rayDir) * (0.5 - darkness * 0.4);
+	let twilightBase = twilight_glow(rayDir);
 	let lightningGlow = frame.weather.w;
 	let lightningOrigin = frame.lightningPos.xyz;
 
@@ -212,6 +290,15 @@ fn fs_clouds(in: CloudOut) -> CloudTargets
 			let horizDist2 = dot(p.xz, p.xz);
 			let curvedY = p.y + horizDist2 * 0.0000045;
 			let hNorm = clamp((curvedY - baseY) / thickness, 0.0, 1.0);
+
+			let darkness = cloud_darkness(p);
+			// Heavier than the weather the scene is lit for (the environment's darkness), a cloud is darker still: the
+			// sun and sky dim under a storm overhead, but a storm afar is seen under a fair sky.
+			let heavier = max(darkness - frame.cloudStyle.y, 0.0);
+			let directLight = frame.sunColour.rgb * (1.55 - darkness * 0.55) * (1.0 - heavier * 0.8);
+			let ambientTop = (frame.skyZenith.rgb * 0.45 + frame.skyHorizon.rgb * 0.42 + frame.ambient.rgb * 0.45) * (1.0 - darkness * 0.58) * (1.0 - heavier * 0.5);
+			let ambientBottom = (frame.skyZenith.rgb * 0.16 + frame.groundColour.rgb * 0.14 + frame.ambient.rgb * 0.28) * (1.0 - darkness * 0.72) * (1.0 - heavier * 0.6);
+			let twilight = twilightBase * (0.5 - darkness * 0.4);
 
 			// 3D sun self-shadowing + multi-scattering.
 			let sunEnergy = cloud_sun_energy(p, sunDir, baseY, thickness, extinction, phaseVal);
@@ -261,7 +348,10 @@ fn fs_clouds(in: CloudOut) -> CloudTargets
 	let horizonFade = 1.0 - smoothstep(maxDist * 0.45, maxDist * 0.98, midDist);
 	let fogT = fog_transmittance(rayDir * midDist);
 	let fogged = mix(sky_colour(rayDir) * alpha, scattered, mix(0.35, 1.0, fogT));
+	let clouds = vec4f(fogged * horizonFade, alpha * horizonFade);
 
-	out.colour = vec4f(fogged * horizonFade, alpha * horizonFade);
+	// The rain veils hang below the base: in front of the clouds from beneath them, behind them from above.
+	if (baseY > 0.0) { out.colour = veils + clouds * (1.0 - veils.a); }
+	else { out.colour = clouds + veils * (1.0 - clouds.a); }
 	return out;
 }

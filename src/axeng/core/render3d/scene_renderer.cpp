@@ -2,6 +2,7 @@
 
 #include "axeng/core/window.h"
 
+#include <glm/gtc/packing.hpp>
 #include <spdlog/spdlog.h>
 #include <tracy/Tracy.hpp>
 
@@ -107,8 +108,9 @@ namespace
 		glm::vec4 shadowTint;
 		glm::vec4 indirectOffset;
 		glm::ivec4 indirectOrigin;
+		glm::vec4 cloudWeather;
 	};
-	static_assert(sizeof(FrameGpu) == 10 * 64 + 30 * 16);
+	static_assert(sizeof(FrameGpu) == 10 * 64 + 31 * 16);
 
 	// struct PointLight in scene_common.wgsl.
 	struct PointLightGpu
@@ -441,7 +443,7 @@ namespace ax
 		{
 			// Lighting is read where surfaces are shaded, and by compute passes lighting the world.
 			constexpr auto lit{ wgpu::ShaderStage::Fragment | wgpu::ShaderStage::Compute };
-			std::array<wgpu::BindGroupLayoutEntry, 11> entries{};
+			std::array<wgpu::BindGroupLayoutEntry, 13> entries{};
 			entries[0] = buffer_entry(0, wgpu::ShaderStage::Vertex | wgpu::ShaderStage::Fragment | wgpu::ShaderStage::Compute,
 				wgpu::BufferBindingType::Uniform);
 			entries[0].buffer.minBindingSize = sizeof(FrameGpu);
@@ -465,8 +467,13 @@ namespace ax
 			entries[10].visibility = lit;
 			entries[10].texture.sampleType = wgpu::TextureSampleType::Float;
 			entries[10].texture.viewDimension = wgpu::TextureViewDimension::e3D;
+			// The cloud weather map is read wherever the clouds are, the clouds' shadow map pass among them.
+			constexpr auto anywhere{ wgpu::ShaderStage::Vertex | wgpu::ShaderStage::Fragment | wgpu::ShaderStage::Compute };
+			entries[11] = texture_entry(11, anywhere);
+			entries[12] = sampler_entry(12, anywhere);
 			m_frameLayout = create_layout(device, "SceneFrame", entries);
-			m_shadowFrameLayout = create_layout(device, "SceneShadowFrame", std::span{ entries.data(), 1 });
+			const std::array shadowEntries{ entries[0], entries[11], entries[12] };
+			m_shadowFrameLayout = create_layout(device, "SceneShadowFrame", shadowEntries);
 
 			wgpu::SamplerDescriptor samplerDesc{};
 			samplerDesc.label = "SceneShadows";
@@ -480,6 +487,10 @@ namespace ax
 			linearDesc.magFilter = wgpu::FilterMode::Linear;
 			linearDesc.minFilter = wgpu::FilterMode::Linear;
 			m_linearSampler = device.CreateSampler(&linearDesc);
+
+			m_cloudWeather = create_target(device, "SceneCloudWeather", CloudWeatherMap::texels, CloudWeatherMap::texels,
+				wgpu::TextureFormat::RGBA16Float, wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::CopyDst);
+			m_cloudWeatherView = m_cloudWeather.CreateView();
 		}
 		const bool indirectReady{ m_indirect.init(device, queue, m_shadowFrameLayout, common_shader_source()) };
 		{
@@ -555,7 +566,7 @@ namespace ax
 				shadowSource.append(text(s_cloud_shadow_shader, sizeof(s_cloud_shadow_shader)));
 				m_cloudShadowPipeline = create_fullscreen(device, "SceneCloudShadow", create_shader(device, shadowSource, "SceneCloudShadow"),
 					"vs_cloud_shadow", "fs_cloud_shadow", create_pipeline_layout(device, std::span{ &m_shadowFrameLayout, 1 }),
-					wgpu::TextureFormat::R16Float, nullptr);
+					cloud_shadow_format, nullptr);
 			}
 			const std::array upsampleEntries{ texture_entry(0, fragment, wgpu::TextureSampleType::Depth), texture_entry(1, fragment) };
 			m_upsampleLayout = create_layout(device, "SceneUpsample", upsampleEntries);
@@ -700,6 +711,25 @@ namespace ax
 			&& create_view(m_main, shadow_resolution, "Scene");
 	}
 
+	void SceneRenderer::set_cloud_weather(const CloudWeatherMap& map)
+	{
+		constexpr std::size_t count{ std::size_t{ CloudWeatherMap::texels } * CloudWeatherMap::texels };
+		m_cloudWeatherActive = ready() && map.weather.size() == count && map.cell > 0.0;
+		if (!m_cloudWeatherActive) return;
+		m_cloudWeatherOrigin = map.origin;
+		m_cloudWeatherCell = map.cell;
+		std::vector<std::uint64_t> halves(count);
+		for (std::size_t index{}; index < count; ++index)
+			halves[index] = glm::packHalf4x16(map.weather[index]);
+		wgpu::TexelCopyTextureInfo destination{};
+		destination.texture = m_cloudWeather;
+		wgpu::TexelCopyBufferLayout layout{};
+		layout.bytesPerRow = CloudWeatherMap::texels * sizeof(std::uint64_t);
+		layout.rowsPerImage = CloudWeatherMap::texels;
+		const wgpu::Extent3D size{ CloudWeatherMap::texels, CloudWeatherMap::texels, 1 };
+		m_queue.WriteTexture(&destination, halves.data(), halves.size() * sizeof(std::uint64_t), &layout, &size);
+	}
+
 	void SceneRenderer::shutdown()
 	{
 		m_indirect.shutdown();
@@ -805,16 +835,18 @@ namespace ax
 		view.pointSlots = {};
 		view.pointShadowMatrices = buffer(sizeof(glm::mat4) * point_shadow_layers, wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopyDst);
 
-		view.cloudShadow = create_target(m_device, "SceneCloudShadow", cloud_shadow_texels, cloud_shadow_texels, wgpu::TextureFormat::R16Float,
+		view.cloudShadow = create_target(m_device, "SceneCloudShadow", cloud_shadow_texels, cloud_shadow_texels, cloud_shadow_format,
 			wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::TextureBinding);
 		view.cloudShadowView = view.cloudShadow.CreateView();
 
 		const std::array entries{ bind(0, view.frameBuffer, sizeof(FrameGpu)), bind(1, view.shadowView), bind(2, m_shadowSampler),
 			bind(3, view.pointLightBuffer, sizeof(PointLightGpu) * max_point_lights), bind(4, view.cloudShadowView), bind(5, m_linearSampler),
 			bind(6, view.shadowTintView), bind(7, view.pointShadowView), bind(8, view.pointShadowMatrices, sizeof(glm::mat4) * point_shadow_layers),
-			bind(9, m_indirect.state(), m_indirect.state_bytes()), bind(10, m_indirect.voxels_view()) };
+			bind(9, m_indirect.state(), m_indirect.state_bytes()), bind(10, m_indirect.voxels_view()), bind(11, m_cloudWeatherView),
+			bind(12, m_linearSampler) };
 		view.frameGroup = create_group(m_device, m_frameLayout, entries);
-		view.shadowFrameGroup = create_group(m_device, m_shadowFrameLayout, std::span{ entries.data(), 1 });
+		const std::array shadowEntries{ entries[0], entries[11], entries[12] };
+		view.shadowFrameGroup = create_group(m_device, m_shadowFrameLayout, shadowEntries);
 		return view.frameGroup != nullptr && view.shadowFrameGroup != nullptr;
 	}
 
@@ -1367,7 +1399,15 @@ namespace ax
 			.shadowTint = {},
 			.indirectOffset = { glm::vec3{ camera.position - glm::dvec3{ indirectOrigin } }, indirectActive ? 1.0f : 0.0f },
 			.indirectOrigin = { indirectOrigin, 0 },
+			.cloudWeather = {},
 		};
+		if (m_cloudWeatherActive)
+		{
+			// The map's corner relative to the camera, both in the clouds' own space (world XZ minus the drift).
+			const glm::dvec2 cameraInClouds{ camera.position.x - env.cloudOffset.x, camera.position.z - env.cloudOffset.y };
+			frameData.cloudWeather = { glm::vec2{ m_cloudWeatherOrigin - cameraInClouds },
+				static_cast<float>(1.0 / (m_cloudWeatherCell * CloudWeatherMap::texels)), 1.0f };
+		}
 		for (std::uint32_t index{}; index < shadow_cascades; ++index)
 		{
 			frameData.shadowMatrices[index] = cascades[index];

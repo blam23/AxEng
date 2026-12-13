@@ -921,6 +921,79 @@ TEST_F(SceneRendererTest, VolumetricCloudsRenderInSkyAndCastShadows)
 	EXPECT_GE(aboveClouds.at(64, 64)[0], litBlock.at(64, 64)[0] - 4) << "surfaces above the cloud deck stay sunlit";
 }
 
+TEST_F(SceneRendererTest, CloudWeatherMapVariesTheSkyFromPlaceToPlace)
+{
+	auto& env{ m_scene.environment() };
+	env.temporalAntiAliasing = false;
+	env.tonemap.autoExposure = false;
+	env.tonemap.bloom = false;
+	env.sunDirection = glm::normalize(glm::vec3{ 0.3f, 1.0f, 0.2f });
+	env.sunColour = { 2.5f, 2.5f, 2.5f };
+	env.cloudCoverage = 0.5f;
+	env.cloudDensity = 1.4f;
+	env.cloudBase = 120.0f;
+	env.cloudThickness = 120.0f;
+	env.cloudShadowStrength = 0.0f;
+	const auto difference{ [](const Image& a, const Image& b, int y0, int y1)
+	{
+		long long sum{};
+		for (int y{ y0 }; y < y1; ++y)
+			for (int x{}; x < 128; ++x)
+				for (int c{}; c < 3; ++c) sum += std::abs(a.at(x, y)[c] - b.at(x, y)[c]);
+		return sum;
+	} };
+	// Ahead (-Z, from eight texels ahead of the camera, clear of where the map blends across the edge) one weather,
+	// behind another.
+	const auto map_of{ [](glm::vec4 ahead, glm::vec4 behind)
+	{
+		ax::CloudWeatherMap map{};
+		const double span{ map.cell * ax::CloudWeatherMap::texels };
+		map.origin = glm::dvec2{ -span / 2.0 };
+		map.weather.resize(std::size_t{ ax::CloudWeatherMap::texels } * ax::CloudWeatherMap::texels);
+		for (std::uint32_t z{}; z < ax::CloudWeatherMap::texels; ++z)
+			for (std::uint32_t x{}; x < ax::CloudWeatherMap::texels; ++x)
+				map.weather[std::size_t{ z } * ax::CloudWeatherMap::texels + x] = z < ax::CloudWeatherMap::texels / 2 - 8 ? ahead : behind;
+		return map;
+	} };
+	const glm::vec4 clear{ 0.0f, 1.0f, 0.0f, 0.0f }, storm{ 1.0f, 2.0f, 0.9f, 1.0f };
+	// The clouds are accumulated over frames (8% of each new one): some frames after a change, they show it fully.
+	const auto settled{ [&]
+	{
+		for (int frame{}; frame < 60; ++frame) render(0.0);
+		return render(0.0);
+	} };
+
+	// Looking up and ahead: the map's weather there, not the environment's, decides the clouds.
+	m_scene.camera().pitch = 0.6f;
+	const auto uniform{ settled() };
+	m_scene.set_cloud_weather(map_of(clear, clear));
+	ASSERT_TRUE(m_scene.has_cloud_weather());
+	const auto clearAhead{ settled() };
+	EXPECT_GT(difference(uniform, clearAhead, 0, 128), 20000) << "clear sky in the map removes the environment's clouds";
+	m_scene.set_cloud_weather(map_of(storm, clear));
+	const auto stormAhead{ settled() };
+	EXPECT_GT(difference(stormAhead, clearAhead, 0, 128), 20000) << "a storm in the map fills that part of the sky";
+	// Turned round, the same map shows clear sky behind.
+	m_scene.camera().yaw = 3.14159265f;
+	const auto clearBehind{ settled() };
+	m_scene.set_cloud_weather(map_of(clear, clear));
+	EXPECT_LT(difference(clearBehind, settled(), 0, 128), 3000) << "and only there";
+
+	// Looking along the ground beneath the deck towards rain: grey veils hang below the clouds.
+	m_scene.camera().yaw = 0.0f;
+	m_scene.camera().pitch = 0.02f;
+	m_scene.set_cloud_weather(map_of({ 1.0f, 2.0f, 0.9f, 0.0f }, clear));
+	const auto dry{ settled() };
+	m_scene.set_cloud_weather(map_of(storm, clear));
+	const auto raining{ settled() };
+	EXPECT_GT(difference(raining, dry, 54, 74), 20000) << "rain veils show on the horizon under rain clouds";
+	// An empty map hands the clouds back to the environment.
+	m_scene.set_cloud_weather({});
+	EXPECT_FALSE(m_scene.has_cloud_weather());
+	m_scene.camera().pitch = 0.6f;
+	EXPECT_LT(difference(uniform, settled(), 0, 128), 3000);
+}
+
 TEST_F(SceneRendererTest, PrecipitationAndLightningRender)
 {
 	auto& env{ m_scene.environment() };

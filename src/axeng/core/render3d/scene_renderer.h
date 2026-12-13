@@ -116,8 +116,9 @@ namespace ax
 		float cloudShadowStrength{ 0.75f };
 		// How dark and heavy the cloud undersides are (0 bright cumulus .. 1 dark storm clouds).
 		float cloudDarkness{ 0.0f };
-		// Horizontal drift of the cloud field in world blocks.
-		glm::vec2 cloudOffset{ 0.0f };
+		// Horizontal drift of the cloud field in world blocks: the clouds' own space is world XZ minus this. Kept in double
+		// so a drift that only ever grows stays exact.
+		glm::dvec2 cloudOffset{ 0.0 };
 		// 3D precipitation around the camera: intensity (0 none .. 1 heavy), snowMix (0 rain .. 1 snow),
 		// and innerRadius (distance from camera where particles fade in, raised when sheltered under cover).
 		float precipitation{ 0.0f };
@@ -152,6 +153,22 @@ namespace ax
 		glm::vec3 twilightDirection{ 0.0f, -1.0f, 0.0f };
 		float twilight{ 0.0f };
 		TonemapSettings tonemap{};
+	};
+
+	// Weather that differs from place to place over the clouds (SceneRenderer::set_cloud_weather): a grid of texels in the
+	// clouds' own space (world XZ minus SceneEnvironment::cloudOffset), so it drifts with them. Where it is set, the
+	// clouds take their coverage, density and darkness from it instead of the environment's (which then only switch the
+	// clouds on and off and give the deck's full extent: thin cover fills only its lower part), and grey veils of rain hang
+	// below them where it rains (beyond the precipitation drawn round the camera). Outside the grid, its edge carries on.
+	struct CloudWeatherMap
+	{
+		static constexpr std::uint32_t texels{ 128 };
+		// Texel (0, 0)'s least corner, and how many blocks each texel spans.
+		glm::dvec2 origin{};
+		double cell{ 96.0 };
+		// texels * texels values, row by row along x then z: x coverage (0..1), y density (as SceneEnvironment::cloudDensity),
+		// z darkness (0..1), w precipitation (0 none .. 1 heavy).
+		std::vector<glm::vec4> weather{};
 	};
 
 	// A light at a point, set per frame with SceneRenderer::point_lights().
@@ -316,8 +333,10 @@ namespace ax
 		// Shadows are cast from directions this far apart (radians), blending from one to the next as the sun moves. A map
 		// redrawn at a slightly different angle every frame has its edges step from texel to texel, which pulses.
 		static constexpr double shadow_sun_step{ 0.0087 };
-		// Keep in step with cloud_shadow_texels in scene_common.wgsl.
+		// Keep in step with cloud_shadow_texels in scene_common.wgsl. Each texel: r density (base times density), g density,
+		// b darkness, a how far up the deck the clouds there reach.
 		static constexpr std::uint32_t cloud_shadow_texels{ 1024 };
+		static constexpr wgpu::TextureFormat cloud_shadow_format{ wgpu::TextureFormat::RGBA16Float };
 		static constexpr std::uint32_t shadow_resolution{ 2048 };
 		static constexpr std::uint32_t inset_shadow_resolution{ 1024 };
 		static constexpr std::uint32_t max_point_lights{ 64 };
@@ -339,6 +358,10 @@ namespace ax
 		const Camera3D& camera() const noexcept { return m_camera; }
 		SceneEnvironment& environment() noexcept { return m_environment; }
 		const SceneEnvironment& environment() const noexcept { return m_environment; }
+		// Weather over the clouds that differs from place to place (see CloudWeatherMap); a map without
+		// CloudWeatherMap::texels squared values clears it, so the environment's weather holds everywhere.
+		void set_cloud_weather(const CloudWeatherMap&);
+		bool has_cloud_weather() const noexcept { return m_cloudWeatherActive; }
 		// This frame's point lights (the nearest max_point_lights to each view are used); the caller refills them.
 		std::vector<ScenePointLight>& point_lights() noexcept { return m_pointLights; }
 		// Voxel-traced indirect lighting volume around the camera (off by default).
@@ -348,7 +371,8 @@ namespace ax
 		// For layers: the frame group's layout, and WGSL to put before their own source (struct Frame, its binding at
 		// group 0, struct SceneSurface, fog and lighting helpers).
 		const wgpu::BindGroupLayout& frame_layout() const noexcept { return m_frameLayout; }
-		// Group 0 for shadow-pass and compute pipelines: binding 0 (the frame uniforms) only.
+		// Group 0 for shadow-pass and compute pipelines: binding 0 (the frame uniforms), and 11 and 12 (the cloud weather
+		// map and its sampler).
 		const wgpu::BindGroupLayout& shadow_frame_layout() const noexcept { return m_shadowFrameLayout; }
 		// Group 2 for translucent pipelines: the opaque scene's colour, its depth and a linear sampler.
 		const wgpu::BindGroupLayout& scene_inputs_layout() const noexcept { return m_sceneInputsLayout; }
@@ -558,6 +582,12 @@ namespace ax
 		std::vector<TonemapPipeline> m_tonemapPipelines{};
 
 		wgpu::Sampler m_shadowSampler{}, m_linearSampler{};
+		// The cloud weather map (CloudWeatherMap), in every view's frame group.
+		gpu::TrackedTexture m_cloudWeather{};
+		wgpu::TextureView m_cloudWeatherView{};
+		glm::dvec2 m_cloudWeatherOrigin{};
+		double m_cloudWeatherCell{ 1.0 };
+		bool m_cloudWeatherActive{ false };
 		std::array<glm::mat4, shadow_cascades> cascade_matrices(const Camera3D&, float aspect, const glm::vec3& sun, std::uint32_t resolution,
 			glm::vec4& splits, glm::vec4& texels) const;
 

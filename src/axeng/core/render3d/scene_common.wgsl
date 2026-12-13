@@ -37,6 +37,7 @@ struct Frame
 	shadowTint: vec4f,	// x: 1 when the shadow tint maps are drawn (translucent casters colour the sun's light); yzw: unused
 	indirectOffset: vec4f,	// xyz: camera position relative to the indirect volume's origin; w: 1 when active (0 off)
 	indirectOrigin: vec4i,	// xyz: the indirect volume's least corner in world voxels; w: unused
+	cloudWeather: vec4f,	// xy: the cloud weather map's corner relative to the camera (clouds' space); z: 1 / its span; w: 1 when set
 };
 
 struct PointLight
@@ -61,6 +62,9 @@ struct PointLight
 // Indirect light volume (IndirectLight): per-voxel gathered light and direction, and the wrapped 3D voxel material volume.
 @group(0) @binding(9) var<storage, read> indirectState: array<vec4u>;
 @group(0) @binding(10) var indirectVoxels: texture_3d<f32>;
+// Weather over the clouds from place to place (CloudWeatherMap): coverage, density, darkness and precipitation.
+@group(0) @binding(11) var cloudWeatherMap: texture_2d<f32>;
+@group(0) @binding(12) var cloudWeatherSampler: sampler;
 
 const pi = 3.14159265;
 
@@ -184,10 +188,26 @@ fn cloud_noise2(p: vec2f, period: i32) -> f32
 	return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
 }
 
-// 2D base cloud density at a wrapped cloud-space XZ coordinate (period 4096 blocks).
-fn cloud_base_density(cloudXZ: vec2f) -> f32
+// The weather over the clouds at a camera-relative XZ: x coverage, y density, z darkness, w precipitation. From the
+// cloud weather map where one is set, otherwise the environment's everywhere (with no precipitation beyond the camera's).
+fn cloud_weather(relativeXZ: vec2f) -> vec4f
 {
-	let coverage = frame.cloudParams.x;
+	if (frame.cloudWeather.w < 0.5) { return vec4f(frame.cloudParams.x, frame.cloudParams.y, frame.cloudStyle.y, 0.0); }
+	let uv = (relativeXZ - frame.cloudWeather.xy) * frame.cloudWeather.z;
+	return textureSampleLevel(cloudWeatherMap, cloudWeatherSampler, uv, 0.0);
+}
+
+// How far up the deck the clouds reach for this weather (1 the whole deck): with a weather map the deck spans every
+// kind of cloud, and fair-weather clouds keep to its lower part while overcast and storm clouds tower through it.
+fn cloud_top_scale(weather: vec4f) -> f32
+{
+	if (frame.cloudWeather.w < 0.5) { return 1.0; }
+	return mix(0.5, 1.0, smoothstep(0.5, 0.95, weather.x));
+}
+
+// 2D base cloud density at a wrapped cloud-space XZ coordinate (period 4096 blocks), for a coverage (0..1).
+fn cloud_base_density(cloudXZ: vec2f, coverage: f32) -> f32
+{
 	if (coverage <= 0.001) { return 0.0; }
 	// Four octaves, every one dividing 4096 blocks evenly (256, 128, 64, 32).
 	let n0 = cloud_noise2(cloudXZ * (1.0 / 256.0), 16);
@@ -236,13 +256,14 @@ fn cloud_worley3(p: vec3f, periodXZ: i32) -> f32
 }
 
 // 3D volumetric cloud density from a precomputed 2D base density `base` (e.g. from cloudShadowMap) and normalised
-// height hNorm in [0, 1]. `detailWeight` (0..1) scales fine edge erosion.
-fn cloud_density_from_base(base: f32, cloudXZ: vec2f, hNorm: f32, detailWeight: f32) -> f32
+// height hNorm in [0, 1]. `detailWeight` (0..1) scales fine edge erosion; `density` and `topScale` are the local
+// weather's (cloud_weather, cloud_top_scale).
+fn cloud_density_from_base(base: f32, cloudXZ: vec2f, hNorm: f32, detailWeight: f32, density: f32, topScale: f32) -> f32
 {
 	if (hNorm <= 0.0 || hNorm >= 1.0 || base <= 0.001) { return 0.0; }
 	// Flat cumulus bottom, towering domed turrets where base density is thicker.
 	let bottomFade = smoothstep(0.0, 0.14, hNorm);
-	let topHeight = mix(0.38, 1.0, sqrt(base));
+	let topHeight = mix(0.38, 1.0, sqrt(base)) * topScale;
 	let topFade = 1.0 - smoothstep(topHeight * 0.55, topHeight, hNorm);
 	let shape = base * bottomFade * topFade;
 	if (shape <= 0.001) { return 0.0; }
@@ -265,14 +286,15 @@ fn cloud_density_from_base(base: f32, cloudXZ: vec2f, hNorm: f32, detailWeight: 
 
 	// Slightly softer boundary ramp at long range so distant clouds upscale smoothly instead of stepping across texels.
 	let crisp = clamp(eroded * mix(1.75, 2.4, detailWeight), 0.0, 1.0);
-	return crisp * frame.cloudParams.y;
+	return crisp * density;
 }
 
 fn cloud_density_3d_weighted(cloudXZ: vec2f, hNorm: f32, detailWeight: f32) -> f32
 {
 	if (hNorm <= 0.0 || hNorm >= 1.0) { return 0.0; }
-	let base = cloud_base_density(cloudXZ);
-	return cloud_density_from_base(base, cloudXZ, hNorm, detailWeight);
+	let weather = cloud_weather(cloudXZ - frame.cloudStyle.zw);
+	let base = cloud_base_density(cloudXZ, weather.x);
+	return cloud_density_from_base(base, cloudXZ, hNorm, detailWeight, weather.y, cloud_top_scale(weather));
 }
 
 fn cloud_density_3d_ex(cloudXZ: vec2f, hNorm: f32, detailed: bool) -> f32
@@ -340,18 +362,12 @@ fn cloud_reflection(origin: vec3f, rayDir: vec3f) -> vec4f
 
 	let sunDir = frame.sunDirection.xyz;
 	let phaseVal = cloud_phase(dot(rayDir, sunDir));
-	let darkness = frame.cloudStyle.y;
 	let sunLift = smoothstep(-0.14, 0.03, sunDir.y);
-	let directLight = frame.sunColour.rgb * (1.55 - darkness * 0.55);
-	let ambientTop = (frame.skyZenith.rgb * 0.45 + frame.skyHorizon.rgb * 0.42 + frame.ambient.rgb * 0.45) * (1.0 - darkness * 0.58);
-	let ambientBottom = (frame.skyZenith.rgb * 0.16 + frame.groundColour.rgb * 0.14 + frame.ambient.rgb * 0.28) * (1.0 - darkness * 0.72);
 	let lightningGlow = frame.weather.w;
 	let lightningOrigin = frame.lightningPos.xyz;
 	let mapSpan = cloud_shadow_cell * cloud_shadow_texels;
 	let mapOrigin = cloud_shadow_origin();
 	let curveA = dot(rayDir.xz, rayDir.xz) * 0.0000045;
-	let densityScale = max(frame.cloudParams.y, 0.01);
-	let twilight = twilight_glow(rayDir) * (0.5 - darkness * 0.4);
 
 	const heights = array<f32, 2>(0.22, 0.65);
 	const sliceWeights = array<f32, 2>(0.50, 0.50);
@@ -372,10 +388,13 @@ fn cloud_reflection(origin: vec3f, rayDir: vec3f) -> vec4f
 		let mapUv = (noiseXZ - mapOrigin) / mapSpan + 0.5;
 		if (any(mapUv <= vec2f(0.01)) || any(mapUv >= vec2f(0.99))) { continue; }
 
-		let rawD = textureSampleLevel(cloudShadowMap, cloudShadowSampler, mapUv, 0.0).r;
+		let cell = textureSampleLevel(cloudShadowMap, cloudShadowSampler, mapUv, 0.0);
+		let rawD = cell.r;
 		if (rawD <= 0.002) { continue; }
+		let densityScale = max(cell.g, 0.01);
+		let darkness = cell.b;
 		let base = clamp(rawD / densityScale, 0.0, 1.0);
-		let topHeight = mix(0.38, 1.0, sqrt(base));
+		let topHeight = mix(0.38, 1.0, sqrt(base)) * cell.a;
 		let topFade = 1.0 - smoothstep(topHeight * 0.55, topHeight, h);
 		let d = max(base * topFade - 0.12, 0.0) * 1.55 * densityScale;
 		if (d <= 0.002) { continue; }
@@ -390,6 +409,11 @@ fn cloud_reflection(origin: vec3f, rayDir: vec3f) -> vec4f
 		let scatter3 = exp(-optical * 0.07) * 0.10;
 		let powder = 1.0 - 0.55 * exp(-optical * 2.2);
 		let sunEnergy = (direct + scatter2 + scatter3) * mix(0.65, 1.0, powder);
+		let heavier = max(darkness - frame.cloudStyle.y, 0.0);
+		let directLight = frame.sunColour.rgb * (1.55 - darkness * 0.55) * (1.0 - heavier * 0.8);
+		let ambientTop = (frame.skyZenith.rgb * 0.45 + frame.skyHorizon.rgb * 0.42 + frame.ambient.rgb * 0.45) * (1.0 - darkness * 0.58) * (1.0 - heavier * 0.5);
+		let ambientBottom = (frame.skyZenith.rgb * 0.16 + frame.groundColour.rgb * 0.14 + frame.ambient.rgb * 0.28) * (1.0 - darkness * 0.72) * (1.0 - heavier * 0.6);
+		let twilight = twilight_glow(rayDir) * (0.5 - darkness * 0.4);
 
 		let skyAo = exp(-rawD * 0.85 * (1.0 - h)) * mix(0.45, 1.0, smoothstep(0.0, 0.75, h));
 		let ambient = mix(ambientBottom, ambientTop, smoothstep(0.0, 0.85, h)) * mix(0.45, 1.0, skyAo)
