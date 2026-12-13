@@ -1,7 +1,8 @@
-// Screen-space ambient occlusion for coarse distant voxel cells (their baked per-vertex occlusion is mostly switched off,
-// so large cells otherwise look flat). For each pixel the opaque pass marked as a distant cell (motion.w), a few points
-// are taken in the hemisphere above the surface and compared with the scene's depth; the share that lies behind nearer
-// geometry darkens the pixel. Multiplied over the scene in HDR. Follows scene_common.wgsl and scene_inputs.wgsl; group 1
+// Screen-space ambient occlusion over the whole opaque scene. For each pixel a few points are taken in the hemisphere
+// above the surface and compared with the scene's depth; the share that lies behind nearer geometry darkens the pixel.
+// Up close the radius is under a block, shading the creases of small detailed models and the corners between blocks;
+// on coarse distant voxel cells (marked by the opaque pass in motion.w, whose baked per-vertex occlusion is mostly off)
+// it grows with distance, so large cells do not look flat. Multiplied over the scene in HDR. Follows scene_common.wgsl and scene_inputs.wgsl; group 1
 // is the reflection pass's layout (the surface and motion textures).
 
 @group(1) @binding(0) var surfaceTexture: texture_2d<f32>;
@@ -28,23 +29,30 @@ fn interleaved_gradient_noise(pixel: vec2f) -> f32
 
 const ssao_samples = 10;
 const ssao_strength = 0.6;
+// Up close: the radius in blocks, the strength, and how far out it reaches (fading over the second half).
+const ssao_near_radius = 0.55;
+const ssao_near_strength = 0.7;
+const ssao_near_reach = 160.0;
 
 @fragment
 fn fs_ssao(in: SsaoOut) -> @location(0) vec4f
 {
 	let texel = vec2i(in.position.xy);
+	// (The sky has no depth.)
+	if (textureLoad(sceneDepth, texel, 0) <= 0.0) { discard; return vec4f(1.0); }
 	let mask = textureLoad(motionTexture, texel, 0).w;
-	if (mask < 0.02) { discard; return vec4f(1.0); }
 	let surface = textureLoad(surfaceTexture, texel, 0);
 	let uv = in.position.xy * frame.screen.zw;
 	let position = scene_position(uv);
 	let distance = length(position);
-	// Beyond a few thousand blocks a pixel covers a whole hillside, and the occlusion would only shimmer.
-	let reach = 1.0 - smoothstep(3000.0, 9000.0, distance);
+	// Distant cells: beyond a few thousand blocks a pixel covers a whole hillside, and the occlusion would only shimmer.
+	// Everything else: up close only, where creases a block or less across still span a few pixels.
+	let reach = select((1.0 - smoothstep(ssao_near_reach * 0.5, ssao_near_reach, distance)) * ssao_near_strength,
+		(1.0 - smoothstep(3000.0, 9000.0, distance)) * ssao_strength * mask, mask >= 0.02);
 	if (reach <= 0.0) { discard; return vec4f(1.0); }
 	let n = decode_normal(surface.xy);
-	// The radius grows with distance, so it stays a few pixels wide and a few cells deep.
-	let radius = 1.5 + distance * 0.02;
+	// On distant cells the radius grows with distance, so it stays a few pixels wide and a few cells deep.
+	let radius = select(ssao_near_radius, 1.5 + distance * 0.02, mask >= 0.02);
 	let up = select(vec3f(0.0, 1.0, 0.0), vec3f(1.0, 0.0, 0.0), abs(n.y) > 0.99);
 	let tangent = normalize(cross(up, n));
 	let bitangent = cross(n, tangent);
@@ -71,7 +79,7 @@ fn fs_ssao(in: SsaoOut) -> @location(0) vec4f
 		}
 	}
 	occlusion = occlusion / f32(ssao_samples);
-	let amount = occlusion * ssao_strength * mask * reach * fog_transmittance(position);
+	let amount = occlusion * reach * fog_transmittance(position);
 	let value = 1.0 - clamp(amount, 0.0, 0.85);
 	return vec4f(value, value, value, 1.0);
 }

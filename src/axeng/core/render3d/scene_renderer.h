@@ -82,11 +82,15 @@ namespace ax
 		float shadowStrength{ 1.0f };
 		// Light shafts through the air (scattering in the shadowed fog), 0 for none.
 		float lightShafts{ 1.0f };
+		// How much of the sky's light the fog scatters towards the eye (1 in the open .. 0 deep in a cave, where the air is
+		// dark): the fog's colour is the sky's times this.
+		float fogLight{ 1.0f };
 		// Voxel light (see VoxelRenderer): radiance of full block light, and the least of the sky's light that reaches
 		// places the sky cannot see (so caves are dark but not black).
 		float blockLight{ 2.2f };
 		float darkestSkyLight{ 0.015f };
-		// Screen-space ambient occlusion on coarse scaled voxel sections (distant terrain), whose baked occlusion is mostly off.
+		// Screen-space ambient occlusion: up close in the creases of small detail and between blocks, and on coarse scaled
+		// voxel sections (distant terrain), whose baked occlusion is mostly off.
 		bool ambientOcclusion{ true };
 		// Screen-space reflections, on surfaces smoother than `reflectionRoughness`.
 		bool reflections{ true };

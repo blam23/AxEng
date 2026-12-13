@@ -28,7 +28,7 @@ struct Frame
 	weather: vec4f,	// x: precipitation intensity, y: snow mix, z: inner fade radius, w: lightning intensity
 	lightningPos: vec4f,	// xyz: camera-relative strike top position, w: camera-relative ground Y
 	lightningExtra: vec4f,	// x: bolt seed (0 for sheet only), yzw: unused
-	starParams: vec4f,	// x: star brightness, y: galaxy brightness, z: shooting star rate, w: unused
+	starParams: vec4f,	// x: star brightness, y: galaxy brightness, z: shooting star rate, w: fog light (0 dark .. 1 the sky's)
 	starAxis: vec4f,	// xyz: the celestial sphere's axis; w: its turn in radians
 	moonDirection: vec4f,	// xyz: towards the moon; w: its disc cosine
 	moonColour: vec4f,	// rgb: radiance of its lit side (0: no moon)
@@ -598,7 +598,7 @@ fn apply_fog(colour: vec3f, relative: vec3f) -> vec3f
 		let scatter = pow(cosSun, 5.0) * farFade * (0.14 + 0.14 * frame.twilight.w);
 		t *= 1.0 - scatter;
 	}
-	return mix(sky_colour(direction), colour, t);
+	return mix(sky_colour(direction) * frame.starParams.w, colour, t);
 }
 
 // Schlick's Fresnel, and its rough-surface form for light from the whole environment.
