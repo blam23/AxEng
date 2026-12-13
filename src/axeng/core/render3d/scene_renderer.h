@@ -228,6 +228,15 @@ namespace ax
 	};
 	using SceneInsetId = std::uint32_t;
 
+	// A screen effect's values (see SceneRenderer::set_screen_effect).
+	struct SceneScreenEffect
+	{
+		// 0..1, for fading the effect in and out; the effect is skipped at 0.
+		float strength{ 1.0f };
+		// The effect's own values, as `effect.params` in its shader.
+		std::array<glm::vec4, 4> params{};
+	};
+
 	class SceneRenderer
 	{
 	public:
@@ -294,6 +303,16 @@ namespace ax
 		void remove_inset(SceneInsetId);
 		SceneInset* inset(SceneInsetId) noexcept;
 		std::size_t inset_count() const noexcept { return m_insets.size(); }
+
+		// A screen effect: a full-frame shader between the tone-mapped scene (with its insets) and the interface, which
+		// reads the frame and may move, tint or mark it. `source` is WGSL defining
+		// `fn screen_effect(pixel: vec2f, uv: vec2f) -> vec3f` (linear colour), which may call `frame_colour(uv)` and read
+		// `effect` (struct ScreenEffect in scene_screen_effect.wgsl). An empty source removes the effect. Shader errors are
+		// reported by the device, like any other shader's.
+		void set_screen_effect(std::string_view source);
+		bool has_screen_effect() const noexcept { return m_effectShader != nullptr; }
+		SceneScreenEffect& screen_effect() noexcept { return m_screenEffect; }
+		const SceneScreenEffect& screen_effect() const noexcept { return m_screenEffect; }
 
 	private:
 		// The images a view's post-processing may start from: the scene's HDR colour, or either history image.
@@ -443,6 +462,24 @@ namespace ax
 		wgpu::Sampler m_shadowSampler{}, m_linearSampler{};
 		std::array<glm::mat4, shadow_cascades> cascade_matrices(const Camera3D&, float aspect, const glm::vec3& sun, std::uint32_t resolution,
 			glm::vec4& splits, glm::vec4& texels) const;
+
+		// The screen effect: the frame is tone mapped into `m_effectImage` (as large as the target), which the effect's
+		// pipeline (one per target format and sample count) draws into the target.
+		static constexpr wgpu::TextureFormat s_effect_image_format{ wgpu::TextureFormat::RGBA8UnormSrgb };
+		bool prepare_screen_effect(std::uint32_t width, std::uint32_t height);
+		void draw_screen_effect(wgpu::CommandEncoder&, const wgpu::TextureView& target, wgpu::TextureFormat, std::uint32_t samples,
+			double time);
+		const wgpu::RenderPipeline& screen_effect_pipeline(wgpu::TextureFormat, std::uint32_t samples);
+		SceneScreenEffect m_screenEffect{};
+		wgpu::ShaderModule m_effectShader{};
+		wgpu::BindGroupLayout m_effectLayout{};
+		wgpu::PipelineLayout m_effectPipelineLayout{};
+		std::vector<TonemapPipeline> m_effectPipelines{};
+		gpu::TrackedBuffer m_effectBuffer{};
+		gpu::TrackedTexture m_effectImage{};
+		wgpu::TextureView m_effectImageView{};
+		wgpu::BindGroup m_effectGroup{};
+		std::uint32_t m_effectWidth{}, m_effectHeight{};
 
 		ViewTargets m_main{};
 		std::vector<InsetSlot> m_insets{};

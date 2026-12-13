@@ -906,3 +906,49 @@ TEST_F(SceneRendererTest, WaterReflectsClouds)
 			}
 	EXPECT_GT(cloudySum, clearSum + 5000) << "water should reflect sunlit clouds overhead (clear=" << clearSum << ", cloudy=" << cloudySum << ")";
 }
+
+TEST_F(SceneRendererTest, ScreenEffectDrawsTheFrameThroughItsShader)
+{
+	// A red block left of the middle; an effect that mirrors the frame shows it on the right instead.
+	const auto mesh{ red_block() };
+	ASSERT_NE(mesh, ax::invalid_voxel_mesh);
+	const auto transform{ glm::translate(glm::dmat4{ 1.0 }, glm::dvec3{ -2.5, -0.5, -4.5 }) };
+	const auto at{ pixel_of({ -2.0f, 0.0f, -4.0f }) };
+	const auto mirrored{ static_cast<int>(s_size) - 1 - at.x };
+	ASSERT_LT(at.x, 56);
+	const auto red{ [](const std::array<int, 4>& c) { return c[0] > c[2] + 40; } };
+
+	m_voxels.draw(mesh, transform, glm::vec3{ 0.0f }, glm::vec3{ 1.0f });
+	auto image{ render() };
+	EXPECT_TRUE(red(image.at(at.x, at.y)));
+	EXPECT_FALSE(red(image.at(mirrored, at.y)));
+
+	EXPECT_FALSE(m_scene.has_screen_effect());
+	m_scene.set_screen_effect("fn screen_effect(pixel: vec2f, uv: vec2f) -> vec3f { return frame_colour(vec2f(1.0 - uv.x, uv.y)); }");
+	EXPECT_TRUE(m_scene.has_screen_effect());
+	m_voxels.draw(mesh, transform, glm::vec3{ 0.0f }, glm::vec3{ 1.0f });
+	image = render(1.0 / 60.0);
+	EXPECT_FALSE(red(image.at(at.x, at.y)));
+	EXPECT_TRUE(red(image.at(mirrored, at.y))) << image.at(mirrored, at.y)[0] << "," << image.at(mirrored, at.y)[2];
+
+	// Its values and strength reach the shader: green over everything at full strength.
+	m_scene.set_screen_effect("fn screen_effect(pixel: vec2f, uv: vec2f) -> vec3f { return mix(frame_colour(uv), effect.params[1].rgb, effect.strength); }");
+	m_scene.screen_effect().params[1] = { 0.0f, 1.0f, 0.0f, 0.0f };
+	image = render(2.0 / 60.0);
+	const auto green{ image.at(64, 64) };
+	EXPECT_LT(green[0], 5);
+	EXPECT_GT(green[1], 250);
+	EXPECT_LT(green[2], 5);
+
+	// At strength 0 the effect is skipped, and an empty source removes it.
+	m_scene.screen_effect().strength = 0.0f;
+	m_voxels.draw(mesh, transform, glm::vec3{ 0.0f }, glm::vec3{ 1.0f });
+	image = render(3.0 / 60.0);
+	EXPECT_TRUE(red(image.at(at.x, at.y)));
+	m_scene.screen_effect().strength = 1.0f;
+	m_scene.set_screen_effect("");
+	EXPECT_FALSE(m_scene.has_screen_effect());
+	m_voxels.draw(mesh, transform, glm::vec3{ 0.0f }, glm::vec3{ 1.0f });
+	image = render(4.0 / 60.0);
+	EXPECT_TRUE(red(image.at(at.x, at.y)));
+}

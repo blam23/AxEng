@@ -60,6 +60,9 @@ namespace
 	constexpr unsigned char s_tonemap_shader[] = {
 #embed "scene_tonemap.wgsl"
 	};
+	constexpr unsigned char s_screen_effect_shader[] = {
+#embed "scene_screen_effect.wgsl"
+	};
 
 	std::string_view text(const unsigned char* data, std::size_t size)
 	{
@@ -135,6 +138,21 @@ namespace
 		float pad1;
 	};
 	static_assert(sizeof(TonemapGpu) == 64);
+
+	// struct ScreenEffect in scene_screen_effect.wgsl.
+	struct ScreenEffectGpu
+	{
+		float width;
+		float height;
+		float time;
+		float strength;
+		std::uint32_t encodeSrgb;
+		std::uint32_t pad[3];
+		glm::vec4 params[4];
+	};
+	static_assert(sizeof(ScreenEffectGpu) == 96);
+	// A screen effect's time wraps after this many seconds, to keep a float's precision.
+	constexpr double s_effect_time_period{ 3600.0 };
 
 	// struct Taa in scene_taa.wgsl.
 	struct TaaGpu
@@ -622,6 +640,17 @@ namespace ax
 			m_tonemapPipelineLayout = create_pipeline_layout(device, std::span{ &m_tonemapLayout, 1 });
 			m_tonemapShader = create_shader(device, text(s_tonemap_shader, sizeof(s_tonemap_shader)), "SceneTonemap");
 		}
+		{
+			const std::array entries{ buffer_entry(0, fragment, wgpu::BufferBindingType::Uniform), texture_entry(1, fragment),
+				sampler_entry(2, fragment) };
+			m_effectLayout = create_layout(device, "SceneScreenEffect", entries);
+			m_effectPipelineLayout = create_pipeline_layout(device, std::span{ &m_effectLayout, 1 });
+			wgpu::BufferDescriptor desc{};
+			desc.label = "SceneScreenEffect";
+			desc.size = sizeof(ScreenEffectGpu);
+			desc.usage = wgpu::BufferUsage::Uniform | wgpu::BufferUsage::CopyDst;
+			m_effectBuffer = gpu::create_buffer(device, desc, "Scene3D");
+		}
 		return m_frameLayout != nullptr && m_skyPipeline != nullptr && m_cloudPipeline != nullptr
 			&& m_precipPipeline != nullptr && m_lightningPipeline != nullptr && m_tonemapShader != nullptr
 			&& create_view(m_main, shadow_resolution, "Scene");
@@ -946,7 +975,13 @@ namespace ax
 		m_timing = passTiming;
 		update_shadow_sun();
 		render_view(encoder, m_main, 0, m_camera, true, time);
-		tonemap_view(encoder, m_main, target, targetFormat, targetSamples, width, height, true, 0, 0);
+
+		// With a screen effect, the frame is tone mapped into an image of its own, which the effect then draws into the target.
+		const bool effect{ m_effectShader != nullptr && m_screenEffect.strength > 0.0f && prepare_screen_effect(width, height) };
+		const auto& frame{ effect ? m_effectImageView : target };
+		const auto frameFormat{ effect ? s_effect_image_format : targetFormat };
+		const auto frameSamples{ effect ? 1u : targetSamples };
+		tonemap_view(encoder, m_main, frame, frameFormat, frameSamples, width, height, true, 0, 0);
 
 		// Insets over it, in the order they were added.
 		for (auto& slot : m_insets)
@@ -961,11 +996,85 @@ namespace ax
 			if (!resize_view(slot.targets, inset.width, inset.height, std::clamp(m_environment.volumetricDivisor, 1u, 8u))) continue;
 			ZoneScopedN("SceneRenderer::inset");
 			render_view(encoder, slot.targets, slot.id, inset.camera, inset.shadows, time);
-			tonemap_view(encoder, slot.targets, target, targetFormat, targetSamples, width, height, false, inset.x, inset.y);
+			tonemap_view(encoder, slot.targets, frame, frameFormat, frameSamples, width, height, false, inset.x, inset.y);
 		}
+		if (effect)
+			draw_screen_effect(encoder, target, targetFormat, targetSamples, time);
 		for (auto* layer : m_layers)
 			layer->end_frame();
 		m_timing = {};
+	}
+
+	void SceneRenderer::set_screen_effect(std::string_view source)
+	{
+		m_effectPipelines.clear();
+		m_effectShader = nullptr;
+		if (source.empty() || !ready()) return;
+		std::string full{ text(s_screen_effect_shader, sizeof(s_screen_effect_shader)) };
+		full.append(source);
+		m_effectShader = create_shader(m_device, full, "SceneScreenEffect");
+	}
+
+	bool SceneRenderer::prepare_screen_effect(std::uint32_t width, std::uint32_t height)
+	{
+		if (m_effectImage != nullptr && m_effectWidth == width && m_effectHeight == height) return true;
+		m_effectImage = create_target(m_device, "SceneScreenEffect", width, height, s_effect_image_format,
+			wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::TextureBinding);
+		if (m_effectImage == nullptr) return false;
+		m_effectImageView = m_effectImage.CreateView();
+		m_effectGroup = create_group(m_device, m_effectLayout, std::array{ bind(0, m_effectBuffer, sizeof(ScreenEffectGpu)),
+			bind(1, m_effectImageView), bind(2, m_linearSampler) });
+		m_effectWidth = width;
+		m_effectHeight = height;
+		return true;
+	}
+
+	const wgpu::RenderPipeline& SceneRenderer::screen_effect_pipeline(wgpu::TextureFormat format, std::uint32_t samples)
+	{
+		for (const auto& existing : m_effectPipelines)
+			if (existing.format == format && existing.samples == samples)
+				return existing.pipeline;
+		wgpu::ColorTargetState colourTarget{};
+		colourTarget.format = format;
+		wgpu::FragmentState fragment{};
+		fragment.module = m_effectShader;
+		fragment.entryPoint = "fs_screen_effect";
+		fragment.targetCount = 1;
+		fragment.targets = &colourTarget;
+		wgpu::RenderPipelineDescriptor desc{};
+		desc.label = "SceneScreenEffect";
+		desc.layout = m_effectPipelineLayout;
+		desc.vertex.module = m_effectShader;
+		desc.vertex.entryPoint = "vs_screen_effect";
+		desc.primitive.topology = wgpu::PrimitiveTopology::TriangleList;
+		desc.multisample.count = samples;
+		desc.fragment = &fragment;
+		m_effectPipelines.push_back({ format, samples, m_device.CreateRenderPipeline(&desc) });
+		return m_effectPipelines.back().pipeline;
+	}
+
+	void SceneRenderer::draw_screen_effect(wgpu::CommandEncoder& encoder, const wgpu::TextureView& target, wgpu::TextureFormat format,
+		std::uint32_t samples, double time)
+	{
+		ZoneScopedN("SceneRenderer::screen-effect");
+		ScreenEffectGpu data{ .width = static_cast<float>(m_effectWidth), .height = static_cast<float>(m_effectHeight),
+			.time = static_cast<float>(wrap_period(time, s_effect_time_period)), .strength = std::clamp(m_screenEffect.strength, 0.0f, 1.0f),
+			.encodeSrgb = is_srgb(format) ? 0u : 1u, .pad = {}, .params = {} };
+		for (std::size_t index{}; index < m_screenEffect.params.size(); ++index)
+			data.params[index] = m_screenEffect.params[index];
+		m_queue.WriteBuffer(m_effectBuffer, 0, &data, sizeof(data));
+
+		const auto colour{ attachment(target, true) };
+		wgpu::RenderPassDescriptor passDesc{};
+		passDesc.label = "SceneScreenEffect";
+		passDesc.colorAttachmentCount = 1;
+		passDesc.colorAttachments = &colour;
+		passDesc.timestampWrites = timing("GPU ms: screen effect");
+		auto pass{ encoder.BeginRenderPass(&passDesc) };
+		pass.SetPipeline(screen_effect_pipeline(format, samples));
+		pass.SetBindGroup(0, m_effectGroup);
+		pass.Draw(3);
+		pass.End();
 	}
 
 	void SceneRenderer::render_view(wgpu::CommandEncoder& encoder, ViewTargets& view, std::uint32_t viewIndex, const Camera3D& viewCamera,
