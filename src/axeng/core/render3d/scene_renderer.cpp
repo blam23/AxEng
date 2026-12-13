@@ -104,8 +104,9 @@ namespace
 		glm::vec4 moonColour;
 		glm::vec4 moonLight;
 		glm::vec4 twilight;
+		glm::vec4 shadowTint;
 	};
-	static_assert(sizeof(FrameGpu) == 10 * 64 + 27 * 16);
+	static_assert(sizeof(FrameGpu) == 10 * 64 + 28 * 16);
 
 	// struct PointLight in scene_common.wgsl.
 	struct PointLightGpu
@@ -401,6 +402,15 @@ namespace ax
 		return targets;
 	}
 
+	wgpu::BlendState SceneRenderer::shadow_tint_blend() noexcept
+	{
+		// The light let through multiplies; the nearest depth is kept.
+		wgpu::BlendState blend{};
+		blend.color = { .operation = wgpu::BlendOperation::Add, .srcFactor = wgpu::BlendFactor::Zero, .dstFactor = wgpu::BlendFactor::Src };
+		blend.alpha = { .operation = wgpu::BlendOperation::Min, .srcFactor = wgpu::BlendFactor::One, .dstFactor = wgpu::BlendFactor::One };
+		return blend;
+	}
+
 	bool SceneRenderer::init(const wgpu::Device& device, const wgpu::Queue& queue)
 	{
 		m_device = device;
@@ -408,20 +418,24 @@ namespace ax
 		constexpr auto fragment{ wgpu::ShaderStage::Fragment };
 
 		{
-			std::array<wgpu::BindGroupLayoutEntry, 6> entries{};
+			// Lighting is read where surfaces are shaded, and by compute passes lighting the world (in time, indirect light).
+			constexpr auto lit{ wgpu::ShaderStage::Fragment | wgpu::ShaderStage::Compute };
+			std::array<wgpu::BindGroupLayoutEntry, 7> entries{};
 			entries[0] = buffer_entry(0, wgpu::ShaderStage::Vertex | wgpu::ShaderStage::Fragment | wgpu::ShaderStage::Compute,
 				wgpu::BufferBindingType::Uniform);
 			entries[0].buffer.minBindingSize = sizeof(FrameGpu);
 			entries[1].binding = 1;
-			entries[1].visibility = fragment;
+			entries[1].visibility = lit;
 			entries[1].texture.sampleType = wgpu::TextureSampleType::Depth;
 			entries[1].texture.viewDimension = wgpu::TextureViewDimension::e2DArray;
 			entries[2].binding = 2;
-			entries[2].visibility = fragment;
+			entries[2].visibility = lit;
 			entries[2].sampler.type = wgpu::SamplerBindingType::Comparison;
-			entries[3] = buffer_entry(3, fragment, wgpu::BufferBindingType::ReadOnlyStorage);
-			entries[4] = texture_entry(4, fragment);
-			entries[5] = sampler_entry(5, fragment);
+			entries[3] = buffer_entry(3, lit, wgpu::BufferBindingType::ReadOnlyStorage);
+			entries[4] = texture_entry(4, lit);
+			entries[5] = sampler_entry(5, lit);
+			entries[6] = texture_entry(6, lit);
+			entries[6].texture.viewDimension = wgpu::TextureViewDimension::e2DArray;
 			m_frameLayout = create_layout(device, "SceneFrame", entries);
 			m_shadowFrameLayout = create_layout(device, "SceneShadowFrame", std::span{ entries.data(), 1 });
 
@@ -719,13 +733,30 @@ namespace ax
 			view.stillShadowLayers.push_back(view.stillShadowMap.CreateView(&layerView));
 		}
 		view.movingDrawn = {};
+		wgpu::TextureDescriptor tintDesc{};
+		tintDesc.label = "SceneShadowTint";
+		tintDesc.size = { shadowResolution / shadow_tint_divisor, shadowResolution / shadow_tint_divisor, shadow_cascades };
+		tintDesc.format = shadow_tint_format;
+		tintDesc.usage = wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::TextureBinding;
+		view.shadowTint = gpu::create_texture(m_device, tintDesc, "Scene3D");
+		view.shadowTintView = view.shadowTint.CreateView(&arrayView);
+		view.shadowTintLayers.clear();
+		for (std::uint32_t layer{}; layer < shadow_cascades; ++layer)
+		{
+			wgpu::TextureViewDescriptor layerView{};
+			layerView.dimension = wgpu::TextureViewDimension::e2D;
+			layerView.baseArrayLayer = layer;
+			layerView.arrayLayerCount = 1;
+			view.shadowTintLayers.push_back(view.shadowTint.CreateView(&layerView));
+		}
 
 		view.cloudShadow = create_target(m_device, "SceneCloudShadow", cloud_shadow_texels, cloud_shadow_texels, wgpu::TextureFormat::R16Float,
 			wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::TextureBinding);
 		view.cloudShadowView = view.cloudShadow.CreateView();
 
 		const std::array entries{ bind(0, view.frameBuffer, sizeof(FrameGpu)), bind(1, view.shadowView), bind(2, m_shadowSampler),
-			bind(3, view.pointLightBuffer, sizeof(PointLightGpu) * max_point_lights), bind(4, view.cloudShadowView), bind(5, m_linearSampler) };
+			bind(3, view.pointLightBuffer, sizeof(PointLightGpu) * max_point_lights), bind(4, view.cloudShadowView), bind(5, m_linearSampler),
+			bind(6, view.shadowTintView) };
 		view.frameGroup = create_group(m_device, m_frameLayout, entries);
 		view.shadowFrameGroup = create_group(m_device, m_shadowFrameLayout, std::span{ entries.data(), 1 });
 		return view.frameGroup != nullptr && view.shadowFrameGroup != nullptr;
@@ -1270,6 +1301,7 @@ namespace ax
 			const auto layerChanges{ layer->shadow_changes(frame) };
 			changes.moving = changes.moving || layerChanges.moving;
 			changes.stillChanged = changes.stillChanged || layerChanges.stillChanged;
+			changes.tinted = changes.tinted || layerChanges.tinted;
 		}
 		const auto shadow_pass{ [&](const wgpu::TextureView& target, bool clear, std::uint32_t slot, ShadowCasters casters)
 		{
@@ -1335,6 +1367,26 @@ namespace ax
 			if (changes.moving)
 				shadow_pass(view.shadowLayers[slot], false, slot, ShadowCasters::Moving);
 		}
+		// The light's colour through translucent casters, every frame while there are any (they are few, and may move).
+		const bool tinted{ shadows && changes.tinted };
+		if (tinted)
+			for (std::uint32_t slot{}; slot < shadow_cascades; ++slot)
+			{
+				ZoneScopedN("SceneRenderer::shadow-tint-pass");
+				const auto target{ attachment(view.shadowTintLayers[slot], true, { 1.0, 1.0, 1.0, 1.0 }) };
+				wgpu::RenderPassDescriptor passDesc{};
+				passDesc.label = "SceneShadowTint";
+				passDesc.colorAttachmentCount = 1;
+				passDesc.colorAttachments = &target;
+				passDesc.timestampWrites = timing("GPU ms: 3D shadow tint");
+				auto pass{ encoder.BeginRenderPass(&passDesc) };
+				for (auto* layer : m_layers)
+					layer->draw_shadow_tint(pass, frame, { .viewProjection = frameData.shadowMatrices[slot], .index = slot, .slot = slot,
+						.casters = ShadowCasters::All });
+				pass.End();
+			}
+		const glm::vec4 shadowTint{ tinted ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f };
+		m_queue.WriteBuffer(view.frameBuffer, offsetof(FrameGpu, shadowTint), &shadowTint, sizeof(shadowTint));
 		if (keepOlder)
 		{
 			if (blending && !olderInPlace)

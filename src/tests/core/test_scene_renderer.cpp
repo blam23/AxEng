@@ -714,6 +714,67 @@ TEST_F(SceneRendererTest, ShadowsFollowWhatMovesAtOnce)
 	}
 }
 
+TEST_F(SceneRendererTest, SunlightThroughColouredGlassIsTinted)
+{
+	// 1: a white floor, 2: red glass (a clear pane, no cover), 3: water.
+	const std::array<std::uint8_t, 16> colours{ 255, 255, 255, 255, 240, 240, 240, 255, 255, 40, 40, 0, 40, 90, 140, 255 };
+	const std::array<std::uint8_t, 16> detail{ 128, 128, 217, 0, 128, 128, 217, 0, 128, 128, 5, 0, 128, 128, 8, 0 };
+	ASSERT_TRUE(m_voxels.set_textures(1, 1, 4, colours, detail));
+	std::vector<ax::VoxelMaterial> materials(4);
+	materials[3].absorption = { 0.45f, 0.12f, 0.06f };
+	m_voxels.set_materials(materials);
+	auto& env{ m_scene.environment() };
+	env.temporalAntiAliasing = false;
+	env.lightShafts = 0.0f;
+	env.reflections = false;
+	env.tonemap.autoExposure = false;
+	env.tonemap.bloom = false;
+	env.sunDirection = glm::normalize(glm::vec3{ 1.0f, 1.0f, 0.0f });
+	// A floor, a red pane hovering four blocks over it at x -8..-4, z -2..2 (its light falls on x -13..-8), and water the
+	// same at z 6..10. Seen from above where neither is in the way.
+	std::vector<std::pair<glm::ivec3, ax::voxel::BlockId>> blocks{};
+	for (int z{}; z < 32; ++z)
+		for (int x{}; x < 32; ++x) blocks.push_back({ { x, 0, z }, 1 });
+	for (int z{ 14 }; z < 18; ++z)
+		for (int x{ 8 }; x < 12; ++x)
+		{
+			blocks.push_back({ { x, 5, z }, 2 });
+			blocks.push_back({ { x, 5, z + 8 }, 3 });
+		}
+	ax::voxel::VoxelChunk chunk{};
+	for (const auto& [at, id] : blocks) chunk.set(at.x, at.y, at.z, id);
+	std::array<const ax::voxel::VoxelChunk*, 27> chunks{};
+	chunks[13] = &chunk;
+	auto padded{ std::make_unique<ax::voxel::PaddedBlocks>() };
+	ax::voxel::gather_padded(chunks, *padded);
+	std::vector<ax::voxel::BlockAppearance> look(4);
+	look[1] = { .layers = { 1, 1, 1, 1, 1, 1 }, .visible = true, .opaque = true };
+	look[2] = { .layers = { 2, 2, 2, 2, 2, 2 }, .visible = true, .opaque = false, .translucentGroup = 1 };
+	look[3] = { .layers = { 3, 3, 3, 3, 3, 3 }, .visible = true, .opaque = false, .translucentGroup = 2 };
+	ax::voxel::VoxelMesh mesh{};
+	ax::voxel::mesh_chunk(*padded, look, mesh);
+	const auto id{ m_voxels.upload(mesh) };
+	m_scene.camera().position = { -10.0, 14.0, 3.0 };
+	m_scene.camera().pitch = -1.5f;
+	const auto pixel{ [&](const Image& image, double z)
+	{
+		const auto at{ pixel_of(glm::vec3{ glm::dvec3{ -10.0, 1.0, z } - m_scene.camera().position }) };
+		return image.at(at.x, at.y);
+	} };
+	Image image{};
+	for (int frame{}; frame < 3; ++frame)
+	{
+		m_voxels.draw(id, glm::translate(glm::dmat4{ 1.0 }, glm::dvec3{ -16.0, 0.0, -16.0 }));
+		image = render();
+	}
+	const auto under{ pixel(image, 0.0) }, open{ pixel(image, 4.0) }, water{ pixel(image, 8.0) };
+	// Red light under the red pane; white in the open; water casts no coloured light.
+	EXPECT_GT(under[0], under[1] + 60) << under[0] << "," << under[1] << "," << under[2];
+	EXPECT_LT(std::abs(open[0] - open[1]), 12) << open[0] << "," << open[1] << "," << open[2];
+	EXPECT_GT(open[1], under[1] + 60);
+	EXPECT_LT(std::abs(water[0] - water[1]), 12) << water[0] << "," << water[1] << "," << water[2];
+}
+
 TEST_F(SceneRendererTest, CrossBlocksSwayInTheWind)
 {
 	const std::array<std::uint8_t, 8> layers{ 255, 255, 255, 255, 220, 30, 30, 255 };

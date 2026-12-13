@@ -244,6 +244,22 @@ fn fs_voxel_shadow_cutout(in: ShadowCutoutOut)
 	if (textureSampleLevel(blockTextures, blockSampler, in.uv, in.layer, 0.0).a < 0.5) { discard; }
 }
 
+// Panes in a shadow tint map (SceneRenderer::shadow_tint_format): drawn from their section's first translucent quad.
+@vertex
+fn vs_voxel_tint(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> ShadowCutoutOut
+{
+	return expand_shadow_cutout(vertex, instance);
+}
+
+// The light a pane lets through (its colour, less its cover), and its depth; bodies of water leave the light as it is.
+@fragment
+fn fs_voxel_tint(in: ShadowCutoutOut) -> @location(0) vec4f
+{
+	if (any(materials[in.layer].absorption.xyz > vec3f(0.0))) { discard; }
+	let albedo = textureSampleLevel(blockTextures, blockSampler, in.uv, in.layer, 0.0);
+	return vec4f(albedo.rgb * (1.0 - albedo.a), in.position.z);
+}
+
 fn unpack_light(value: u32) -> vec4f
 {
 	return vec4f(f32(value & 15u), f32((value >> 4u) & 15u), f32((value >> 8u) & 15u), f32((value >> 12u) & 15u)) / 15.0;
@@ -695,10 +711,10 @@ fn diffuse_light(in: VoxelOut, n: vec3f, occlusion: f32) -> vec3f
 
 // The sun's direct light reaching a point (its shadow, and none where the sky cannot be seen).
 // Snapped to the 16x16 block-texture texel grid so every fragment in a texture pixel shares one shadow sample.
-fn sun_reach(in: VoxelOut, n: vec3f, dist: f32) -> f32
+fn sun_reach(in: VoxelOut, n: vec3f, dist: f32) -> vec3f
 {
 	let facing = dot(n, frame.sunDirection.xyz);
-	if (facing <= 0.0) { return 0.0; }
+	if (facing <= 0.0) { return vec3f(0.0); }
 	let texelUv = (floor(in.uv * 16.0) + 0.5) / 16.0;
 	let uvDelta = texelUv - in.uv;
 	// Fade texel snapping out with distance so minified faces do not jump discontinuously across texels.
@@ -709,7 +725,7 @@ fn sun_reach(in: VoxelOut, n: vec3f, dist: f32) -> f32
 		let basis = tangent_basis(in.faceId, in.section);
 		snappedRelative += (basis.tangent * uvDelta.x + basis.bitangent * uvDelta.y) * snapWeight;
 	}
-	return sun_visibility(snappedRelative, in.normal) * smoothstep(0.05, 0.45, in.light.w);
+	return sun_light(snappedRelative, in.normal) * smoothstep(0.05, 0.45, in.light.w);
 }
 
 fn shade_voxel_opaque(in: VoxelOut, s: Surface, dist: f32, viewDir: vec3f) -> SceneSurface
@@ -728,7 +744,7 @@ fn shade_voxel_opaque(in: VoxelOut, s: Surface, dist: f32, viewDir: vec3f) -> Sc
 	let sun = frame.sunDirection.xyz;
 	let reach = sun_reach(in, n, dist);
 	var colour = vec3f(0.0);
-	if (reach > 0.0)
+	if (any(reach > vec3f(0.0)))
 	{
 		let nl = max(dot(n, sun), 0.0);
 		colour += frame.sunColour.rgb * reach * (diffuseColour * nl * mix(0.55, 1.0, in.ambient)
@@ -787,8 +803,8 @@ fn shade_voxel_scaled(in: VoxelOut, s: Surface, lodFactor: f32) -> SceneSurface
 	let nl = dot(shadeN, sun);
 	if (nl > 0.0)
 	{
-		let reach = sun_visibility(in.relative, in.normal) * smoothstep(0.05, 0.45, in.light.w);
-		if (reach > 0.0)
+		let reach = sun_light(in.relative, in.normal) * smoothstep(0.05, 0.45, in.light.w);
+		if (any(reach > vec3f(0.0)))
 		{
 			var spec = vec3f(0.0);
 			if (isWater) { spec = ggx_specular(n, v, sun, roughness, f0); }

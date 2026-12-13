@@ -188,6 +188,8 @@ namespace ax
 		bool moving{ false };
 		// Its still casters differ from last frame's (added, removed or moved): the kept maps are redrawn.
 		bool stillChanged{ false };
+		// It has casters that colour the light through them (drawn in draw_shadow_tint).
+		bool tinted{ false };
 	};
 
 	// What a layer gets each frame, once for each view drawn (the main view, then each visible inset).
@@ -223,6 +225,11 @@ namespace ax
 		virtual void draw_shadow(wgpu::RenderPassEncoder&, const SceneFrame&, const ShadowCascade&) {}
 		// After prepare: whether it has moving casters, and whether its still ones changed since last frame.
 		virtual ShadowChanges shadow_changes(const SceneFrame&) const { return {}; }
+		// In each cascade's tint pass (SceneRenderer::shadow_tint_format, no depth, SceneRenderer::shadow_tint_blend(),
+		// ShadowCasters::All), when a layer's shadow_changes() says `tinted`: what colours the sun's light through it
+		// (coloured glass). The fragment returns the light let through (rgb, multiplied into the map's) and its depth in
+		// the cascade (alpha, the least kept): what lies beyond that depth from the sun is lit in the product's colour.
+		virtual void draw_shadow_tint(wgpu::RenderPassEncoder&, const SceneFrame&, const ShadowCascade&) {}
 		// In the opaque pass: geometry writing depth and SceneRenderer::opaque_targets() (struct SceneSurface).
 		virtual void draw_opaque(wgpu::RenderPassEncoder&, const SceneFrame&) {}
 		// In the translucent pass, after the opaque scene, its reflections and sky are drawn and copied: blended geometry
@@ -268,6 +275,11 @@ namespace ax
 		static constexpr wgpu::TextureFormat motion_format{ wgpu::TextureFormat::RGBA16Float };
 		static constexpr wgpu::TextureFormat depth_format{ wgpu::TextureFormat::Depth32Float };
 		static constexpr wgpu::TextureFormat shadow_format{ wgpu::TextureFormat::Depth16Unorm };
+		// The sun's colour through translucent casters, per cascade (newer sun direction only), at 1/shadow_tint_divisor of
+		// the shadow map's size: rgb the light let through, alpha the nearest such caster's depth.
+		static constexpr wgpu::TextureFormat shadow_tint_format{ wgpu::TextureFormat::RGBA16Float };
+		static constexpr std::uint32_t shadow_tint_divisor{ 2 };
+		static wgpu::BlendState shadow_tint_blend() noexcept;
 		static constexpr std::uint32_t shadow_cascades{ 3 };
 		// Shadow maps per view: each cascade towards the newer sun direction, then each towards the older.
 		static constexpr std::uint32_t shadow_slots{ shadow_cascades * 2 };
@@ -352,6 +364,9 @@ namespace ax
 			gpu::TrackedTexture stillShadowMap{};
 			std::vector<wgpu::TextureView> stillShadowLayers{};
 			std::array<bool, shadow_slots> movingDrawn{};
+			gpu::TrackedTexture shadowTint{};
+			wgpu::TextureView shadowTintView{};
+			std::vector<wgpu::TextureView> shadowTintLayers{};
 			wgpu::TextureView shadowView{};
 			std::uint32_t shadowResolution{};
 			// The older direction's maps (slots shadow_cascades and up) are drawn once, not every frame: when the sun steps

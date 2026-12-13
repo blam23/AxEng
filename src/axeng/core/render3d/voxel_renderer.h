@@ -129,6 +129,7 @@ namespace ax
 		void prepare(wgpu::CommandEncoder&, const SceneFrame&) override;
 		void draw_shadow(wgpu::RenderPassEncoder&, const SceneFrame&, const ShadowCascade&) override;
 		ShadowChanges shadow_changes(const SceneFrame&) const override;
+		void draw_shadow_tint(wgpu::RenderPassEncoder&, const SceneFrame&, const ShadowCascade&) override;
 		void draw_opaque(wgpu::RenderPassEncoder&, const SceneFrame&) override;
 		void draw_translucent(wgpu::RenderPassEncoder&, const SceneFrame&) override;
 		void end_frame() override;
@@ -143,6 +144,8 @@ namespace ax
 			bool lit{};
 			// Where each group of opaque quads starts (the faces in order, then the crossed plants; [7] is the count).
 			std::array<std::uint32_t, 8> faceStart{};
+			// The texture layers of its translucent faces (sorted, once each).
+			std::vector<std::uint16_t> translucentLayers{};
 			// Last frame's transform for draws without an explicit motion key.
 			std::uint32_t previousStamp{};
 			bool previousSingle{ true };
@@ -214,6 +217,14 @@ namespace ax
 			// The CPU path's lists (casters: what holds still), and the moving sections' shadow casters (either path).
 			std::vector<Visible> visible{};
 			std::vector<Caster> casters{}, movers{};
+			// Sections with panes (translucent faces without absorption: coloured glass), whose colour tints the sun's light.
+			// Their `opaque` is the translucent quad count, and `section`'s first vertex is after its opaque quads.
+			struct Pane
+			{
+				Caster caster;
+				std::uint32_t firstVertex;
+			};
+			std::vector<Pane> panes{};
 			// The GPU path: what the culling writes (each pass's draw and list of batches) and its parameters.
 			bool gpu{};
 			gpu::TrackedBuffer cullParams{}, draws{}, batches{};
@@ -244,6 +255,10 @@ namespace ax
 		gpu::TrackedTexture m_textures{}, m_materialTextures{};
 		wgpu::TextureView m_textureView{}, m_materialView{};
 		gpu::TrackedBuffer m_materials{};
+		// Per texture layer: a pane (no absorption), whose colour tints light through it. Layers past the end are panes.
+		std::vector<bool> m_paneLayers{};
+		bool pane_mesh(const Mesh&) const noexcept;
+		wgpu::RenderPipeline m_tintPipeline{};
 
 		// GPU culling.
 		bool m_gpuCullingAvailable{}, m_gpuCullingWanted{ true };

@@ -34,6 +34,7 @@ struct Frame
 	moonColour: vec4f,	// rgb: radiance of its lit side (0: no moon)
 	moonLight: vec4f,	// xyz: towards what lights the moon (its phase)
 	twilight: vec4f,	// xyz: towards the sun, even below the horizon; w: the sunrise or sunset glow's strength (0 none)
+	shadowTint: vec4f,	// x: 1 when the shadow tint maps are drawn (translucent casters colour the sun's light); yzw: unused
 };
 
 struct PointLight
@@ -49,6 +50,8 @@ struct PointLight
 // How dense the cloud deck is over a grid of cells in the clouds' own space (scene_cloud_shadow.wgsl), around the camera.
 @group(0) @binding(4) var cloudShadowMap: texture_2d<f32>;
 @group(0) @binding(5) var cloudShadowSampler: sampler;
+// Per cascade: the sun's light let through translucent casters (rgb) and the nearest one's depth (alpha).
+@group(0) @binding(6) var shadowTintMap: texture_2d_array<f32>;
 
 const pi = 3.14159265;
 
@@ -427,6 +430,33 @@ fn sun_visibility(relative: vec3f, normal: vec3f) -> f32
 	// Fades out towards the end of the last cascade, so there is no edge.
 	let fade = clamp((frame.shadowSplits.z - distance) / (frame.shadowSplits.z * 0.15), 0.0, 1.0);
 	return mix(1.0, lit, strength * fade) * cShadow;
+}
+
+// The colour the sun's light has taken through translucent casters (coloured glass) on its way to a camera-relative point,
+// in one cascade (white with none between).
+fn sun_tint(p: vec3f, cascade: u32) -> vec3f
+{
+	if (frame.shadowTint.x < 0.5) { return vec3f(1.0); }
+	let clip = frame.shadowMatrices[cascade] * vec4f(p, 1.0);
+	let uv = vec2f(clip.x * 0.5 + 0.5, 0.5 - clip.y * 0.5);
+	if (any(uv < vec2f(0.0)) || any(uv > vec2f(1.0)) || clip.z > 1.0) { return vec3f(1.0); }
+	let tint = textureSampleLevel(shadowTintMap, cloudShadowSampler, uv, cascade, 0.0);
+	// Only what lies beyond the caster from the sun is tinted (not the glass itself).
+	let beyond = smoothstep(0.0005, 0.0015, clip.z - tint.a);
+	return mix(vec3f(1.0), tint.rgb, beyond);
+}
+
+// The sun's light reaching a camera-relative point with this normal, as a colour: sun_visibility, tinted by what
+// translucent casters it came through.
+fn sun_light(relative: vec3f, normal: vec3f) -> vec3f
+{
+	let lit = sun_visibility(relative, normal);
+	let distance = length(relative);
+	if (lit <= 0.0 || frame.shadowTint.x < 0.5 || distance >= frame.shadowSplits.z) { return vec3f(lit); }
+	var cascade = 2u;
+	if (distance < frame.shadowSplits.x) { cascade = 0u; }
+	else if (distance < frame.shadowSplits.y) { cascade = 1u; }
+	return lit * sun_tint(relative + normal * (frame.shadowTexels[cascade] * 1.5), cascade);
 }
 
 // The glow of a sunrise or sunset (SceneEnvironment::twilight): a hot band along the horizon, strongest towards the sun,

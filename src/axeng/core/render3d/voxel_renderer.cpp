@@ -332,6 +332,20 @@ namespace ax
 			desc.vertex.entryPoint = "vs_voxel_shadow_solid_batched";
 			desc.fragment = nullptr;
 			m_shadowSolidBatchedPipeline = m_device.CreateRenderPipeline(&desc);
+
+			// Panes' colour in the shadow tint maps (no depth: the light through them multiplies, the nearest depth is kept).
+			const auto tintBlend{ SceneRenderer::shadow_tint_blend() };
+			wgpu::ColorTargetState tintTarget{};
+			tintTarget.format = SceneRenderer::shadow_tint_format;
+			tintTarget.blend = &tintBlend;
+			fragmentState.entryPoint = "fs_voxel_tint";
+			fragmentState.targetCount = 1;
+			fragmentState.targets = &tintTarget;
+			desc.label = "VoxelsShadowTint";
+			desc.vertex.entryPoint = "vs_voxel_tint";
+			desc.depthStencil = nullptr;
+			desc.fragment = &fragmentState;
+			m_tintPipeline = m_device.CreateRenderPipeline(&desc);
 		}
 
 		// GPU culling (compute and indirect draws: core WebGPU).
@@ -456,6 +470,9 @@ namespace ax
 	{
 		std::vector<MaterialGpu> data{};
 		for (const auto& material : materials) data.push_back(to_gpu(material));
+		m_paneLayers.assign(materials.size(), false);
+		for (std::size_t layer{}; layer < materials.size(); ++layer)
+			m_paneLayers[layer] = materials[layer].absorption == glm::vec3{ 0.0f };
 		// Layers past the end (and an empty list) read the default.
 		for (int spare{}; spare < 64; ++spare) data.push_back(to_gpu(VoxelMaterial{}));
 		wgpu::BufferDescriptor desc{};
@@ -596,6 +613,12 @@ namespace ax
 		const auto id{ static_cast<VoxelMeshId>((gen << 20) | (slot & 0xFFFFFu)) };
 		m_meshes[slot] = Mesh{ .id = id, .offset = offset, .opaque = static_cast<std::uint32_t>(mesh.opaque.size()),
 			.translucent = static_cast<std::uint32_t>(mesh.translucent.size()), .lit = lit, .faceStart = faceStart };
+		// Which texture layers its translucent faces use (to tell panes, which tint the light, from bodies of water).
+		auto& translucentLayers{ m_meshes[slot].translucentLayers };
+		translucentLayers.clear();
+		for (const auto& quad : mesh.translucent) translucentLayers.push_back(quad.layer());
+		std::sort(translucentLayers.begin(), translucentLayers.end());
+		translucentLayers.erase(std::unique(translucentLayers.begin(), translucentLayers.end()), translucentLayers.end());
 		++m_meshCount;
 		return id;
 	}
@@ -656,7 +679,32 @@ namespace ax
 	ShadowChanges VoxelRenderer::shadow_changes(const SceneFrame& frame) const
 	{
 		const auto found{ m_views.find(frame.view) };
-		return { .moving = found != m_views.end() && !found->second.movers.empty(), .stillChanged = m_stillDigest != m_lastStillDigest };
+		return { .moving = found != m_views.end() && !found->second.movers.empty(), .stillChanged = m_stillDigest != m_lastStillDigest,
+			.tinted = found != m_views.end() && !found->second.panes.empty() };
+	}
+
+	bool VoxelRenderer::pane_mesh(const Mesh& mesh) const noexcept
+	{
+		for (const auto layer : mesh.translucentLayers)
+			if (layer >= m_paneLayers.size() || m_paneLayers[layer]) return true;
+		return false;
+	}
+
+	void VoxelRenderer::draw_shadow_tint(wgpu::RenderPassEncoder& pass, const SceneFrame& frame, const ShadowCascade& cascade)
+	{
+		auto& v{ view(frame.view) };
+		if (v.panes.empty() || v.group == nullptr || m_tintPipeline == nullptr) return;
+		const auto offset{ static_cast<std::uint32_t>(cascade.slot * s_cascade_stride) };
+		m_queue.WriteBuffer(v.cascadeBuffer, offset, &cascade.viewProjection, sizeof(glm::mat4));
+		pass.SetPipeline(m_tintPipeline);
+		pass.SetBindGroup(0, frame.shadowFrameGroup);
+		pass.SetBindGroup(1, v.group);
+		pass.SetBindGroup(2, v.cascadeGroup, 1, &offset);
+		for (const auto& pane : v.panes)
+		{
+			if (outside_view(cascade.viewProjection * pane.caster.model, pane.caster.boundsMin, pane.caster.boundsMax)) continue;
+			pass.Draw(pane.caster.opaque * 6, 1, pane.firstVertex, pane.caster.section);
+		}
 	}
 
 	VoxelRenderer::View& VoxelRenderer::view(std::uint32_t index)
@@ -858,6 +906,7 @@ namespace ax
 		v.visible.clear();
 		v.casters.clear();
 		v.movers.clear();
+		v.panes.clear();
 		v.sectionCount = 0;
 		v.gpu = m_gpuCullingAvailable && m_gpuCullingWanted;
 		if (frame.view == 0)
@@ -992,6 +1041,9 @@ namespace ax
 				const Caster caster{ .section = section, .opaque = mesh.opaque, .model = model, .boundsMin = draw.boundsMin, .boundsMax = draw.boundsMax };
 				if (mesh.opaque > 0 && draw.moving)
 					v.movers.push_back(caster);
+				if (mesh.translucent > 0 && pane_mesh(mesh))
+					v.panes.push_back({ .caster = { .section = section, .opaque = mesh.translucent, .model = model, .boundsMin = draw.boundsMin,
+						.boundsMax = draw.boundsMax }, .firstVertex = mesh.opaque * 6 });
 				if (v.gpu)
 				{
 					if (mesh.translucent > 0 && !outside_view(frame.viewProjection * model, draw.boundsMin, draw.boundsMax))
