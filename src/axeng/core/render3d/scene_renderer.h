@@ -83,7 +83,7 @@ namespace ax
 		// Light shafts through the air (scattering in the shadowed fog), 0 for none.
 		float lightShafts{ 1.0f };
 		// How much of the sky's light the fog scatters towards the eye (1 in the open .. 0 deep in a cave, where the air is
-		// dark): the fog's colour is the sky's times this.
+		// dark): the fog's colour is the sky's times this, and so are the light shafts.
 		float fogLight{ 1.0f };
 		// Voxel light (see VoxelRenderer): radiance of full block light, and the least of the sky's light that reaches
 		// places the sky cannot see (so caves are dark but not black).
