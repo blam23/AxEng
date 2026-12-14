@@ -36,8 +36,9 @@ namespace
 		glm::vec4 clear;
 		glm::vec4 absorption;
 		glm::vec4 scatter;
+		glm::vec4 relief;	// relief, bevel (texels), unused, unused
 	};
-	static_assert(sizeof(MaterialGpu) == 64);
+	static_assert(sizeof(MaterialGpu) == 80);
 
 	// struct Cull in voxel_cull.wgsl.
 	struct CullGpu
@@ -149,7 +150,8 @@ namespace
 		return { .surface = { m.metalness, m.specular, m.normalStrength, m.emissive },
 			.clear = { m.ior, m.refraction, m.waves, std::max(m.waveScale, 0.01f) },
 			.absorption = { m.absorption, m.foam },
-			.scatter = { m.scatter, 0.0f } };
+			.scatter = { m.scatter, 0.0f },
+			.relief = { std::max(m.relief, 0.0f), std::max(m.bevel, 0.0f), 0.0f, 0.0f } };
 	}
 
 	wgpu::BindGroupLayoutEntry storage_entry(std::uint32_t binding, wgpu::ShaderStage visibility, bool writable = false)

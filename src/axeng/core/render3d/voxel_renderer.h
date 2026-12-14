@@ -67,6 +67,14 @@ namespace ax
 		float waves{ 0.0f };
 		// Blocks per repeat of the larger scale.
 		float waveScale{ 12.0f };
+
+		// Relief, close by on opaque faces of unrotated unit-scale meshes while the scene's indirect light volume is on (it
+		// says which blocks are empty): each texel sinks into the face by how much darker it is than the texture's average,
+		// up to `relief` texels, and texels within `bevel` of an open edge (the block beyond it empty) are worn down
+		// towards it. A ray march through that height field draws pits and their walls in place of the flat face, and rays
+		// leaving through an open edge show what lies past it, so the block's outline is ragged too. 0 for flat.
+		float relief{ 0.0f };
+		float bevel{ 0.0f };
 	};
 
 	class VoxelRenderer final : public SceneLayer

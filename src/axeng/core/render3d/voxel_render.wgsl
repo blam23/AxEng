@@ -9,6 +9,7 @@ struct Material
 	clear: vec4f,	// ior, refraction, waves, wave scale
 	absorption: vec4f,	// xyz absorption per block, w foam
 	scatter: vec4f,	// xyz scattered colour
+	relief: vec4f,	// x relief, y bevel (texels; see relief_march)
 };
 
 @group(1) @binding(0) var<storage, read> quads: array<vec2u>;
@@ -465,7 +466,251 @@ struct Surface
 	tilt: vec2f,	// the tangent-space normal's x and y (refraction offsets)
 	height: f32,	// animated wave height (0..1, 0.5 at rest)
 	splash: f32,	// rain impact splash and ring crest highlight on open water
+	shade: f32,	// how much of the sun's direct light the relief's own walls keep off (0 none)
 };
+
+// Relief (VoxelMaterial::relief). Each solid block is a grid of texel-sized cells, worn from its open faces: a cell is
+// empty where it lies shallower below an open face than that face's height field there. So the block has one shape
+// whichever face draws it (its edges agree), and the height fields come from noise across the world (every block worn
+// differently), with the texture's darker texels sunk in patches away from the edges, and the open edges worn round.
+// Faces march the ray from the camera through those cells. Worked out in the indirect light volume's space (whole
+// blocks, so cells line up with the world's texels).
+struct Relief
+{
+	hit: bool,	// false: the ray left through an open edge (nothing of this block is there)
+	normal: vec3f,
+	uv: vec2f,	// the texel it hit, as texture coordinates
+	depth: f32,	// how far below the face, in texels
+	shade: f32,	// the sun's light kept off it by the relief round it (0 none, 1 all)
+};
+
+// A block, as the relief sees it: solid, and which of its faces are open (bits in face order: +X, -X, +Y, -Y, +Z, -Z).
+struct ReliefBlock
+{
+	solid: bool,
+	open: u32,
+};
+
+// What a march wears blocks with (the material of the face drawing).
+struct ReliefWear
+{
+	relief: f32,
+	bevel: f32,
+	res: i32,
+	layer: u32,
+	average: f32,	// the texture's average luminance
+};
+
+// Solid in the indirect light volume (`cell` in the volume's voxels): outside it, or not yet known, counts as solid, so
+// nothing is cut away by mistake. See-through voxels (glass, water, leaves) count as solid too: their faces against
+// solid blocks are not drawn, so nothing would show through.
+fn relief_solid(cell: vec3i) -> bool
+{
+	if (any(cell < vec3i(0)) || any(cell >= indirect_size)) { return true; }
+	return textureLoad(indirectVoxels, indirect_wrap(frame.indirectOrigin.xyz + cell), 0).a > 0.25;
+}
+
+fn relief_block(b: vec3i) -> ReliefBlock
+{
+	var out: ReliefBlock;
+	out.solid = relief_solid(b);
+	if (!out.solid) { return out; }
+	out.open = select(0u, 1u, !relief_solid(b + vec3i(1, 0, 0))) | select(0u, 2u, !relief_solid(b - vec3i(1, 0, 0)))
+		| select(0u, 4u, !relief_solid(b + vec3i(0, 1, 0))) | select(0u, 8u, !relief_solid(b - vec3i(0, 1, 0)))
+		| select(0u, 16u, !relief_solid(b + vec3i(0, 0, 1))) | select(0u, 32u, !relief_solid(b - vec3i(0, 0, 1)));
+	return out;
+}
+
+// A face's texture coordinates at a point: as the vertices make them (expand); the textures repeat every block, so any
+// whole-block offset gives the same texels.
+fn relief_uv(axis: u32, q: vec3f) -> vec2f
+{
+	if (axis == 1u) { return q.xz; }
+	if (axis == 0u) { return vec2f(q.z, -q.y); }
+	return vec2f(q.x, -q.y);
+}
+
+// Smooth value noise (0..1) over a plane of texels, in lumps `size` texels across.
+fn relief_lumps(u: i32, v: i32, plane: i32, size: f32) -> f32
+{
+	let p = (vec2f(f32(u), f32(v)) + 0.5) / size;
+	let i = vec2i(floor(p));
+	let f = fract(p);
+	let s = f * f * (3.0 - 2.0 * f);
+	let a = mix(lattice_hash(vec3i(i.x, i.y, plane)), lattice_hash(vec3i(i.x + 1, i.y, plane)), s.x);
+	let b = mix(lattice_hash(vec3i(i.x, i.y + 1, plane)), lattice_hash(vec3i(i.x + 1, i.y + 1, plane)), s.x);
+	return mix(a, b, s.y);
+}
+
+// How deep (texels) open face `f` of the block at world block `wb` is worn over the cell `t` (0..res-1 in each axis).
+fn relief_face_height(wb: vec3i, t: vec3i, f: u32, open: u32, wear: ReliefWear) -> f32
+{
+	let axis = f / 2u;
+	let u = (axis + 1u) % 3u;
+	let v = (axis + 2u) % 3u;
+	let res = wear.res;
+	// The plane the face lies in, shared by every block's face in it, so the wear runs on across them.
+	let plane = (wb[axis] + select(0, 1, (f & 1u) == 0u)) * 8 + i32(f);
+	let wu = wb[u] * res + t[u];
+	let wv = wb[v] * res + t[v];
+	// How far the cell is from the face's open edges (in its plane).
+	var edge = res;
+	if ((open & (1u << (2u * u))) != 0u) { edge = min(edge, res - 1 - t[u]); }
+	if ((open & (1u << (2u * u + 1u))) != 0u) { edge = min(edge, t[u]); }
+	if ((open & (1u << (2u * v))) != 0u) { edge = min(edge, res - 1 - t[v]); }
+	if ((open & (1u << (2u * v + 1u))) != 0u) { edge = min(edge, t[v]); }
+	var h = 0.0;
+	if (wear.relief > 0.0)
+	{
+		// Mostly whole, worn in patches.
+		let broad = relief_lumps(wu, wv, plane, 6.0);
+		let mid = relief_lumps(wu + 1013, wv - 2087, plane, 2.5);
+		let fine = lattice_hash(vec3i(wu, wv, plane + 7919));
+		let worn = max(0.0, (broad * 0.6 + mid * 0.3 + fine * 0.1) * 1.8 - 0.8);
+		h = min(floor(worn * (wear.relief + 1.0)), wear.relief);
+		// The texture's darker texels sunk, in patches, away from the open edges (where another face's wear can reach, the
+		// face drawing might have another texture: kept to what every face agrees on).
+		if (f32(edge) >= max(wear.relief, wear.bevel) && relief_lumps(wu - 577, wv + 331, plane, 9.0) > 0.45)
+		{
+			var q = vec3f(0.0);
+			q[u] = (f32(wu) + 0.5) / f32(res);
+			q[v] = (f32(wv) + 0.5) / f32(res);
+			let texel = vec2i(floor(fract(relief_uv(axis, q)) * f32(res)));
+			let lum = luminance(textureLoad(blockTextures, texel, wear.layer, 0).rgb);
+			h = max(h, round(clamp((wear.average - lum) / max(wear.average, 0.04) * 2.0, 0.0, 1.0) * wear.relief));
+		}
+	}
+	// Worn round towards open edges.
+	return max(h, wear.bevel - f32(edge));
+}
+
+// Whether cell `t` of the block at volume block `b` is solid.
+fn relief_occupied(info: ReliefBlock, b: vec3i, t: vec3i, wear: ReliefWear) -> bool
+{
+	if (!info.solid) { return false; }
+	if (info.open == 0u) { return true; }
+	let reach = max(wear.relief, wear.bevel);
+	let wb = frame.indirectOrigin.xyz + b;
+	for (var f = 0u; f < 6u; f++)
+	{
+		if ((info.open & (1u << f)) == 0u) { continue; }
+		let axis = f / 2u;
+		let d = select(t[axis], wear.res - 1 - t[axis], (f & 1u) == 0u);
+		if (f32(d) >= reach) { continue; }
+		if (f32(d) < relief_face_height(wb, t, f, info.open, wear)) { return false; }
+	}
+	return true;
+}
+
+// Marches the ray from the camera through the cells from a face's pixel. `fade` scales the relief down with distance.
+fn relief_march(in: VoxelOut, material: Material, fade: f32) -> Relief
+{
+	var r: Relief;
+	r.hit = true;
+	r.normal = in.normal;
+	r.uv = in.uv;
+	var wear: ReliefWear;
+	wear.res = i32(textureDimensions(blockTextures).x);
+	let resF = f32(wear.res);
+	wear.relief = round(material.relief.x * fade);
+	wear.bevel = round(material.relief.y * fade);
+	if (wear.relief <= 0.0 && wear.bevel <= 0.0) { return r; }
+	wear.layer = in.layer;
+	wear.average = luminance(textureLoad(blockTextures, vec2i(0), in.layer, i32(textureNumLevels(blockTextures)) - 1).rgb);
+
+	let axis = in.faceId / 2u;
+	let sgn = select(-1.0, 1.0, (in.faceId & 1u) == 0u);
+	let local = in.relative + frame.indirectOffset.xyz;
+	let viewDir = normalize(in.relative);
+	let dir = viewDir * resF;	// texels per block travelled
+	let dd = -sgn * dir[axis];	// depth gained per block travelled
+	if (dd <= 1e-3) { return r; }
+	let planeT = round(local[axis]) * resF;
+
+	// Start just inside the face, in its own block. A pixel on an edge can round into the empty block beside: it draws the
+	// plain face rather than let the ray through.
+	var pos = local * resF;
+	pos[axis] = planeT - sgn * 1e-3;
+	var cell = vec3i(floor(pos));
+	var b = vec3i(floor(vec3f(cell) / resF));
+	var info = relief_block(b);
+	if (!info.solid) { return r; }
+
+	let step = vec3i(select(vec3i(-1), vec3i(1), dir > vec3f(0.0)));
+	let inv = select(vec3f(1e9), 1.0 / abs(dir), abs(dir) > vec3f(1e-6));
+	var tMax = select(pos - vec3f(cell), vec3f(cell + vec3i(1)) - pos, dir > vec3f(0.0)) * inv;
+	var tEnter = 0.0;
+	var crossed = 3u;	// the axis last crossed (3: none yet)
+	var tHit = -1.0;
+	for (var i = 0; i < 64; i++)
+	{
+		let nb = vec3i(floor(vec3f(cell) / resF));
+		if (any(nb != b))
+		{
+			b = nb;
+			info = relief_block(b);
+		}
+		if (relief_occupied(info, b, cell - b * wear.res, wear))
+		{
+			tHit = tEnter;
+			if (crossed < 3u) { r.normal = vec3f(0.0); r.normal[crossed] = -f32(step[crossed]); }
+			break;
+		}
+		if (tEnter * dd > resF)
+		{
+			// Through an open edge and down past the block's face: nothing of this block here.
+			r.hit = false;
+			return r;
+		}
+		var a = 0u;
+		if (tMax.y < tMax[a]) { a = 1u; }
+		if (tMax.z < tMax[a]) { a = 2u; }
+		tEnter = tMax[a];
+		tMax[a] += inv[a];
+		cell[a] += step[a];
+		crossed = a;
+	}
+	if (tHit < 0.0) { return r; }
+	r.depth = tHit * dd;
+	let hitPos = pos + dir * tHit;
+	// The texel hit (a wall's just inside its cell; moving along the face's own normal changes nothing).
+	r.uv = relief_uv(axis, (hitPos - r.normal * 0.25) / resF);
+
+	// The sun kept off by the relief: from the hit towards the sun, cell by cell, until above the face.
+	let sun = frame.sunDirection.xyz;
+	if (r.depth > 0.0 && dot(sun, in.normal) > 0.0)
+	{
+		let sdir = sun * resF;
+		let spos = hitPos + r.normal * 0.01;
+		var scell = vec3i(floor(spos));
+		let sstep = vec3i(select(vec3i(-1), vec3i(1), sdir > vec3f(0.0)));
+		let sinv = select(vec3f(1e9), 1.0 / abs(sdir), abs(sdir) > vec3f(1e-6));
+		var sMax = select(spos - vec3f(scell), vec3f(scell + vec3i(1)) - spos, sdir > vec3f(0.0)) * sinv;
+		for (var i = 0; i < 24; i++)
+		{
+			var a = 0u;
+			if (sMax.y < sMax[a]) { a = 1u; }
+			if (sMax.z < sMax[a]) { a = 2u; }
+			let tNext = sMax[a];
+			sMax[a] += sinv[a];
+			scell[a] += sstep[a];
+			let at = spos + sdir * tNext;
+			if (sgn * (planeT - at[axis]) <= 0.0) { break; }
+			let nb = vec3i(floor(vec3f(scell) / resF));
+			if (any(nb != b))
+			{
+				b = nb;
+				info = relief_block(b);
+			}
+			if (relief_occupied(info, b, scell - b * wear.res, wear))
+			{
+				r.shade = 1.0;
+				break;
+			}
+		}
+	}
+	return r;
+}
 
 fn rotate_2d(v: vec2f, c: f32, s: f32) -> vec2f
 {
@@ -526,13 +771,14 @@ fn wave_swell(p: vec2f, dx: vec2f, dy: vec2f, t: f32, scale: f32) -> vec3f
 
 // Lean surface evaluation for unit-scale opaque/cutout geometry: blockSampler uses Nearest magnification (crisp
 // close-up pixel art) and Linear trilinear minification (smooth distance mips) in a single texture fetch.
-fn surface_opaque(in: VoxelOut, n: vec3f, dist: f32) -> Surface
+// `grad`: the texture coordinates' screen derivatives (x then y), taken from the face before any relief moved them.
+fn surface_opaque(in: VoxelOut, n: vec3f, dist: f32, grad: vec4f) -> Surface
 {
 	let material = materials[in.layer];
 	var out: Surface;
 	let waves = material.clear.z;
-	out.albedo = textureSample(blockTextures, blockSampler, in.uv, in.layer);
-	let detail = textureSample(materialTextures, blockSampler, in.uv, in.layer);
+	out.albedo = textureSampleGrad(blockTextures, blockSampler, in.uv, in.layer, grad.xy, grad.zw);
+	let detail = textureSampleGrad(materialTextures, blockSampler, in.uv, in.layer, grad.xy, grad.zw);
 	let detailRg = detail.rg;
 	out.roughness = detail.b;
 	out.emission = detail.a;
@@ -891,7 +1137,7 @@ fn shade_voxel_opaque(in: VoxelOut, s: Surface, dist: f32, viewDir: vec3f) -> Sc
 		// skims the geometric surface, preventing harsh noisy bright/dark texel contrast at dawn and dusk.
 		let horizonFade = smoothstep(0.0, 0.28, geomNl);
 		let sunN = normalize(mix(in.normal, n, mix(0.22, 1.0, horizonFade)));
-		let reach = sun_reach(in, sunN, dist) * smoothstep(0.0, 0.14, geomNl);
+		let reach = sun_reach(in, sunN, dist) * smoothstep(0.0, 0.14, geomNl) * (1.0 - s.shade);
 		if (any(reach > vec3f(0.0)))
 		{
 			let nl = max(dot(sunN, sun), 0.0);
@@ -922,8 +1168,36 @@ fn fs_voxel_opaque(in: VoxelOut) -> SceneSurface
 {
 	let dist = length(in.relative);
 	let viewDir = in.relative / max(dist, 1e-6);
-	let s = surface_opaque(in, in.normal, dist);
-	return shade_voxel_opaque(in, s, dist, viewDir);
+	let grad = vec4f(dpdx(in.uv), dpdy(in.uv));
+	var face = in;
+	var shade = 0.0;
+	// Relief close by, on faces the indirect light volume covers, of unrotated unit-scale meshes (the terrain).
+	let material = materials[in.layer];
+	if ((material.relief.x > 0.0 || material.relief.y > 0.0) && dist < relief_far && frame.indirectOffset.w > 0.5
+		&& relief_section(in.section))
+	{
+		let r = relief_march(in, material, 1.0 - smoothstep(relief_near, relief_far, dist));
+		if (!r.hit) { discard; }
+		face.uv = r.uv;
+		face.normal = r.normal;
+		// Darker down in its pits (they see less of the sky).
+		face.ambient = in.ambient * (1.0 - 0.06 * r.depth) * select(1.0, 0.8, dot(r.normal, in.normal) < 0.5);
+		shade = r.shade;
+	}
+	var s = surface_opaque(face, face.normal, dist, grad);
+	s.shade = shade;
+	return shade_voxel_opaque(face, s, dist, viewDir);
+}
+
+// Relief fades out between these distances (blocks).
+const relief_near = 20.0;
+const relief_far = 36.0;
+
+// Whether a section is drawn unrotated at unit scale (its voxels the world's).
+fn relief_section(section: u32) -> bool
+{
+	let m = sections[section].model;
+	return abs(m[0].x - 1.0) < 1e-4 && abs(m[1].y - 1.0) < 1e-4 && abs(m[2].z - 1.0) < 1e-4;
 }
 
 // Lean shading for scaled (distant LoD) terrain: skips point lights, skips GGX on matte terrain, uses a fast sky
@@ -1024,7 +1298,7 @@ fn fs_voxel_cutout(in: VoxelOut) -> SceneSurface
 {
 	let dist = length(in.relative);
 	let viewDir = in.relative / max(dist, 1e-6);
-	let s = surface_opaque(in, in.normal, dist);
+	let s = surface_opaque(in, in.normal, dist, vec4f(dpdx(in.uv), dpdy(in.uv)));
 	if (s.albedo.a < 0.5) { discard; }
 	return shade_voxel_opaque(in, s, dist, viewDir);
 }
