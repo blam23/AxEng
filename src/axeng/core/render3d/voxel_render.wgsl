@@ -124,6 +124,12 @@ struct ShadowCutoutOut
 	@location(1) @interpolate(flat) layer: u32,
 };
 
+// How many of a section's voxels a texture spans (1, or more for fine meshes).
+fn texture_span(section: Section) -> f32
+{
+	return f32(1u << ((section.flags >> 8u) & 15u));
+}
+
 // Lean vertex expansion for shadow passes: only computes world position (plus uv/layer when alpha-testing cutouts),
 // skipping quadLights, normals, AO, previousModel, and motion clip transforms.
 fn expand_shadow_cutout(vertex: u32, instance: u32) -> ShadowCutoutOut
@@ -165,6 +171,7 @@ fn expand_shadow_cutout(vertex: u32, instance: u32) -> ShadowCutoutOut
 		else if (axis == 0u) { uv = vec2f(local.z, -local.y); }
 		else { uv = vec2f(local.x, -local.y); }
 	}
+	uv /= texture_span(section);
 	var relative = (section.model * vec4f(local, 1.0)).xyz;
 	if (swayClass != 0u && frame.wind.w > 0.5 && (section.flags & 2u) == 0u)
 	{
@@ -375,6 +382,7 @@ fn expand(vertex: u32, instance: u32) -> VoxelOut
 	{
 		uv = vec2f(local.x, -local.y);
 	}
+	uv /= texture_span(section);
 
 	var light = vec4f(0.0, 0.0, 0.0, 1.0);
 	if ((section.flags & 1u) != 0u)

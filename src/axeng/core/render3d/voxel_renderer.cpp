@@ -676,6 +676,14 @@ namespace ax
 		m_draws.push_back({ id, localToWorld, boundsMin, boundsMax, motionKey, false, DrawFade{}, true });
 	}
 
+	void VoxelRenderer::draw_fine(VoxelMeshId id, const glm::dmat4& localToWorld, int textureShift, const glm::vec3& boundsMin,
+		const glm::vec3& boundsMax)
+	{
+		if (id == invalid_voxel_mesh) return;
+		m_draws.push_back({ id, localToWorld, boundsMin, boundsMax, 0, false, DrawFade{}, false,
+			static_cast<std::uint8_t>(std::clamp(textureShift, 0, 15)) });
+	}
+
 	ShadowChanges VoxelRenderer::shadow_changes(const SceneFrame& frame) const
 	{
 		const auto found{ m_views.find(frame.view) };
@@ -1095,7 +1103,8 @@ namespace ax
 				dst.quadOffset = static_cast<std::uint32_t>(mesh.offset);
 				dst.opaque = mesh.opaque;
 				dst.translucent = mesh.translucent;
-				dst.flags = (mesh.lit ? 1u : 0u) | (draw.sway ? 0u : 2u) | (draw.moving ? 4u : 0u);
+				dst.flags = (mesh.lit ? 1u : 0u) | (draw.sway ? 0u : 2u) | (draw.moving ? 4u : 0u)
+					| static_cast<std::uint32_t>(draw.textureShift) << 8;
 				std::memcpy(dst.faceStart, mesh.faceStart.data(), sizeof(dst.faceStart));
 				{
 					// The fade rectangles, camera-relative: x and z are the only ones that matter.

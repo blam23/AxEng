@@ -107,6 +107,10 @@ namespace ax
 		// kept shadow maps of what holds still (ShadowCasters), so it does not lag or leave a trail.
 		void draw_moving(VoxelMeshId, const glm::dmat4& localToWorld, const glm::vec3& boundsMin = glm::vec3{ 0.0f },
 			const glm::vec3& boundsMax = glm::vec3{ static_cast<float>(voxel::chunk_size) }, std::uint64_t motionKey = 0);
+		// A mesh of voxels finer than the textures' (fine detail, drawn scaled down): each texture spans 2^textureShift of its
+		// voxels along each axis (0..15), so with 16-texel textures and a shift of 4 every voxel is one texel. Drawn like
+		// draw() without sway. Put the mesh's origin on a multiple of the span for its textures to line up with the world's.
+		void draw_fine(VoxelMeshId, const glm::dmat4& localToWorld, int textureShift, const glm::vec3& boundsMin, const glm::vec3& boundsMax);
 
 		// Block textures: `layers` images of width x height RGBA8 (sRGB) pixels, packed one after another, and optionally
 		// as many material images (linear RGBA8: red and green the tangent-space normal's x and y, 128 flat; blue the
@@ -185,6 +189,7 @@ namespace ax
 			bool sway;
 			DrawFade fade;
 			bool moving{ false };
+			std::uint8_t textureShift{ 0 };
 		};
 		// A section drawn on the CPU path: its index (the instance) and quad counts.
 		struct Visible
