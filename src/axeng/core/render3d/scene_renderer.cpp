@@ -896,7 +896,8 @@ namespace ax
 	}
 
 	std::array<glm::mat4, SceneRenderer::shadow_cascades> SceneRenderer::cascade_matrices(const Camera3D& camera, float aspect,
-		const glm::vec3& sun, std::uint32_t resolution, glm::vec4& splits, glm::vec4& texels) const
+		const glm::vec3& sun, std::uint32_t resolution, glm::vec4& splits, glm::vec4& texels,
+		std::array<glm::dvec4, shadow_cascades>* boxes) const
 	{
 		constexpr double shadow_anchor_spacing{ 32.0 };
 		// Each cascade covers a slice of the view out to its split; a sphere round the slice is fitted with an
@@ -932,6 +933,7 @@ namespace ax
 			const glm::dvec3 lr{ lightRight }, lu{ lightUp }, ld{ -sun };
 			const auto snapped{ anchor + lr * snap(glm::dot(offset, lr)) + lu * snap(glm::dot(offset, lu)) + ld * snap(glm::dot(offset, ld)) };
 			const glm::vec3 centre{ snapped - camera.position };
+			if (boxes) (*boxes)[index] = { snapped, radius };
 			// Casters up to 300 blocks towards the sun from the slice still shadow it.
 			const float depthReach{ radius + 300.0f };
 			const auto view{ glm::lookAt(centre + sun * depthReach, centre, lightUp) };
@@ -1273,7 +1275,9 @@ namespace ax
 			if (s.y < 0.04f) { s.y = 0.04f; s = glm::normalize(s); }
 			return s;
 		} };
-		const auto cascades{ cascade_matrices(camera, aspect, lift_sun(m_shadowSunTo), view.shadowResolution, splits, texels) };
+		std::array<glm::dvec4, shadow_cascades> cascadeBoxes{};
+		const auto shadowSun{ lift_sun(m_shadowSunTo) };
+		const auto cascades{ cascade_matrices(camera, aspect, shadowSun, view.shadowResolution, splits, texels, &cascadeBoxes) };
 		const auto olderCascades{ cascade_matrices(camera, aspect, lift_sun(m_shadowSunFrom), view.shadowResolution, splits, texels) };
 		texels.w = m_shadowBlend;
 		splits.w = shadows ? env.shadowStrength * horizonFade : 0.0f;
@@ -1435,9 +1439,22 @@ namespace ax
 			frameData.cloudWeather = { glm::vec2{ m_cloudWeatherOrigin - cameraInClouds },
 				static_cast<float>(1.0 / (m_cloudWeatherCell * CloudWeatherMap::texels)), 1.0f };
 		}
+		// A cascade whose box in the world has not changed since its kept map was drawn keeps that map: its matrix is the
+		// one it was drawn with, moved to where the camera is now (the matrices are camera-relative, so they change with
+		// every move of the camera, though the ground they cover does not).
+		std::array<bool, shadow_cascades> keptBox{};
+		std::array<glm::mat4, shadow_cascades> inUse{ cascades };
 		for (std::uint32_t index{}; index < shadow_cascades; ++index)
 		{
-			frameData.shadowMatrices[index] = cascades[index];
+			keptBox[index] = shadows && view.shadowDrawn[index] && view.drawnShadowBoxes[index] == cascadeBoxes[index]
+				&& view.drawnShadowSun[index] == shadowSun;
+			if (keptBox[index])
+				inUse[index] = view.drawnShadowMatrices[index]
+					* glm::translate(glm::mat4{ 1.0f }, glm::vec3{ camera.position - view.drawnShadowCamera[index] });
+		}
+		for (std::uint32_t index{}; index < shadow_cascades; ++index)
+		{
+			frameData.shadowMatrices[index] = inUse[index];
 			// The kept maps' matrices are relative to where the camera was when they were drawn: moved to now's.
 			frameData.shadowMatrices[shadow_cascades + index] = olderInPlace
 				? view.olderShadowMatrices[index] * glm::translate(glm::mat4{ 1.0f }, glm::vec3{ camera.position - view.olderShadowCamera })
@@ -1512,24 +1529,35 @@ namespace ax
 				shadow_pass(view.shadowLayers[slot], true, slot, ShadowCasters::All);
 				continue;
 			}
-			// A newer cascade that has not changed keeps its still map, apart from now and then. The older direction's are
-			// kept in place while they are being blended (in the main view), else drawn each frame.
+			// A newer cascade whose box holds and has no still change inside it keeps its still map, apart from now and then.
+			// The older direction's are kept in place while they are being blended (in the main view), else drawn each frame.
+			// (A still change outside a cascade's box cannot be in its map: chunks streaming in far off leave it be.)
+			bool stillChangedHere{ false };
+			if (changes.stillChanged)
+				for (const auto* layer : m_layers)
+					stillChangedHere = stillChangedHere || layer->still_changed_in(frame, frameData.shadowMatrices[slot]);
 			bool redrawStill{ true };
 			if (slot < shadow_cascades)
 			{
 				static constexpr std::array<std::uint32_t, shadow_cascades> periods{ 1, 4, 8 };
-				const bool unchanged{ !changes.stillChanged && view.shadowDrawn[slot]
-					&& view.drawnShadowMatrices[slot] == frameData.shadowMatrices[slot] };
+				const bool unchanged{ keptBox[slot] && !stillChangedHere };
 				redrawStill = !(unchanged && ++view.shadowAge[slot] < periods[slot]);
 				if (redrawStill)
 				{
-					view.shadowDrawn[slot] = true;
-					view.drawnShadowMatrices[slot] = frameData.shadowMatrices[slot];
 					view.shadowAge[slot] = 0;
+					// Redrawn in a box that holds, it keeps the matrix it had (moved to here); else the new box's.
+					if (!keptBox[slot])
+					{
+						view.shadowDrawn[slot] = true;
+						view.drawnShadowMatrices[slot] = cascades[slot];
+						view.drawnShadowCamera[slot] = camera.position;
+						view.drawnShadowBoxes[slot] = cascadeBoxes[slot];
+						view.drawnShadowSun[slot] = shadowSun;
+					}
 				}
 			}
 			else
-				redrawStill = !olderInPlace || changes.stillChanged;
+				redrawStill = !olderInPlace || stillChangedHere;
 			// Nothing to do when the map in use is still the kept one.
 			if (!redrawStill && !changes.moving && !view.movingDrawn[slot]) continue;
 			if (redrawStill)
@@ -1643,7 +1671,8 @@ namespace ax
 			else if (!blending)
 				view.olderShadowsValid = false;
 		}
-		view.lastShadowMatrices = cascades;
+		// (The maps drawn: the kept ones' matrices, moved to here.)
+		view.lastShadowMatrices = inUse;
 		view.lastShadowCamera = camera.position;
 		view.lastShadowsValid = shadows;
 

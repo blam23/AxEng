@@ -290,6 +290,12 @@ namespace ax
 		{
 			return shadow_changes(frame).stillChanged;
 		}
+		// The same for a shadow cascade: whether the change may lie within the box a camera-relative view-projection sees
+		// (its clip volume). A cascade it misses keeps its kept map. By default, any change might.
+		virtual bool still_changed_in(const SceneFrame& frame, const glm::mat4& /*viewProjection*/) const
+		{
+			return shadow_changes(frame).stillChanged;
+		}
 		// In each cascade's tint pass (SceneRenderer::shadow_tint_format, no depth, SceneRenderer::shadow_tint_blend(),
 		// ShadowCasters::All), when a layer's shadow_changes() says `tinted`: what colours the sun's light through it
 		// (coloured glass). The fragment returns the light let through (rgb, multiplied into the map's) and its depth in
@@ -478,9 +484,14 @@ namespace ax
 			// Where the camera was for each set of matrices (they are relative to it).
 			glm::dvec3 lastShadowCamera{}, olderShadowCamera{};
 			std::uint64_t shadowStepSeen{};
-			// What each cascade's map was last drawn with, and how many frames ago: a farther cascade whose matrix has not
-			// changed (the camera has not moved a texel, the sun has not stepped) is only redrawn every few frames.
+			// What each cascade's kept map was last drawn with (its matrix, relative to where the camera then was, and its box
+			// in the world), and how many frames ago: while its box holds (the camera has not moved a snapping step, the sun
+			// has not stepped) and nothing still changed inside it, the map is kept, its matrix moved to the camera's place,
+			// and redrawn only every few frames.
 			std::array<glm::mat4, shadow_cascades> drawnShadowMatrices{};
+			std::array<glm::dvec3, shadow_cascades> drawnShadowCamera{};
+			std::array<glm::dvec4, shadow_cascades> drawnShadowBoxes{};
+			std::array<glm::vec3, shadow_cascades> drawnShadowSun{};
 			std::array<std::uint32_t, shadow_cascades> shadowAge{};
 			std::array<bool, shadow_cascades> shadowDrawn{};
 			gpu::TrackedBuffer tonemapBuffer{}, taaBuffer{};
@@ -614,8 +625,10 @@ namespace ax
 		wgpu::TextureView m_precipCoverView{};
 		glm::ivec2 m_precipCoverOrigin{};
 		bool m_precipCoverActive{ false };
+		// `boxes`, when given, gets each cascade's box in the world: its snapped centre and radius (equal boxes cover the
+		// same ground, wherever the camera is within them).
 		std::array<glm::mat4, shadow_cascades> cascade_matrices(const Camera3D&, float aspect, const glm::vec3& sun, std::uint32_t resolution,
-			glm::vec4& splits, glm::vec4& texels) const;
+			glm::vec4& splits, glm::vec4& texels, std::array<glm::dvec4, shadow_cascades>* boxes = nullptr) const;
 
 		// The screen effect: the frame is tone mapped into `m_effectImage` (as large as the target), which the effect's
 		// pipeline (one per target format and sample count) draws into the target.

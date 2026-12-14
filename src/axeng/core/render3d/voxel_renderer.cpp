@@ -708,6 +708,29 @@ namespace ax
 		return false;
 	}
 
+	bool VoxelRenderer::still_changed_in(const SceneFrame& frame, const glm::mat4& viewProjection) const
+	{
+		// Each change's sphere against the clip volume ([-1, 1] across, [0, 1] deep). The sphere's reach along each clip
+		// axis is its radius times that row's length, exact for the orthographic cascades; anything else is assumed hit.
+		if (viewProjection[0][3] != 0.0f || viewProjection[1][3] != 0.0f || viewProjection[2][3] != 0.0f || viewProjection[3][3] != 1.0f)
+			return !m_stillChanges.empty();
+		const glm::vec3 rows[3]{
+			{ viewProjection[0][0], viewProjection[1][0], viewProjection[2][0] },
+			{ viewProjection[0][1], viewProjection[1][1], viewProjection[2][1] },
+			{ viewProjection[0][2], viewProjection[1][2], viewProjection[2][2] } };
+		const glm::vec3 scale{ glm::length(rows[0]), glm::length(rows[1]), glm::length(rows[2]) };
+		for (const auto& change : m_stillChanges)
+		{
+			const glm::vec3 relative{ glm::dvec3{ change } - frame.camera.position };
+			const auto clip{ viewProjection * glm::vec4{ relative, 1.0f } };
+			const auto reach{ scale * static_cast<float>(change.w) };
+			if (clip.x - reach.x <= 1.0f && clip.x + reach.x >= -1.0f && clip.y - reach.y <= 1.0f && clip.y + reach.y >= -1.0f
+				&& clip.z - reach.z <= 1.0f && clip.z + reach.z >= 0.0f)
+				return true;
+		}
+		return false;
+	}
+
 	bool VoxelRenderer::pane_mesh(const Mesh& mesh) const noexcept
 	{
 		for (const auto layer : mesh.translucentLayers)

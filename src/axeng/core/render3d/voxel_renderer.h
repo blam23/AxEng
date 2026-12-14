@@ -132,6 +132,7 @@ namespace ax
 		void draw_shadow_tint(wgpu::RenderPassEncoder&, const SceneFrame&, const ShadowCascade&) override;
 		bool moving_casters_near(const SceneFrame&, const glm::vec3& centre, float radius) const override;
 		bool still_changed_near(const SceneFrame&, const glm::vec3& centre, float radius) const override;
+		bool still_changed_in(const SceneFrame&, const glm::mat4& viewProjection) const override;
 		void draw_opaque(wgpu::RenderPassEncoder&, const SceneFrame&) override;
 		void draw_translucent(wgpu::RenderPassEncoder&, const SceneFrame&) override;
 		void end_frame() override;
