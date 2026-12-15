@@ -501,13 +501,13 @@ struct ReliefWear
 	average: f32,	// the texture's average luminance
 };
 
-// Solid in the indirect light volume (`cell` in the volume's voxels): outside it, or not yet known, counts as solid, so
-// nothing is cut away by mistake. See-through voxels (glass, water, leaves) count as solid too: their faces against
-// solid blocks are not drawn, so nothing would show through.
+// Opaque solid in the indirect light volume (`cell` in the volume's voxels): outside it, or not yet known, counts as
+// solid so nothing is cut away by mistake. See-through voxels (water, glass, leaves; alpha <= 0.75) count as open,
+// matching the voxel mesher so underwater and behind-glass faces receive full relief.
 fn relief_solid(cell: vec3i) -> bool
 {
 	if (any(cell < vec3i(0)) || any(cell >= indirect_size)) { return true; }
-	return textureLoad(indirectVoxels, indirect_wrap(frame.indirectOrigin.xyz + cell), 0).a > 0.25;
+	return textureLoad(indirectVoxels, indirect_wrap(frame.indirectOrigin.xyz + cell), 0).a > 0.75;
 }
 
 fn relief_block(b: vec3i) -> ReliefBlock
@@ -1309,6 +1309,80 @@ fn shade_voxel_opaque(in: VoxelOut, quadNormal: vec3f, s: Surface, dist: f32, vi
 	return out;
 }
 
+// Smooth continuous wear value (0..1) matching relief_face_height's broad + mid octaves (without the 1-texel fine
+// hash, which would shimmer in the distance).
+fn relief_wear_smooth(wu: f32, wv: f32, plane: i32) -> f32
+{
+	let p1 = vec2f(wu, wv) / 6.0;
+	let i1 = vec2i(floor(p1));
+	let f1 = fract(p1);
+	let s1 = f1 * f1 * (3.0 - 2.0 * f1);
+	let b1 = mix(
+		mix(lattice_hash(vec3i(i1.x, i1.y, plane)), lattice_hash(vec3i(i1.x + 1, i1.y, plane)), s1.x),
+		mix(lattice_hash(vec3i(i1.x, i1.y + 1, plane)), lattice_hash(vec3i(i1.x + 1, i1.y + 1, plane)), s1.x), s1.y);
+	let p2 = vec2f(wu + 1013.0, wv - 2087.0) / 2.5;
+	let i2 = vec2i(floor(p2));
+	let f2 = fract(p2);
+	let s2 = f2 * f2 * (3.0 - 2.0 * f2);
+	let b2 = mix(
+		mix(lattice_hash(vec3i(i2.x, i2.y, plane)), lattice_hash(vec3i(i2.x + 1, i2.y, plane)), s2.x),
+		mix(lattice_hash(vec3i(i2.x, i2.y + 1, plane)), lattice_hash(vec3i(i2.x + 1, i2.y + 1, plane)), s2.x), s2.y);
+	return max(0.0, (b1 * 0.65 + b2 * 0.35) * 1.8 - 0.8);
+}
+
+// Cheap procedural approximation of relief beyond relief_near: uses the same world-space wear pattern as
+// relief_face_height to tilt the normal and darken worn patches, fading out smoothly with distance so the LoD
+// transition is invisible and distant surfaces do not shimmer.
+struct DistantRelief
+{
+	normal: vec3f,
+	ambient: f32,
+	shade: f32,
+};
+
+fn relief_distant(in: VoxelOut, material: Material, weight: f32, dist: f32) -> DistantRelief
+{
+	var out: DistantRelief;
+	out.normal = in.normal;
+	out.ambient = 1.0;
+	out.shade = 0.0;
+	let distFade = (1.0 - smoothstep(56.0, 125.0, dist)) * weight;
+	if (distFade <= 0.001 || material.relief.x <= 0.0) { return out; }
+
+	let res = i32(textureDimensions(blockTextures).x);
+	let resF = f32(res);
+	let axis = in.faceId / 2u;
+	let u = (axis + 1u) % 3u;
+	let v = (axis + 2u) % 3u;
+	let local = in.relative + frame.indirectOffset.xyz;
+	let plane = (frame.indirectOrigin[axis] + i32(round(local[axis]))) * 8 + i32(in.faceId);
+	let wu = f32(frame.indirectOrigin[u] * res) + local[u] * resF;
+	let wv = f32(frame.indirectOrigin[v] * res) + local[v] * resF;
+
+	// Match relief_face_height's exact pit threshold (worn * (relief + 1) >= 1) so pits keep the same footprint and
+	// crisp dark self-shadowing across the LoD transition.
+	let thresh = 1.0 / (material.relief.x + 1.0);
+	let w0 = relief_wear_smooth(wu, wv, plane);
+	let wu1 = relief_wear_smooth(wu + 1.0, wv, plane);
+	let wv1 = relief_wear_smooth(wu, wv + 1.0, plane);
+	let p0 = smoothstep(thresh - 0.07, thresh + 0.11, w0);
+	let pu1 = smoothstep(thresh - 0.07, thresh + 0.11, wu1);
+	let pv1 = smoothstep(thresh - 0.07, thresh + 0.11, wv1);
+	let du = pu1 - p0;
+	let dv = pv1 - p0;
+
+	var axisU = vec3f(0.0);
+	axisU[u] = 1.0;
+	var axisV = vec3f(0.0);
+	axisV[v] = 1.0;
+	out.normal = normalize(in.normal + (axisU * du + axisV * dv) * (1.25 * distFade));
+	let rim = clamp(length(vec2f(du, dv)) * 1.5, 0.0, 1.0);
+	let depthScale = clamp(material.relief.x * 0.5, 0.75, 1.25);
+	out.ambient = mix(1.0, (1.0 - 0.16 * p0 * depthScale) * (1.0 - 0.20 * rim), distFade);
+	out.shade = clamp((p0 * 0.82 + rim * 0.35) * distFade, 0.0, 0.92);
+	return out;
+}
+
 // Depth-only relief pre-pass (used with ColorWriteMask::None): discards pixels carved away by open beveled edges so
 // the following fs_voxel_opaque pass can run with Equal-Z, no discard, and full hardware early-Z rejection.
 @fragment
@@ -1337,15 +1411,32 @@ fn fs_voxel_opaque(in: VoxelOut) -> SceneSurface
 	var shade = 0.0;
 	// Relief close by, on faces the indirect light volume covers, of unrotated unit-scale meshes (the terrain).
 	let material = materials[in.layer];
-	if ((material.relief.x > 0.0 || material.relief.y > 0.0) && dist < relief_far && frame.indirectOffset.w > 0.5
-		&& relief_section(in.section))
+	let hasRelief = (material.relief.x > 0.0 || material.relief.y > 0.0) && frame.indirectOffset.w > 0.5
+		&& relief_section(in.section);
+	if (hasRelief && dist < 125.0)
 	{
-		let r = relief_march(in, material, 1.0 - smoothstep(relief_near, relief_far, dist));
-		face.uv = r.uv;
-		face.normal = r.normal;
-		// Darker down in its pits (they see less of the sky).
-		face.ambient = in.ambient * (1.0 - 0.06 * r.depth) * select(1.0, 0.8, dot(r.normal, in.normal) < 0.5);
-		shade = r.shade;
+		let fade = 1.0 - smoothstep(relief_near, relief_far, dist);
+		// Fade the 3D relief shading out smoothly before round(relief * fade) drops from 1 to 0, handing off to the
+		// continuous distant approximation with no visible ring.
+		let cutoff = 0.5 / max(max(material.relief.x, material.relief.y), 1.0);
+		let nearWeight = smoothstep(cutoff, min(cutoff + 0.35, 1.0), fade);
+		if (dist < relief_far && nearWeight > 0.0)
+		{
+			let r = relief_march(in, material, fade);
+			face.uv = r.uv;
+			face.normal = normalize(mix(in.normal, r.normal, nearWeight));
+			let reliefAmb = (1.0 - 0.06 * r.depth) * select(1.0, 0.8, dot(r.normal, in.normal) < 0.5);
+			face.ambient = in.ambient * mix(1.0, reliefAmb, nearWeight);
+			shade = r.shade * nearWeight;
+		}
+		let farWeight = 1.0 - nearWeight;
+		if (farWeight > 0.001 && material.relief.x > 0.0)
+		{
+			let d = relief_distant(in, material, farWeight, dist);
+			face.normal = normalize(mix(face.normal, d.normal, farWeight));
+			face.ambient *= d.ambient;
+			shade = max(shade, d.shade);
+		}
 	}
 	var s = surface_opaque(face, face.normal, dist, grad);
 	s.shade = shade;
