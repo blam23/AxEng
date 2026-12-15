@@ -41,10 +41,14 @@ fn vs_precip(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instan
 	let corner = quadPos[vertex % 6u];
 	out.uv = corner;
 
-	// Split instances between a dense near volume (32^3) and a wider far volume (64^3).
-	// Both sizes divide 1024 (and so the 65536 wrap) evenly so wrapping with frame.wrapped.xyz is completely seamless.
-	let isFar = (instance & 3u) == 0u;
-	let boxSize = select(32.0, 64.0, isFar);
+	// Split instances between a dense near volume (32^3), a wider far volume (64^3) and a distant one (128^3) whose
+	// larger streaks and flakes thicken the weather into the distance. Every size divides 1024 (and so the 65536 wrap)
+	// evenly so wrapping with frame.wrapped.xyz is completely seamless.
+	let tier = instance & 7u;
+	let isDistant = tier == 0u;
+	let isFar = tier <= 3u;
+	let boxSize = select(select(32.0, 64.0, isFar), 128.0, isDistant);
+	let tierScale = select(select(1.0, 1.35, isFar), 2.2, isDistant);
 
 	let h0 = rand01(instance * 3u + 11u);
 	let h1 = rand01(instance * 3u + 29u);
@@ -56,7 +60,10 @@ fn vs_precip(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instan
 	let t = frame.time.x;
 	let wind = frame.wind.xy;
 
-	// Fall speed and wind drift (chosen so 3600s wraps cleanly on 32 and 64 block boxes).
+	// Fall speed and wind drift (chosen so 3600s wraps cleanly on every box; fixed, as a speed that changed with the
+	// weather would move every drop by its change times the time). Storms (the heaviest precipitation) draw the rain
+	// longer and thicker.
+	let heavy = smoothstep(0.75, 1.0, intensity);
 	let fallSpeed = select(24.0, 3.2, isSnow > 0.5);
 	let windScale = select(3.5, 2.0, isSnow > 0.5);
 	var drift = vec3f(wind.x * windScale * t, -fallSpeed * t, wind.y * windScale * t);
@@ -74,11 +81,16 @@ fn vs_precip(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instan
 	let dist = length(rel);
 
 	// Fade near camera (and when sheltered under cover via innerRadius) and near the outer box edge.
-	let nearFade = smoothstep(innerRadius, innerRadius + 2.5, dist);
-	let farFade = 1.0 - smoothstep(boxSize * 0.34, boxSize * 0.49, dist);
+	let nearStart = select(innerRadius, max(innerRadius, 14.0), isDistant);
+	let nearFade = smoothstep(nearStart, nearStart + 2.5, dist);
+	let farFade = 1.0 - smoothstep(boxSize * 0.4, boxSize * 0.49, dist);
 	// Also keep precipitation below the cloud base.
 	let cloudFade = 1.0 - smoothstep(frame.cloudParams.z - 8.0, frame.cloudParams.z + 8.0, rel.y);
-	let fade = nearFade * farFade * cloudFade * intensity;
+	// Nothing falls under a roof (or a glass one, which the sky's light passes).
+	let open = precipitation_open(rel).x;
+	var fade = nearFade * farFade * cloudFade * open * min(intensity * 1.4, 1.0);
+	// Only under cloud: none falls from a clear gap in the deck.
+	if (fade > 0.005) { fade *= cloud_overhead(rel.xz); }
 
 	if (fade <= 0.005)
 	{
@@ -99,7 +111,7 @@ fn vs_precip(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instan
 		let worldUp = vec3f(0.0, 1.0, 0.0);
 		right = normalize(cross(worldUp, viewDir));
 		up = cross(viewDir, right);
-		let size = mix(0.045, 0.085, h2) * select(1.0, 1.35, isFar);
+		let size = mix(0.06, 0.11, h2) * tierScale;
 		halfWidth = size;
 		halfHeight = size;
 	}
@@ -111,8 +123,8 @@ fn vs_precip(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instan
 		let side = cross(viewDir, up);
 		let sideLen = length(side);
 		right = select(vec3f(1.0, 0.0, 0.0), side / sideLen, sideLen > 1e-4);
-		halfWidth = select(0.014, 0.024, isFar);
-		halfHeight = mix(0.38, 0.68, h2) * select(1.0, 1.35, isFar);
+		halfWidth = 0.019 * tierScale * (1.0 + heavy * 0.3);
+		halfHeight = mix(0.42, 0.75, h2) * tierScale * (1.0 + heavy * 0.5);
 	}
 
 	let worldVert = rel + right * (corner.x * halfWidth) + up * (corner.y * halfHeight);
@@ -122,7 +134,7 @@ fn vs_precip(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instan
 	let skyLight = frame.ambient.rgb * 1.4 + frame.skyHorizon.rgb * 0.35 + frame.sunColour.rgb * 0.18;
 	let flash = vec3f(0.65, 0.78, 1.0) * lightning * 1.8;
 	let baseRgb = select(vec3f(0.75, 0.82, 0.92), vec3f(0.95, 0.97, 1.0), isSnow > 0.5);
-	let alpha = select(0.32, 0.72, isSnow > 0.5) * fade * select(1.0, 0.65, isFar);
+	let alpha = select(0.45 + heavy * 0.15, 0.85, isSnow > 0.5) * fade * select(select(1.0, 0.8, isFar), 0.6, isDistant);
 	out.colour = vec4f(baseRgb * (skyLight + flash), alpha);
 	return out;
 }

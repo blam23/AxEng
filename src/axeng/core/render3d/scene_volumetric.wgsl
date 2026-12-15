@@ -32,7 +32,12 @@ fn phase(cosine: f32, g: f32) -> f32
 @fragment
 fn fs_volume(in: VolumeOut) -> @location(0) vec4f
 {
-	if (frame.fog.w <= 0.0 || frame.fog.x <= 0.0) { return vec4f(0.0); }
+	// The air takes the sky's light only as far as the sky reaches it (SceneEnvironment::fogLight): deep in a cave none of
+	// it is lit. The shadow map cannot say so itself: a low sun's ray from underground meets the surface far beyond the
+	// casters it holds, so cave air would read as sunlit and glow round the sun at sunrise and sunset. Squared, so the dim
+	// floor of light a cave's fog keeps (to stay off black) lets no sunlight in, while a cave's mouth still glows.
+	let airLight = frame.starParams.w * frame.starParams.w;
+	if (frame.fog.w <= 0.0 || frame.fog.x <= 0.0 || airLight <= 0.001) { return vec4f(0.0); }
 	let depthDims = textureDimensions(sceneDepth);
 	let uv = vec2f(in.ndc.x * 0.5 + 0.5, 0.5 - in.ndc.y * 0.5);
 	// Drawn smaller than the scene: the depth of the scene pixel at this pixel's top left.
@@ -190,5 +195,5 @@ fn fs_volume(in: VolumeOut) -> @location(0) vec4f
 		}
 	}
 
-	return vec4f(shafts, 0.0);
+	return vec4f(shafts * airLight, 0.0);
 }

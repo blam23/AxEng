@@ -109,8 +109,9 @@ namespace
 		glm::vec4 indirectOffset;
 		glm::ivec4 indirectOrigin;
 		glm::vec4 cloudWeather;
+		glm::vec4 precipitationCover;
 	};
-	static_assert(sizeof(FrameGpu) == 10 * 64 + 31 * 16);
+	static_assert(sizeof(FrameGpu) == 10 * 64 + 32 * 16);
 
 	// struct PointLight in scene_common.wgsl.
 	struct PointLightGpu
@@ -209,6 +210,8 @@ namespace
 	// The smallest bloom level's shorter side, and the most levels.
 	constexpr std::uint32_t s_bloom_smallest{ 8 };
 	constexpr std::uint32_t s_bloom_levels{ 6 };
+	// Rain streaks and snowflakes drawn round the camera at full precipitation (scene_weather.wgsl).
+	constexpr std::uint32_t s_precipitation_particles{ 32768 };
 	// The share of this frame blended into a still pixel's history.
 	constexpr float s_taa_blend{ 0.05f };
 
@@ -443,7 +446,7 @@ namespace ax
 		{
 			// Lighting is read where surfaces are shaded, and by compute passes lighting the world.
 			constexpr auto lit{ wgpu::ShaderStage::Fragment | wgpu::ShaderStage::Compute };
-			std::array<wgpu::BindGroupLayoutEntry, 13> entries{};
+			std::array<wgpu::BindGroupLayoutEntry, 14> entries{};
 			entries[0] = buffer_entry(0, wgpu::ShaderStage::Vertex | wgpu::ShaderStage::Fragment | wgpu::ShaderStage::Compute,
 				wgpu::BufferBindingType::Uniform);
 			entries[0].buffer.minBindingSize = sizeof(FrameGpu);
@@ -471,6 +474,7 @@ namespace ax
 			constexpr auto anywhere{ wgpu::ShaderStage::Vertex | wgpu::ShaderStage::Fragment | wgpu::ShaderStage::Compute };
 			entries[11] = texture_entry(11, anywhere);
 			entries[12] = sampler_entry(12, anywhere);
+			entries[13] = texture_entry(13, anywhere, wgpu::TextureSampleType::UnfilterableFloat);
 			m_frameLayout = create_layout(device, "SceneFrame", entries);
 			const std::array shadowEntries{ entries[0], entries[11], entries[12] };
 			m_shadowFrameLayout = create_layout(device, "SceneShadowFrame", shadowEntries);
@@ -491,6 +495,9 @@ namespace ax
 			m_cloudWeather = create_target(device, "SceneCloudWeather", CloudWeatherMap::texels, CloudWeatherMap::texels,
 				wgpu::TextureFormat::RGBA16Float, wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::CopyDst);
 			m_cloudWeatherView = m_cloudWeather.CreateView();
+			m_precipCover = create_target(device, "ScenePrecipitationCover", PrecipitationCover::texels, PrecipitationCover::texels,
+				wgpu::TextureFormat::R32Float, wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::CopyDst);
+			m_precipCoverView = m_precipCover.CreateView();
 		}
 		const bool indirectReady{ m_indirect.init(device, queue, m_shadowFrameLayout, common_shader_source()) };
 		{
@@ -708,7 +715,7 @@ namespace ax
 		}
 		return indirectReady && m_frameLayout != nullptr && m_skyPipeline != nullptr && m_cloudPipeline != nullptr
 			&& m_precipPipeline != nullptr && m_lightningPipeline != nullptr && m_tonemapShader != nullptr
-			&& create_view(m_main, shadow_resolution, "Scene");
+			&& create_view(m_main, shadow_resolution, "Scene", true);
 	}
 
 	void SceneRenderer::set_cloud_weather(const CloudWeatherMap& map)
@@ -730,13 +737,28 @@ namespace ax
 		m_queue.WriteTexture(&destination, halves.data(), halves.size() * sizeof(std::uint64_t), &layout, &size);
 	}
 
+	void SceneRenderer::set_precipitation_cover(const PrecipitationCover& cover)
+	{
+		constexpr std::size_t count{ std::size_t{ PrecipitationCover::texels } * PrecipitationCover::texels };
+		m_precipCoverActive = ready() && cover.tops.size() == count;
+		if (!m_precipCoverActive) return;
+		m_precipCoverOrigin = cover.origin;
+		wgpu::TexelCopyTextureInfo destination{};
+		destination.texture = m_precipCover;
+		wgpu::TexelCopyBufferLayout layout{};
+		layout.bytesPerRow = PrecipitationCover::texels * sizeof(float);
+		layout.rowsPerImage = PrecipitationCover::texels;
+		const wgpu::Extent3D size{ PrecipitationCover::texels, PrecipitationCover::texels, 1 };
+		m_queue.WriteTexture(&destination, cover.tops.data(), cover.tops.size() * sizeof(float), &layout, &size);
+	}
+
 	void SceneRenderer::shutdown()
 	{
 		m_indirect.shutdown();
 		*this = {};
 	}
 
-	bool SceneRenderer::create_view(ViewTargets& view, std::uint32_t shadowResolution, const char* label)
+	bool SceneRenderer::create_view(ViewTargets& view, std::uint32_t shadowResolution, const char* label, bool withPointShadows)
 	{
 		view = {};
 		const auto buffer{ [&](std::uint64_t size, wgpu::BufferUsage usage)
@@ -811,29 +833,34 @@ namespace ax
 			view.shadowTintLayers.push_back(view.shadowTint.CreateView(&layerView));
 		}
 
-		// Shadowed point lights' cubes, and the kept maps of their still casters.
+		// Shadowed point lights' cubes, and the kept maps of their still casters (insets skip point shadows, so a
+		// single dummy cube satisfies the shared bind group layout).
+		const std::uint32_t pointLayers{ withPointShadows ? point_shadow_layers : 6u };
 		wgpu::TextureDescriptor pointDesc{};
 		pointDesc.label = "ScenePointShadows";
-		pointDesc.size = { point_shadow_resolution, point_shadow_resolution, point_shadow_layers };
+		pointDesc.size = { point_shadow_resolution, point_shadow_resolution, pointLayers };
 		pointDesc.format = shadow_format;
 		pointDesc.usage = wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::CopyDst;
 		view.pointShadowMap = gpu::create_texture(m_device, pointDesc, "Scene3D");
-		pointDesc.usage = wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::CopySrc;
-		view.pointStillMap = gpu::create_texture(m_device, pointDesc, "Scene3D");
 		view.pointShadowView = view.pointShadowMap.CreateView(&arrayView);
 		view.pointShadowLayers.clear();
 		view.pointStillLayers.clear();
-		for (std::uint32_t layer{}; layer < point_shadow_layers; ++layer)
+		if (withPointShadows)
 		{
-			wgpu::TextureViewDescriptor layerView{};
-			layerView.dimension = wgpu::TextureViewDimension::e2D;
-			layerView.baseArrayLayer = layer;
-			layerView.arrayLayerCount = 1;
-			view.pointShadowLayers.push_back(view.pointShadowMap.CreateView(&layerView));
-			view.pointStillLayers.push_back(view.pointStillMap.CreateView(&layerView));
+			pointDesc.usage = wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::CopySrc;
+			view.pointStillMap = gpu::create_texture(m_device, pointDesc, "Scene3D");
+			for (std::uint32_t layer{}; layer < pointLayers; ++layer)
+			{
+				wgpu::TextureViewDescriptor layerView{};
+				layerView.dimension = wgpu::TextureViewDimension::e2D;
+				layerView.baseArrayLayer = layer;
+				layerView.arrayLayerCount = 1;
+				view.pointShadowLayers.push_back(view.pointShadowMap.CreateView(&layerView));
+				view.pointStillLayers.push_back(view.pointStillMap.CreateView(&layerView));
+			}
 		}
 		view.pointSlots = {};
-		view.pointShadowMatrices = buffer(sizeof(glm::mat4) * point_shadow_layers, wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopyDst);
+		view.pointShadowMatrices = buffer(sizeof(glm::mat4) * pointLayers, wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopyDst);
 
 		view.cloudShadow = create_target(m_device, "SceneCloudShadow", cloud_shadow_texels, cloud_shadow_texels, cloud_shadow_format,
 			wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::TextureBinding);
@@ -841,9 +868,9 @@ namespace ax
 
 		const std::array entries{ bind(0, view.frameBuffer, sizeof(FrameGpu)), bind(1, view.shadowView), bind(2, m_shadowSampler),
 			bind(3, view.pointLightBuffer, sizeof(PointLightGpu) * max_point_lights), bind(4, view.cloudShadowView), bind(5, m_linearSampler),
-			bind(6, view.shadowTintView), bind(7, view.pointShadowView), bind(8, view.pointShadowMatrices, sizeof(glm::mat4) * point_shadow_layers),
+			bind(6, view.shadowTintView), bind(7, view.pointShadowView), bind(8, view.pointShadowMatrices, sizeof(glm::mat4) * pointLayers),
 			bind(9, m_indirect.state(), m_indirect.state_bytes()), bind(10, m_indirect.voxels_view()), bind(11, m_cloudWeatherView),
-			bind(12, m_linearSampler) };
+			bind(12, m_linearSampler), bind(13, m_precipCoverView) };
 		view.frameGroup = create_group(m_device, m_frameLayout, entries);
 		const std::array shadowEntries{ entries[0], entries[11], entries[12] };
 		view.shadowFrameGroup = create_group(m_device, m_shadowFrameLayout, shadowEntries);
@@ -874,7 +901,8 @@ namespace ax
 	}
 
 	std::array<glm::mat4, SceneRenderer::shadow_cascades> SceneRenderer::cascade_matrices(const Camera3D& camera, float aspect,
-		const glm::vec3& sun, std::uint32_t resolution, glm::vec4& splits, glm::vec4& texels) const
+		const glm::vec3& sun, std::uint32_t resolution, glm::vec4& splits, glm::vec4& texels,
+		std::array<glm::dvec4, shadow_cascades>* boxes) const
 	{
 		constexpr double shadow_anchor_spacing{ 32.0 };
 		// Each cascade covers a slice of the view out to its split; a sphere round the slice is fitted with an
@@ -910,6 +938,7 @@ namespace ax
 			const glm::dvec3 lr{ lightRight }, lu{ lightUp }, ld{ -sun };
 			const auto snapped{ anchor + lr * snap(glm::dot(offset, lr)) + lu * snap(glm::dot(offset, lu)) + ld * snap(glm::dot(offset, ld)) };
 			const glm::vec3 centre{ snapped - camera.position };
+			if (boxes) (*boxes)[index] = { snapped, radius };
 			// Casters up to 300 blocks towards the sun from the slice still shadow it.
 			const float depthReach{ radius + 300.0f };
 			const auto view{ glm::lookAt(centre + sun * depthReach, centre, lightUp) };
@@ -1251,7 +1280,9 @@ namespace ax
 			if (s.y < 0.04f) { s.y = 0.04f; s = glm::normalize(s); }
 			return s;
 		} };
-		const auto cascades{ cascade_matrices(camera, aspect, lift_sun(m_shadowSunTo), view.shadowResolution, splits, texels) };
+		std::array<glm::dvec4, shadow_cascades> cascadeBoxes{};
+		const auto shadowSun{ lift_sun(m_shadowSunTo) };
+		const auto cascades{ cascade_matrices(camera, aspect, shadowSun, view.shadowResolution, splits, texels, &cascadeBoxes) };
 		const auto olderCascades{ cascade_matrices(camera, aspect, lift_sun(m_shadowSunFrom), view.shadowResolution, splits, texels) };
 		texels.w = m_shadowBlend;
 		splits.w = shadows ? env.shadowStrength * horizonFade : 0.0f;
@@ -1299,16 +1330,19 @@ namespace ax
 			std::partial_sort(nearest.begin(), nearest.begin() + static_cast<std::ptrdiff_t>(count), nearest.end(),
 				[](const auto& a, const auto& b) { return a.first < b.first; });
 			std::vector<std::int32_t> slotOf(count, -1);
+			const auto shadowSlots{ std::min(m_pointShadowSlots, max_shadowed_point_lights) };
 			if (viewIndex == 0)
 			{
+				for (std::uint32_t slot{ shadowSlots }; slot < max_shadowed_point_lights; ++slot)
+					view.pointSlots[slot].valid = false;
 				std::vector<std::size_t> wanted{};
-				for (std::size_t index{}; index < count && wanted.size() < max_shadowed_point_lights; ++index)
+				for (std::size_t index{}; index < count && wanted.size() < shadowSlots; ++index)
 					if (nearest[index].second->shadows && nearest[index].second->radius > nearest[index].second->shadowNear) wanted.push_back(index);
 				std::array<bool, max_shadowed_point_lights> taken{};
 				for (const auto index : wanted)
 				{
 					const auto& light{ *nearest[index].second };
-					for (std::uint32_t slot{}; slot < max_shadowed_point_lights; ++slot)
+					for (std::uint32_t slot{}; slot < shadowSlots; ++slot)
 					{
 						const auto& state{ view.pointSlots[slot] };
 						if (taken[slot] || !state.valid || state.position != light.position || state.radius != light.radius) continue;
@@ -1320,7 +1354,7 @@ namespace ax
 				for (const auto index : wanted)
 				{
 					if (slotOf[index] >= 0) continue;
-					for (std::uint32_t slot{}; slot < max_shadowed_point_lights; ++slot)
+					for (std::uint32_t slot{}; slot < shadowSlots; ++slot)
 					{
 						if (taken[slot]) continue;
 						taken[slot] = true;
@@ -1333,6 +1367,9 @@ namespace ax
 			for (std::size_t index{}; index < count; ++index)
 			{
 				const auto& light{ *nearest[index].second };
+				// A shadow-casting light must not fall back to unshadowed when all shadow slots are full, or it would
+				// shine straight through solid walls.
+				if (slotOf[index] < 0 && light.shadows) continue;
 				if (slotOf[index] >= 0) shadowedLights[static_cast<std::size_t>(slotOf[index])] = &light;
 				lights.push_back({ .position = { glm::vec3{ light.position - camera.position }, light.radius }, .colour = { light.colour, 0.0f },
 					.shadow = { static_cast<float>(slotOf[index]), std::clamp(light.voxelShadow, 0.0f, 1.0f), light.shadowNear, 0.0f } });
@@ -1390,7 +1427,8 @@ namespace ax
 			.lightningPos = { glm::vec3{ env.lightningPosition - camera.position },
 				static_cast<float>(static_cast<double>(env.lightningGroundY) - camera.position.y) },
 			.lightningExtra = { static_cast<float>(env.lightningSeed), 0.0f, 0.0f, 0.0f },
-			.starParams = { std::max(env.starBrightness, 0.0f), std::max(env.galaxyBrightness, 0.0f), std::max(env.shootingStars, 0.0f), 0.0f },
+			.starParams = { std::max(env.starBrightness, 0.0f), std::max(env.galaxyBrightness, 0.0f), std::max(env.shootingStars, 0.0f),
+				std::clamp(env.fogLight, 0.0f, 1.0f) },
 			.starAxis = { glm::normalize(env.skyAxis), env.skyAngle },
 			.moonDirection = { glm::normalize(env.moonDirection), env.moonSize },
 			.moonColour = { env.moonColour, 0.0f },
@@ -1400,7 +1438,11 @@ namespace ax
 			.indirectOffset = { glm::vec3{ camera.position - glm::dvec3{ indirectOrigin } }, indirectActive ? 1.0f : 0.0f },
 			.indirectOrigin = { indirectOrigin, 0 },
 			.cloudWeather = {},
+			.precipitationCover = {},
 		};
+		if (m_precipCoverActive)
+			frameData.precipitationCover = { glm::vec2{ glm::dvec2{ m_precipCoverOrigin } - glm::dvec2{ camera.position.x, camera.position.z } },
+				static_cast<float>(camera.position.y), 1.0f };
 		if (m_cloudWeatherActive)
 		{
 			// The map's corner relative to the camera, both in the clouds' own space (world XZ minus the drift).
@@ -1408,9 +1450,22 @@ namespace ax
 			frameData.cloudWeather = { glm::vec2{ m_cloudWeatherOrigin - cameraInClouds },
 				static_cast<float>(1.0 / (m_cloudWeatherCell * CloudWeatherMap::texels)), 1.0f };
 		}
+		// A cascade whose box in the world has not changed since its kept map was drawn keeps that map: its matrix is the
+		// one it was drawn with, moved to where the camera is now (the matrices are camera-relative, so they change with
+		// every move of the camera, though the ground they cover does not).
+		std::array<bool, shadow_cascades> keptBox{};
+		std::array<glm::mat4, shadow_cascades> inUse{ cascades };
 		for (std::uint32_t index{}; index < shadow_cascades; ++index)
 		{
-			frameData.shadowMatrices[index] = cascades[index];
+			keptBox[index] = shadows && view.shadowDrawn[index] && view.drawnShadowBoxes[index] == cascadeBoxes[index]
+				&& view.drawnShadowSun[index] == shadowSun;
+			if (keptBox[index])
+				inUse[index] = view.drawnShadowMatrices[index]
+					* glm::translate(glm::mat4{ 1.0f }, glm::vec3{ camera.position - view.drawnShadowCamera[index] });
+		}
+		for (std::uint32_t index{}; index < shadow_cascades; ++index)
+		{
+			frameData.shadowMatrices[index] = inUse[index];
 			// The kept maps' matrices are relative to where the camera was when they were drawn: moved to now's.
 			frameData.shadowMatrices[shadow_cascades + index] = olderInPlace
 				? view.olderShadowMatrices[index] * glm::translate(glm::mat4{ 1.0f }, glm::vec3{ camera.position - view.olderShadowCamera })
@@ -1485,24 +1540,35 @@ namespace ax
 				shadow_pass(view.shadowLayers[slot], true, slot, ShadowCasters::All);
 				continue;
 			}
-			// A newer cascade that has not changed keeps its still map, apart from now and then. The older direction's are
-			// kept in place while they are being blended (in the main view), else drawn each frame.
+			// A newer cascade whose box holds and has no still change inside it keeps its still map, apart from now and then.
+			// The older direction's are kept in place while they are being blended (in the main view), else drawn each frame.
+			// (A still change outside a cascade's box cannot be in its map: chunks streaming in far off leave it be.)
+			bool stillChangedHere{ false };
+			if (changes.stillChanged)
+				for (const auto* layer : m_layers)
+					stillChangedHere = stillChangedHere || layer->still_changed_in(frame, frameData.shadowMatrices[slot]);
 			bool redrawStill{ true };
 			if (slot < shadow_cascades)
 			{
 				static constexpr std::array<std::uint32_t, shadow_cascades> periods{ 1, 4, 8 };
-				const bool unchanged{ !changes.stillChanged && view.shadowDrawn[slot]
-					&& view.drawnShadowMatrices[slot] == frameData.shadowMatrices[slot] };
+				const bool unchanged{ keptBox[slot] && !stillChangedHere };
 				redrawStill = !(unchanged && ++view.shadowAge[slot] < periods[slot]);
 				if (redrawStill)
 				{
-					view.shadowDrawn[slot] = true;
-					view.drawnShadowMatrices[slot] = frameData.shadowMatrices[slot];
 					view.shadowAge[slot] = 0;
+					// Redrawn in a box that holds, it keeps the matrix it had (moved to here); else the new box's.
+					if (!keptBox[slot])
+					{
+						view.shadowDrawn[slot] = true;
+						view.drawnShadowMatrices[slot] = cascades[slot];
+						view.drawnShadowCamera[slot] = camera.position;
+						view.drawnShadowBoxes[slot] = cascadeBoxes[slot];
+						view.drawnShadowSun[slot] = shadowSun;
+					}
 				}
 			}
 			else
-				redrawStill = !olderInPlace || changes.stillChanged;
+				redrawStill = !olderInPlace || stillChangedHere;
 			// Nothing to do when the map in use is still the kept one.
 			if (!redrawStill && !changes.moving && !view.movingDrawn[slot]) continue;
 			if (redrawStill)
@@ -1543,8 +1609,11 @@ namespace ax
 		// changes, at most every few frames, and now and then anyway); what moves near it is drawn over a copy each frame.
 		{
 			std::array<glm::mat4, point_shadow_layers> faceMatrices{};
+			const auto shadowSlots{ std::min(m_pointShadowSlots, max_shadowed_point_lights) };
 			bool anyShadowed{ false };
-			for (std::uint32_t slot{}; slot < max_shadowed_point_lights; ++slot)
+			std::uint32_t backgroundRedraws{};
+			constexpr std::uint32_t max_background_redraws{ 4 };
+			for (std::uint32_t slot{}; slot < shadowSlots; ++slot)
 			{
 				const auto* light{ shadowedLights[slot] };
 				if (light == nullptr) continue;
@@ -1558,7 +1627,12 @@ namespace ax
 				if (changes.stillChanged && !moved)
 					for (const auto* layer : m_layers)
 						stillNear = stillNear || layer->still_changed_near(frame, centre, radius);
-				const bool redrawStill{ moved || stillNear || state.age >= 240 };
+				// Stagger periodic refreshes across slots and cap non-urgent redraws per frame so many slots never spike together.
+				const bool aged{ state.age >= 240u + slot * 7u };
+				const bool wantBackground{ stillNear || aged };
+				const bool doBackground{ wantBackground && backgroundRedraws < max_background_redraws };
+				const bool redrawStill{ moved || doBackground };
+				if (!moved && doBackground) ++backgroundRedraws;
 				bool movingNear{ false };
 				if (changes.moving)
 					for (const auto* layer : m_layers)
@@ -1603,7 +1677,7 @@ namespace ax
 				}
 			}
 			if (anyShadowed)
-				m_queue.WriteBuffer(view.pointShadowMatrices, 0, faceMatrices.data(), sizeof(faceMatrices));
+				m_queue.WriteBuffer(view.pointShadowMatrices, 0, faceMatrices.data(), sizeof(glm::mat4) * shadowSlots * 6);
 		}
 		if (keepOlder)
 		{
@@ -1616,7 +1690,8 @@ namespace ax
 			else if (!blending)
 				view.olderShadowsValid = false;
 		}
-		view.lastShadowMatrices = cascades;
+		// (The maps drawn: the kept ones' matrices, moved to here.)
+		view.lastShadowMatrices = inUse;
 		view.lastShadowCamera = camera.position;
 		view.lastShadowsValid = shadows;
 
@@ -1772,7 +1847,7 @@ namespace ax
 			auto pass{ encoder.BeginRenderPass(&passDesc) };
 			if (precip > 0.001f)
 			{
-				const auto instances{ std::max<std::uint32_t>(1, static_cast<std::uint32_t>(4096.0f * precip)) };
+				const auto instances{ std::max<std::uint32_t>(1, static_cast<std::uint32_t>(static_cast<float>(s_precipitation_particles) * precip)) };
 				pass.SetPipeline(m_precipPipeline);
 				pass.SetBindGroup(0, view.frameGroup);
 				pass.Draw(6, instances);

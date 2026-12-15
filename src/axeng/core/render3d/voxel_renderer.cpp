@@ -36,8 +36,9 @@ namespace
 		glm::vec4 clear;
 		glm::vec4 absorption;
 		glm::vec4 scatter;
+		glm::vec4 relief;	// relief, bevel (texels), unused, unused
 	};
-	static_assert(sizeof(MaterialGpu) == 64);
+	static_assert(sizeof(MaterialGpu) == 80);
 
 	// struct Cull in voxel_cull.wgsl.
 	struct CullGpu
@@ -149,7 +150,8 @@ namespace
 		return { .surface = { m.metalness, m.specular, m.normalStrength, m.emissive },
 			.clear = { m.ior, m.refraction, m.waves, std::max(m.waveScale, 0.01f) },
 			.absorption = { m.absorption, m.foam },
-			.scatter = { m.scatter, 0.0f } };
+			.scatter = { m.scatter, 0.0f },
+			.relief = { std::max(m.relief, 0.0f), std::max(m.bevel, 0.0f), 0.0f, 0.0f } };
 	}
 
 	wgpu::BindGroupLayoutEntry storage_entry(std::uint32_t binding, wgpu::ShaderStage visibility, bool writable = false)
@@ -237,6 +239,26 @@ namespace ax
 			desc.label = "VoxelsOpaqueBatched";
 			desc.vertex.entryPoint = "vs_voxel_batched";
 			m_opaqueBatchedPipeline = m_device.CreateRenderPipeline(&desc);
+			// When relief is active, a depth-only pre-pass discards beveled silhouettes so the shading pass runs with
+			// Equal-Z and no discard, preserving full hardware early-Z rejection on occluded terrain behind it.
+			{
+				wgpu::DepthStencilState equalDepth{ depth };
+				equalDepth.depthWriteEnabled = wgpu::OptionalBool::False;
+				equalDepth.depthCompare = wgpu::CompareFunction::Equal;
+				desc.depthStencil = &equalDepth;
+				desc.label = "VoxelsOpaqueReliefBatched";
+				m_opaqueReliefBatchedPipeline = m_device.CreateRenderPipeline(&desc);
+				std::array<wgpu::ColorTargetState, 3> noColorTargets{ targets };
+				for (auto& t : noColorTargets) t.writeMask = wgpu::ColorWriteMask::None;
+				wgpu::FragmentState depthFragment{ fragmentState };
+				depthFragment.entryPoint = "fs_voxel_relief_depth";
+				depthFragment.targets = noColorTargets.data();
+				desc.depthStencil = &depth;
+				desc.fragment = &depthFragment;
+				desc.label = "VoxelsReliefDepthBatched";
+				m_reliefDepthBatchedPipeline = m_device.CreateRenderPipeline(&desc);
+				desc.fragment = &fragmentState;
+			}
 			fragmentState.entryPoint = "fs_voxel_scaled";
 			desc.label = "VoxelsScaledBatched";
 			m_scaledBatchedPipeline = m_device.CreateRenderPipeline(&desc);
@@ -395,6 +417,7 @@ namespace ax
 				readback.buffer = gpu::create_buffer(m_device, readDesc, "Voxels");
 			}
 			m_gpuCullingAvailable = m_cullPipeline != nullptr && m_opaqueBatchedPipeline != nullptr
+				&& m_reliefDepthBatchedPipeline != nullptr && m_opaqueReliefBatchedPipeline != nullptr
 				&& m_scaledBatchedPipeline != nullptr && m_cutoutBatchedPipeline != nullptr
 				&& m_shadowSolidBatchedPipeline != nullptr && m_shadowBatchedPipeline != nullptr;
 		}
@@ -471,8 +494,12 @@ namespace ax
 		std::vector<MaterialGpu> data{};
 		for (const auto& material : materials) data.push_back(to_gpu(material));
 		m_paneLayers.assign(materials.size(), false);
+		m_hasRelief = false;
 		for (std::size_t layer{}; layer < materials.size(); ++layer)
+		{
 			m_paneLayers[layer] = materials[layer].absorption == glm::vec3{ 0.0f };
+			if (materials[layer].relief > 0.0f || materials[layer].bevel > 0.0f) m_hasRelief = true;
+		}
 		// Layers past the end (and an empty list) read the default.
 		for (int spare{}; spare < 64; ++spare) data.push_back(to_gpu(VoxelMaterial{}));
 		wgpu::BufferDescriptor desc{};
@@ -676,6 +703,14 @@ namespace ax
 		m_draws.push_back({ id, localToWorld, boundsMin, boundsMax, motionKey, false, DrawFade{}, true });
 	}
 
+	void VoxelRenderer::draw_fine(VoxelMeshId id, const glm::dmat4& localToWorld, int textureShift, const glm::vec3& boundsMin,
+		const glm::vec3& boundsMax)
+	{
+		if (id == invalid_voxel_mesh) return;
+		m_draws.push_back({ id, localToWorld, boundsMin, boundsMax, 0, false, DrawFade{}, false,
+			static_cast<std::uint8_t>(std::clamp(textureShift, 0, 15)) });
+	}
+
 	ShadowChanges VoxelRenderer::shadow_changes(const SceneFrame& frame) const
 	{
 		const auto found{ m_views.find(frame.view) };
@@ -704,6 +739,29 @@ namespace ax
 			const auto offset{ glm::dvec3{ change } - world };
 			const double reach{ change.w + static_cast<double>(radius) };
 			if (glm::dot(offset, offset) < reach * reach) return true;
+		}
+		return false;
+	}
+
+	bool VoxelRenderer::still_changed_in(const SceneFrame& frame, const glm::mat4& viewProjection) const
+	{
+		// Each change's sphere against the clip volume ([-1, 1] across, [0, 1] deep). The sphere's reach along each clip
+		// axis is its radius times that row's length, exact for the orthographic cascades; anything else is assumed hit.
+		if (viewProjection[0][3] != 0.0f || viewProjection[1][3] != 0.0f || viewProjection[2][3] != 0.0f || viewProjection[3][3] != 1.0f)
+			return !m_stillChanges.empty();
+		const glm::vec3 rows[3]{
+			{ viewProjection[0][0], viewProjection[1][0], viewProjection[2][0] },
+			{ viewProjection[0][1], viewProjection[1][1], viewProjection[2][1] },
+			{ viewProjection[0][2], viewProjection[1][2], viewProjection[2][2] } };
+		const glm::vec3 scale{ glm::length(rows[0]), glm::length(rows[1]), glm::length(rows[2]) };
+		for (const auto& change : m_stillChanges)
+		{
+			const glm::vec3 relative{ glm::dvec3{ change } - frame.camera.position };
+			const auto clip{ viewProjection * glm::vec4{ relative, 1.0f } };
+			const auto reach{ scale * static_cast<float>(change.w) };
+			if (clip.x - reach.x <= 1.0f && clip.x + reach.x >= -1.0f && clip.y - reach.y <= 1.0f && clip.y + reach.y >= -1.0f
+				&& clip.z - reach.z <= 1.0f && clip.z + reach.z >= 0.0f)
+				return true;
 		}
 		return false;
 	}
@@ -1072,7 +1130,8 @@ namespace ax
 				dst.quadOffset = static_cast<std::uint32_t>(mesh.offset);
 				dst.opaque = mesh.opaque;
 				dst.translucent = mesh.translucent;
-				dst.flags = (mesh.lit ? 1u : 0u) | (draw.sway ? 0u : 2u) | (draw.moving ? 4u : 0u);
+				dst.flags = (mesh.lit ? 1u : 0u) | (draw.sway ? 0u : 2u) | (draw.moving ? 4u : 0u)
+					| static_cast<std::uint32_t>(draw.textureShift) << 8;
 				std::memcpy(dst.faceStart, mesh.faceStart.data(), sizeof(dst.faceStart));
 				{
 					// The fade rectangles, camera-relative: x and z are the only ones that matter.
@@ -1300,8 +1359,18 @@ namespace ax
 		// full hardware early-Z), then alpha-tested cutouts.
 		if (v.gpu)
 		{
-			pass.SetPipeline(m_opaqueBatchedPipeline);
-			pass.DrawIndirect(v.draws, 0);
+			if (m_hasRelief)
+			{
+				pass.SetPipeline(m_reliefDepthBatchedPipeline);
+				pass.DrawIndirect(v.draws, 0);
+				pass.SetPipeline(m_opaqueReliefBatchedPipeline);
+				pass.DrawIndirect(v.draws, 0);
+			}
+			else
+			{
+				pass.SetPipeline(m_opaqueBatchedPipeline);
+				pass.DrawIndirect(v.draws, 0);
+			}
 			pass.SetPipeline(m_scaledBatchedPipeline);
 			pass.DrawIndirect(v.draws, 7 * sizeof(DrawArgsGpu));
 			pass.SetPipeline(m_cutoutBatchedPipeline);

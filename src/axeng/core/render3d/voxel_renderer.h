@@ -67,6 +67,14 @@ namespace ax
 		float waves{ 0.0f };
 		// Blocks per repeat of the larger scale.
 		float waveScale{ 12.0f };
+
+		// Relief, close by on opaque faces of unrotated unit-scale meshes while the scene's indirect light volume is on (it
+		// says which blocks are empty): each texel sinks into the face by how much darker it is than the texture's average,
+		// up to `relief` texels, and texels within `bevel` of an open edge (the block beyond it empty) are worn down
+		// towards it. A ray march through that height field draws pits and their walls in place of the flat face, and rays
+		// leaving through an open edge show what lies past it, so the block's outline is ragged too. 0 for flat.
+		float relief{ 0.0f };
+		float bevel{ 0.0f };
 	};
 
 	class VoxelRenderer final : public SceneLayer
@@ -107,6 +115,10 @@ namespace ax
 		// kept shadow maps of what holds still (ShadowCasters), so it does not lag or leave a trail.
 		void draw_moving(VoxelMeshId, const glm::dmat4& localToWorld, const glm::vec3& boundsMin = glm::vec3{ 0.0f },
 			const glm::vec3& boundsMax = glm::vec3{ static_cast<float>(voxel::chunk_size) }, std::uint64_t motionKey = 0);
+		// A mesh of voxels finer than the textures' (fine detail, drawn scaled down): each texture spans 2^textureShift of its
+		// voxels along each axis (0..15), so with 16-texel textures and a shift of 4 every voxel is one texel. Drawn like
+		// draw() without sway. Put the mesh's origin on a multiple of the span for its textures to line up with the world's.
+		void draw_fine(VoxelMeshId, const glm::dmat4& localToWorld, int textureShift, const glm::vec3& boundsMin, const glm::vec3& boundsMax);
 
 		// Block textures: `layers` images of width x height RGBA8 (sRGB) pixels, packed one after another, and optionally
 		// as many material images (linear RGBA8: red and green the tangent-space normal's x and y, 128 flat; blue the
@@ -132,6 +144,7 @@ namespace ax
 		void draw_shadow_tint(wgpu::RenderPassEncoder&, const SceneFrame&, const ShadowCascade&) override;
 		bool moving_casters_near(const SceneFrame&, const glm::vec3& centre, float radius) const override;
 		bool still_changed_near(const SceneFrame&, const glm::vec3& centre, float radius) const override;
+		bool still_changed_in(const SceneFrame&, const glm::mat4& viewProjection) const override;
 		void draw_opaque(wgpu::RenderPassEncoder&, const SceneFrame&) override;
 		void draw_translucent(wgpu::RenderPassEncoder&, const SceneFrame&) override;
 		void end_frame() override;
@@ -184,6 +197,7 @@ namespace ax
 			bool sway;
 			DrawFade fade;
 			bool moving{ false };
+			std::uint8_t textureShift{ 0 };
 		};
 		// A section drawn on the CPU path: its index (the instance) and quad counts.
 		struct Visible
@@ -257,7 +271,8 @@ namespace ax
 		wgpu::BindGroupLayout m_layout{};
 		wgpu::RenderPipeline m_opaquePipeline{}, m_cutoutPipeline{}, m_translucentPipeline{}, m_shadowPipeline{};
 		// The GPU-culled draws' (vertices from the batch lists).
-		wgpu::RenderPipeline m_opaqueBatchedPipeline{}, m_scaledBatchedPipeline{}, m_cutoutBatchedPipeline{}, m_shadowSolidBatchedPipeline{}, m_shadowBatchedPipeline{};
+		wgpu::RenderPipeline m_opaqueBatchedPipeline{}, m_reliefDepthBatchedPipeline{}, m_opaqueReliefBatchedPipeline{},
+			m_scaledBatchedPipeline{}, m_cutoutBatchedPipeline{}, m_shadowSolidBatchedPipeline{}, m_shadowBatchedPipeline{};
 		wgpu::BindGroupLayout m_cascadeLayout{};
 		wgpu::Sampler m_sampler{}, m_linearSampler{};
 		gpu::TrackedTexture m_textures{}, m_materialTextures{};
@@ -265,6 +280,7 @@ namespace ax
 		gpu::TrackedBuffer m_materials{};
 		// Per texture layer: a pane (no absorption), whose colour tints light through it. Layers past the end are panes.
 		std::vector<bool> m_paneLayers{};
+		bool m_hasRelief{ false };
 		bool pane_mesh(const Mesh&) const noexcept;
 		wgpu::RenderPipeline m_tintPipeline{};
 

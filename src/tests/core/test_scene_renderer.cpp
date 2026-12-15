@@ -1021,6 +1021,13 @@ TEST_F(SceneRendererTest, PrecipitationAndLightningRender)
 	const auto rain{ render(1.0) };
 	EXPECT_GT(total_luma(rain), total_luma(dry) + 500) << "rain streaks should render";
 
+	// Under cover (a roof over every column round the camera) nothing falls.
+	m_scene.set_precipitation_cover({ .origin = { -64, -64 },
+		.tops = std::vector<float>(std::size_t{ ax::PrecipitationCover::texels } * ax::PrecipitationCover::texels, 1.0e6f) });
+	const auto covered{ render(1.0) };
+	EXPECT_LT(std::abs(total_luma(covered) - total_luma(dry)), 100) << "no rain should fall under cover";
+	m_scene.set_precipitation_cover({});
+
 	env.precipitationSnow = 1.0f;
 	const auto snow{ render(1.0) };
 	EXPECT_GT(total_luma(snow), total_luma(dry) + 500) << "snowflakes should render";
@@ -1367,4 +1374,292 @@ TEST_F(SceneRendererTest, IndirectLightTintsThroughGlass)
 		<< ", g=" << px[1] << ", b=" << px[2] << ")";
 	EXPECT_GT(px[1], px[2] + 15) << "interior wall should be tinted green through glass (r=" << px[0]
 		<< ", g=" << px[1] << ", b=" << px[2] << ")";
+}
+
+TEST_F(SceneRendererTest, ReliefSideFaceDoesNotWrapIntoFloor)
+{
+	// A two-tone side texture (bright green top rows, brown bottom rows) with relief, sitting on a grey floor and
+	// viewed steeply from above: rays stepping through bottom-row pits into the solid block underneath must clamp
+	// inside the starting block rather than wrap to the texture's green top edge.
+	constexpr std::uint32_t texSize{ 16 };
+	constexpr std::size_t layerBytes{ texSize * texSize * 4 };
+	std::vector<std::uint8_t> colours(2 * layerBytes), details(2 * layerBytes);
+	for (std::uint32_t y{}; y < texSize; ++y)
+		for (std::uint32_t x{}; x < texSize; ++x)
+		{
+			const std::size_t i{ (y * texSize + x) * 4 };
+			// Layer 0: grey floor/top
+			colours[i + 0] = 160; colours[i + 1] = 160; colours[i + 2] = 160; colours[i + 3] = 255;
+			// Layer 1: bright green in the top 2 rows (y < 2), brown everywhere below.
+			const bool topBand{ y < 2 };
+			colours[layerBytes + i + 0] = topBand ? 20 : 140;
+			colours[layerBytes + i + 1] = topBand ? 235 : 70;
+			colours[layerBytes + i + 2] = topBand ? 20 : 35;
+			colours[layerBytes + i + 3] = 255;
+			for (std::size_t l{}; l < 2; ++l)
+			{
+				details[l * layerBytes + i + 0] = 128;
+				details[l * layerBytes + i + 1] = 128;
+				details[l * layerBytes + i + 2] = 240;
+				details[l * layerBytes + i + 3] = 0;
+			}
+		}
+	m_voxels.set_textures(texSize, texSize, 2, colours, details);
+	std::array<ax::VoxelMaterial, 2> mats{};
+	mats[0].relief = 1.0f; mats[0].bevel = 1.0f;
+	mats[1].relief = 3.0f; mats[1].bevel = 2.0f;
+	m_voxels.set_materials(mats);
+
+	auto chunk{ std::make_shared<ax::voxel::VoxelChunk>() };
+	for (int z{ 12 }; z <= 20; ++z)
+		for (int x{ 12 }; x <= 20; ++x)
+			chunk->set(x, 10, z, 1);
+	for (int z{ 14 }; z <= 18; ++z)
+		for (int x{ 16 }; x <= 18; ++x)
+			chunk->set(x, 11, z, 2);
+
+	std::array<ax::voxel::BlockAppearance, 3> appearance{};
+	appearance[1] = { .layers = { 0, 0, 0, 0, 0, 0 }, .visible = true, .opaque = true };
+	appearance[2] = { .layers = { 1, 1, 0, 0, 1, 1 }, .visible = true, .opaque = true };
+	ax::voxel::PaddedBlocks padded{};
+	std::array<const ax::voxel::VoxelChunk*, 27> neighbours{};
+	neighbours[13] = chunk.get();
+	ax::voxel::gather_padded(neighbours, padded);
+	ax::voxel::VoxelMesh voxelMesh{};
+	ax::voxel::mesh_chunk(padded, appearance, voxelMesh);
+	const auto mesh{ m_voxels.upload(voxelMesh) };
+	ASSERT_NE(mesh, ax::invalid_voxel_mesh);
+
+	auto& env{ m_scene.environment() };
+	env.temporalAntiAliasing = false;
+	env.tonemap.autoExposure = false;
+	env.tonemap.bloom = false;
+	env.clouds = false;
+	env.lightShafts = 0.0f;
+	env.reflections = false;
+	env.ambient = { 0.4f, 0.4f, 0.4f };
+	env.sunDirection = glm::normalize(glm::vec3{ 0.4f, 0.85f, 0.2f });
+	env.sunColour = { 3.5f, 3.5f, 3.5f };
+
+	auto& indirect{ m_scene.indirect_light() };
+	std::array<ax::IndirectMaterial, 3> indirectMats{
+		ax::IndirectMaterial{ .colour = {}, .kind = ax::IndirectKind::Empty },
+		ax::IndirectMaterial{ .colour = { 0.5f, 0.5f, 0.5f }, .kind = ax::IndirectKind::Solid },
+		ax::IndirectMaterial{ .colour = { 0.4f, 0.2f, 0.1f }, .kind = ax::IndirectKind::Solid },
+	};
+	indirect.set_materials(indirectMats);
+	indirect.set_source([chunk](ax::voxel::ChunkCoord coord) -> std::shared_ptr<const ax::voxel::VoxelChunk>
+	{
+		if (coord == ax::voxel::ChunkCoord{ 0, 0, 0 }) return chunk;
+		return nullptr;
+	});
+	indirect.rays = 4;
+	indirect.enabled = true;
+
+	// Look steeply down at the bottom seam of the -X face (x = 16, y = 11, z = 16).
+	m_scene.camera().position = { 14.3, 13.0, 16.5 };
+	m_scene.camera().yaw = -1.5707963f;	// look along +X
+	m_scene.camera().pitch = -0.82f;
+
+	Image image{};
+	for (int f{ 1 }; f <= 4; ++f)
+	{
+		m_voxels.draw(mesh, glm::dmat4{ 1.0 }, glm::vec3{ 0.0f }, glm::vec3{ 32.0f });
+		image = render(static_cast<double>(f) / 60.0);
+	}
+	// The bottom seam (y = 11) projects into the lower half of the viewport; no wrapped bright-green pixels should
+	// appear there (the green band is only at the top of the block, y = 12, in the upper half).
+	int greenInBottomHalf{};
+	for (std::uint32_t y{ 68 }; y < 120; ++y)
+		for (std::uint32_t x{ 16 }; x < 112; ++x)
+		{
+			const auto p{ image.at(x, y) };
+			if (p[1] > p[0] + 25 && p[1] > p[2] + 25) ++greenInBottomHalf;
+		}
+	EXPECT_EQ(greenInBottomHalf, 0) << "bottom edge of relief side face wrapped to the texture's green top band";
+}
+
+TEST_F(SceneRendererTest, ReliefBevelDiscardsAtGrazingSilhouette)
+{
+	// A single beveled red block in open air viewed at a steep grazing angle to one face: rays entering the beveled
+	// corner and leaving through an open edge must discard to sky rather than fall back to the flat un-beveled quad.
+	constexpr std::uint32_t texSize{ 16 };
+	constexpr std::size_t layerBytes{ texSize * texSize * 4 };
+	std::vector<std::uint8_t> colours(layerBytes), details(layerBytes);
+	for (std::size_t i{}; i < texSize * texSize; ++i)
+	{
+		colours[i * 4 + 0] = 235; colours[i * 4 + 1] = 25; colours[i * 4 + 2] = 25; colours[i * 4 + 3] = 255;
+		details[i * 4 + 0] = 128; details[i * 4 + 1] = 128; details[i * 4 + 2] = 240; details[i * 4 + 3] = 0;
+	}
+	m_voxels.set_textures(texSize, texSize, 1, colours, details);
+	std::array<ax::VoxelMaterial, 1> mats{};
+	mats[0].relief = 0.0f;
+	mats[0].bevel = 4.0f;
+	m_voxels.set_materials(mats);
+
+	auto chunk{ std::make_shared<ax::voxel::VoxelChunk>() };
+	chunk->set(16, 16, 16, 1);
+
+	std::array<ax::voxel::BlockAppearance, 2> appearance{};
+	appearance[1] = { .layers = { 0, 0, 0, 0, 0, 0 }, .visible = true, .opaque = true };
+	ax::voxel::PaddedBlocks padded{};
+	std::array<const ax::voxel::VoxelChunk*, 27> neighbours{};
+	neighbours[13] = chunk.get();
+	ax::voxel::gather_padded(neighbours, padded);
+	ax::voxel::VoxelMesh voxelMesh{};
+	ax::voxel::mesh_chunk(padded, appearance, voxelMesh);
+	const auto mesh{ m_voxels.upload(voxelMesh) };
+	ASSERT_NE(mesh, ax::invalid_voxel_mesh);
+
+	auto& env{ m_scene.environment() };
+	env.temporalAntiAliasing = false;
+	env.tonemap.autoExposure = false;
+	env.tonemap.bloom = false;
+	env.clouds = false;
+	env.lightShafts = 0.0f;
+	env.reflections = false;
+	env.ambient = { 0.4f, 0.4f, 0.4f };
+	env.sunDirection = glm::normalize(glm::vec3{ -0.4f, 0.8f, -0.4f });
+	env.sunColour = { 3.0f, 3.0f, 3.0f };
+
+	auto& indirect{ m_scene.indirect_light() };
+	std::array<ax::IndirectMaterial, 2> indirectMats{
+		ax::IndirectMaterial{ .colour = {}, .kind = ax::IndirectKind::Empty },
+		ax::IndirectMaterial{ .colour = { 0.8f, 0.1f, 0.1f }, .kind = ax::IndirectKind::Solid },
+	};
+	indirect.set_materials(indirectMats);
+	indirect.set_source([chunk](ax::voxel::ChunkCoord coord) -> std::shared_ptr<const ax::voxel::VoxelChunk>
+	{
+		if (coord == ax::voxel::ChunkCoord{ 0, 0, 0 }) return chunk;
+		return nullptr;
+	});
+	indirect.rays = 4;
+	indirect.enabled = true;
+
+	// Aim at the beveled top-front edge (16.05, 16.95, 16.0) from a grazing angle to the -Z face (z = 16), so the ray
+	// stays within 2 texels of both the +Y and -Z open faces across the whole block and must exit into air and discard.
+	const glm::dvec3 target{ 16.05, 16.95, 16.0 };
+	const glm::dvec3 eye{ 14.5, 17.02, 15.85 };
+	const glm::dvec3 dir{ glm::normalize(target - eye) };
+	m_scene.camera().position = eye;
+	m_scene.camera().yaw = static_cast<float>(std::atan2(-dir.x, -dir.z));
+	m_scene.camera().pitch = static_cast<float>(std::asin(dir.y));
+
+	Image image{};
+	for (int f{ 1 }; f <= 4; ++f)
+	{
+		m_voxels.draw(mesh, glm::dmat4{ 1.0 }, glm::vec3{ 0.0f }, glm::vec3{ 32.0f });
+		image = render(static_cast<double>(f) / 60.0);
+	}
+	// The centre pixel looks right through the beveled-off corner: it must show sky, not the red block.
+	const auto corner{ image.at(64, 64) };
+	EXPECT_LE(corner[0], corner[2] + 20) << "grazing beveled corner should discard to sky (r=" << corner[0]
+		<< ", g=" << corner[1] << ", b=" << corner[2] << ")";
+}
+
+TEST_F(SceneRendererTest, PointLightsDoNotLeakIntoSealedBox)
+{
+	// A 10x10x10 hollow outer box of glowing blocks ([10..19]) surrounding a sealed 6x6x6 hollow box ([12..17],
+	// interior [13..16]), with more point lights than shadow slots and the camera moved across several positions
+	// inside the inner box: every pixel inside the sealed box must stay uniformly dark.
+	constexpr std::uint32_t texSize{ 16 };
+	constexpr std::size_t layerBytes{ texSize * texSize * 4 };
+	std::vector<std::uint8_t> colours(layerBytes), details(layerBytes);
+	for (std::size_t i{}; i < texSize * texSize; ++i)
+	{
+		colours[i * 4 + 0] = 200; colours[i * 4 + 1] = 200; colours[i * 4 + 2] = 200; colours[i * 4 + 3] = 255;
+		details[i * 4 + 0] = 128; details[i * 4 + 1] = 128; details[i * 4 + 2] = 240; details[i * 4 + 3] = 0;
+	}
+	m_voxels.set_textures(texSize, texSize, 1, colours, details);
+	std::array<ax::VoxelMaterial, 1> mats{};
+	mats[0].relief = 2.0f;
+	mats[0].bevel = 2.0f;
+	m_voxels.set_materials(mats);
+
+	auto chunk{ std::make_shared<ax::voxel::VoxelChunk>() };
+	for (int y{ 10 }; y <= 19; ++y)
+		for (int z{ 10 }; z <= 19; ++z)
+			for (int x{ 10 }; x <= 19; ++x)
+			{
+				const bool onOuter{ x == 10 || x == 19 || y == 10 || y == 19 || z == 10 || z == 19 };
+				const bool inInner{ x >= 12 && x <= 17 && y >= 12 && y <= 17 && z >= 12 && z <= 17 };
+				const bool onInner{ inInner && (x == 12 || x == 17 || y == 12 || y == 17 || z == 12 || z == 17) };
+				if (onOuter || onInner) chunk->set(x, y, z, 1);
+			}
+
+	std::array<ax::voxel::BlockAppearance, 2> appearance{};
+	appearance[1] = { .layers = { 0, 0, 0, 0, 0, 0 }, .visible = true, .opaque = true };
+	ax::voxel::PaddedBlocks padded{};
+	std::array<const ax::voxel::VoxelChunk*, 27> neighbours{};
+	neighbours[13] = chunk.get();
+	ax::voxel::gather_padded(neighbours, padded);
+	ax::voxel::VoxelMesh voxelMesh{};
+	ax::voxel::mesh_chunk(padded, appearance, voxelMesh);
+	const auto mesh{ m_voxels.upload(voxelMesh) };
+	ASSERT_NE(mesh, ax::invalid_voxel_mesh);
+
+	auto& env{ m_scene.environment() };
+	env.temporalAntiAliasing = false;
+	env.tonemap.autoExposure = false;
+	env.tonemap.bloom = false;
+	env.clouds = false;
+	env.lightShafts = 0.0f;
+	env.reflections = false;
+	env.ambient = { 0.0f, 0.0f, 0.0f };
+	env.sunColour = { 0.0f, 0.0f, 0.0f };
+
+	// Place 24 bright shadowed lights in the 1-block gap around the sealed 6x6x6 box (more than the 8 shadow slots:
+	// tests both shadow cubemap tightness and that overflow voxel-backed lights do not leak unshadowed).
+	m_scene.set_point_shadow_slots(8);
+	std::vector<glm::dvec3> lightPositions{};
+	for (const double u : { 13.0, 17.0 })
+		for (const double v : { 13.0, 17.0 })
+		{
+			lightPositions.push_back({ 11.08, u, v });
+			lightPositions.push_back({ 18.92, u, v });
+			lightPositions.push_back({ u, 11.08, v });
+			lightPositions.push_back({ u, 18.92, v });
+			lightPositions.push_back({ u, v, 11.08 });
+			lightPositions.push_back({ u, v, 18.92 });
+		}
+
+	// Test multiple camera positions and look directions inside the sealed 6x6x6 box (interior [13..17]).
+	struct ViewPose { glm::dvec3 pos; float yaw; float pitch; };
+	const std::array<ViewPose, 3> poses{ {
+		{ { 15.0, 15.0, 15.0 }, -0.6f, 0.25f },
+		{ { 13.5, 14.0, 13.5 }, -2.35f, -0.35f },
+		{ { 16.4, 16.3, 14.2 }, 0.8f, 0.45f },
+	} };
+
+	int frameIndex{ 1 };
+	for (const auto& pose : poses)
+	{
+		m_scene.camera().position = pose.pos;
+		m_scene.camera().yaw = pose.yaw;
+		m_scene.camera().pitch = pose.pitch;
+		Image image{};
+		for (int f{}; f < 2; ++f, ++frameIndex)
+		{
+			m_scene.point_lights().clear();
+			// First 8 lights have voxelShadow = 0 so the shadow cubemaps themselves are exercised directly; the rest
+			// use voxelShadow = 0.75 (like glowing blocks) so overflow lights beyond the 8 slots must not leak.
+			for (std::size_t i{}; i < lightPositions.size(); ++i)
+				m_scene.point_lights().push_back({ .position = lightPositions[i], .colour = { 10.0f, 8.0f, 4.0f },
+					.radius = 15.0f, .shadows = true, .shadowNear = 0.12f, .voxelShadow = i < 8 ? 0.0f : 0.75f });
+			m_voxels.draw(mesh, glm::dmat4{ 1.0 }, glm::vec3{ 0.0f }, glm::vec3{ 32.0f });
+			image = render(static_cast<double>(frameIndex) / 60.0);
+		}
+		int maxLuma{};
+		int litPixels{};
+		for (std::uint32_t y{}; y < s_size; ++y)
+			for (std::uint32_t x{}; x < s_size; ++x)
+			{
+				const auto p{ image.at(x, y) };
+				const int m{ std::max({ static_cast<int>(p[0]), static_cast<int>(p[1]), static_cast<int>(p[2]) }) };
+				if (m > maxLuma) maxLuma = m;
+				if (m > 2) ++litPixels;
+			}
+		EXPECT_EQ(litPixels, 0) << "point lights leaked into sealed 6x6x6 box from pos=(" << pose.pos.x << "," << pose.pos.y
+			<< "," << pose.pos.z << ") (litPixels=" << litPixels << ", maxLuma=" << maxLuma << ")";
+	}
 }

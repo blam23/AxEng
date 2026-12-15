@@ -132,7 +132,9 @@ fn rain_veils(rayDir: vec3f, sceneDist: f32, baseY: f32, maxDist: f32, dither: f
 	{
 		let p = rayDir * t;
 		let weather = cloud_weather(p.xz);
-		let rain = weather.w;
+		var rain = weather.w;
+		// Only under cloud: no veil hangs from a clear gap in the deck.
+		if (rain > 0.01) { rain *= smoothstep(0.03, 0.25, cloud_base_density(p.xz + frame.cloudStyle.zw, weather.x)); }
 		if (rain > 0.01)
 		{
 			// Streaks hang from the base and lean downwind lower down; heavier near the ground, thinning into the base.

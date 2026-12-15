@@ -82,11 +82,15 @@ namespace ax
 		float shadowStrength{ 1.0f };
 		// Light shafts through the air (scattering in the shadowed fog), 0 for none.
 		float lightShafts{ 1.0f };
+		// How much of the sky's light the fog scatters towards the eye (1 in the open .. 0 deep in a cave, where the air is
+		// dark): the fog's colour is the sky's times this, and so are the light shafts.
+		float fogLight{ 1.0f };
 		// Voxel light (see VoxelRenderer): radiance of full block light, and the least of the sky's light that reaches
 		// places the sky cannot see (so caves are dark but not black).
 		float blockLight{ 2.2f };
 		float darkestSkyLight{ 0.015f };
-		// Screen-space ambient occlusion on coarse scaled voxel sections (distant terrain), whose baked occlusion is mostly off.
+		// Screen-space ambient occlusion: up close in the creases of small detail and between blocks, and on coarse scaled
+		// voxel sections (distant terrain), whose baked occlusion is mostly off.
 		bool ambientOcclusion{ true };
 		// Screen-space reflections, on surfaces smoother than `reflectionRoughness`.
 		bool reflections{ true };
@@ -120,7 +124,8 @@ namespace ax
 		// so a drift that only ever grows stays exact.
 		glm::dvec2 cloudOffset{ 0.0 };
 		// 3D precipitation around the camera: intensity (0 none .. 1 heavy), snowMix (0 rain .. 1 snow),
-		// and innerRadius (distance from camera where particles fade in, raised when sheltered under cover).
+		// and innerRadius (distance from camera where particles fade in). Open ground (by the precipitation cover, see
+		// PrecipitationCover, else by its sky light) looks wet with splashes in rain, and whitens on top in snow.
 		float precipitation{ 0.0f };
 		float precipitationSnow{ 0.0f };
 		float precipitationInnerRadius{ 1.5f };
@@ -169,6 +174,19 @@ namespace ax
 		// texels * texels values, row by row along x then z: x coverage (0..1), y density (as SceneEnvironment::cloudDensity),
 		// z darkness (0..1), w precipitation (0 none .. 1 heavy).
 		std::vector<glm::vec4> weather{};
+	};
+
+	// What stops precipitation round the camera (SceneRenderer::set_precipitation_cover): for each world column of a grid,
+	// the height (world Y) of the top of the highest thing that rain and snow cannot pass, glass roofs included. Particles
+	// below it are not drawn, and surfaces below it stay dry. Outside the grid, or without one, surfaces go by their sky
+	// light and particles fall everywhere.
+	struct PrecipitationCover
+	{
+		static constexpr std::uint32_t texels{ 128 };
+		// Texel (0, 0)'s world column.
+		glm::ivec2 origin{};
+		// texels * texels heights, row by row along x then z; open sky is any height below the world (such as -1e9).
+		std::vector<float> tops{};
 	};
 
 	// A light at a point, set per frame with SceneRenderer::point_lights().
@@ -272,6 +290,12 @@ namespace ax
 		{
 			return shadow_changes(frame).stillChanged;
 		}
+		// The same for a shadow cascade: whether the change may lie within the box a camera-relative view-projection sees
+		// (its clip volume). A cascade it misses keeps its kept map. By default, any change might.
+		virtual bool still_changed_in(const SceneFrame& frame, const glm::mat4& /*viewProjection*/) const
+		{
+			return shadow_changes(frame).stillChanged;
+		}
 		// In each cascade's tint pass (SceneRenderer::shadow_tint_format, no depth, SceneRenderer::shadow_tint_blend(),
 		// ShadowCasters::All), when a layer's shadow_changes() says `tinted`: what colours the sun's light through it
 		// (coloured glass). The fragment returns the light let through (rgb, multiplied into the map's) and its depth in
@@ -341,7 +365,8 @@ namespace ax
 		static constexpr std::uint32_t inset_shadow_resolution{ 1024 };
 		static constexpr std::uint32_t max_point_lights{ 64 };
 		// Point lights with shadows: a cube of maps each (6 layers of point_shadow_resolution), drawn after the sun's slots.
-		static constexpr std::uint32_t max_shadowed_point_lights{ 8 };
+		static constexpr std::uint32_t max_shadowed_point_lights{ 32 };
+		static constexpr std::uint32_t default_shadowed_point_lights{ 8 };
 		static constexpr std::uint32_t point_shadow_resolution{ 256 };
 		static constexpr std::uint32_t point_shadow_layers{ max_shadowed_point_lights * 6 };
 		// Every shadow map a layer may be asked to draw (ShadowCascade::slot is below this).
@@ -362,8 +387,14 @@ namespace ax
 		// CloudWeatherMap::texels squared values clears it, so the environment's weather holds everywhere.
 		void set_cloud_weather(const CloudWeatherMap&);
 		bool has_cloud_weather() const noexcept { return m_cloudWeatherActive; }
+		// What stops precipitation round the camera (see PrecipitationCover); a cover without PrecipitationCover::texels
+		// squared heights clears it.
+		void set_precipitation_cover(const PrecipitationCover&);
 		// This frame's point lights (the nearest max_point_lights to each view are used); the caller refills them.
 		std::vector<ScenePointLight>& point_lights() noexcept { return m_pointLights; }
+		// How many of the nearest shadow-casting point lights get shadow cubemaps (0..max_shadowed_point_lights).
+		void set_point_shadow_slots(std::uint32_t count) noexcept { m_pointShadowSlots = std::min(count, max_shadowed_point_lights); }
+		std::uint32_t point_shadow_slots() const noexcept { return m_pointShadowSlots; }
 		// Voxel-traced indirect lighting volume around the camera (off by default).
 		IndirectLight& indirect_light() noexcept { return m_indirect; }
 		const IndirectLight& indirect_light() const noexcept { return m_indirect; }
@@ -457,9 +488,14 @@ namespace ax
 			// Where the camera was for each set of matrices (they are relative to it).
 			glm::dvec3 lastShadowCamera{}, olderShadowCamera{};
 			std::uint64_t shadowStepSeen{};
-			// What each cascade's map was last drawn with, and how many frames ago: a farther cascade whose matrix has not
-			// changed (the camera has not moved a texel, the sun has not stepped) is only redrawn every few frames.
+			// What each cascade's kept map was last drawn with (its matrix, relative to where the camera then was, and its box
+			// in the world), and how many frames ago: while its box holds (the camera has not moved a snapping step, the sun
+			// has not stepped) and nothing still changed inside it, the map is kept, its matrix moved to the camera's place,
+			// and redrawn only every few frames.
 			std::array<glm::mat4, shadow_cascades> drawnShadowMatrices{};
+			std::array<glm::dvec3, shadow_cascades> drawnShadowCamera{};
+			std::array<glm::dvec4, shadow_cascades> drawnShadowBoxes{};
+			std::array<glm::vec3, shadow_cascades> drawnShadowSun{};
 			std::array<std::uint32_t, shadow_cascades> shadowAge{};
 			std::array<bool, shadow_cascades> shadowDrawn{};
 			gpu::TrackedBuffer tonemapBuffer{}, taaBuffer{};
@@ -512,7 +548,7 @@ namespace ax
 			ViewTargets targets;
 		};
 
-		bool create_view(ViewTargets&, std::uint32_t shadowResolution, const char* label);
+		bool create_view(ViewTargets&, std::uint32_t shadowResolution, const char* label, bool withPointShadows = false);
 		bool resize_view(ViewTargets&, std::uint32_t width, std::uint32_t height, std::uint32_t divisor);
 		// Renders a view's scene into its HDR target and post-processes it (anti-aliasing, exposure, bloom).
 		void render_view(wgpu::CommandEncoder&, ViewTargets&, std::uint32_t view, const Camera3D&, bool shadowsWanted, double time);
@@ -544,6 +580,7 @@ namespace ax
 		void update_shadow_sun();
 		std::vector<SceneLayer*> m_layers{};
 		std::vector<ScenePointLight> m_pointLights{};
+		std::uint32_t m_pointShadowSlots{ default_shadowed_point_lights };
 		PassTiming m_timing{};
 
 		wgpu::BindGroupLayout m_frameLayout{}, m_shadowFrameLayout{}, m_sceneInputsLayout{};
@@ -588,8 +625,15 @@ namespace ax
 		glm::dvec2 m_cloudWeatherOrigin{};
 		double m_cloudWeatherCell{ 1.0 };
 		bool m_cloudWeatherActive{ false };
+		// The precipitation cover (PrecipitationCover), in every view's frame group.
+		gpu::TrackedTexture m_precipCover{};
+		wgpu::TextureView m_precipCoverView{};
+		glm::ivec2 m_precipCoverOrigin{};
+		bool m_precipCoverActive{ false };
+		// `boxes`, when given, gets each cascade's box in the world: its snapped centre and radius (equal boxes cover the
+		// same ground, wherever the camera is within them).
 		std::array<glm::mat4, shadow_cascades> cascade_matrices(const Camera3D&, float aspect, const glm::vec3& sun, std::uint32_t resolution,
-			glm::vec4& splits, glm::vec4& texels) const;
+			glm::vec4& splits, glm::vec4& texels, std::array<glm::dvec4, shadow_cascades>* boxes = nullptr) const;
 
 		// The screen effect: the frame is tone mapped into `m_effectImage` (as large as the target), which the effect's
 		// pipeline (one per target format and sample count) draws into the target.
