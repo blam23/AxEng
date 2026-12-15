@@ -759,6 +759,105 @@ fn relief_march(in: VoxelOut, material: Material, fade: f32) -> Relief
 	return r;
 }
 
+// Fast hit-only march for the depth pre-pass: no uv, no normal, no sun shadow march.
+fn relief_hit(in: VoxelOut, material: Material, fade: f32) -> bool
+{
+	var wear: ReliefWear;
+	wear.res = i32(textureDimensions(blockTextures).x);
+	let resF = f32(wear.res);
+	wear.relief = round(material.relief.x * fade);
+	wear.bevel = round(material.relief.y * fade);
+	if (wear.relief <= 0.0 && wear.bevel <= 0.0) { return true; }
+
+	let axis = in.faceId / 2u;
+	let sgn = select(-1.0, 1.0, (in.faceId & 1u) == 0u);
+	let local = in.relative + frame.indirectOffset.xyz;
+	let viewDir = normalize(in.relative);
+	let dir = viewDir * resF;
+	let dd = -sgn * dir[axis];
+	if (dd <= 0.0) { return false; }
+	let planeT = round(local[axis]) * resF;
+
+	let faceBit = 1u << in.faceId;
+	var pos = local * resF;
+	pos[axis] = planeT - sgn * 1e-3;
+	var cell = vec3i(floor(pos));
+	var b = vec3i(floor(vec3f(cell) / resF));
+	var info = relief_block(b);
+	let u = (axis + 1u) % 3u;
+	let v = (axis + 2u) % 3u;
+	if (!info.solid || (info.open & faceBit) == 0u)
+	{
+		let bu = round(pos[u] / resF) * resF;
+		let bv = round(pos[v] / resF) * resF;
+		let nearU = abs(pos[u] - bu) < 0.05;
+		let nearV = abs(pos[v] - bv) < 0.05;
+		let nu = bu + select(-1e-3, 1e-3, pos[u] < bu);
+		let nv = bv + select(-1e-3, 1e-3, pos[v] < bv);
+		var found = false;
+		for (var k = 1u; k <= 3u; k++)
+		{
+			if ((k & 1u) != 0u && !nearU) { continue; }
+			if ((k & 2u) != 0u && !nearV) { continue; }
+			var p = pos;
+			if ((k & 1u) != 0u) { p[u] = nu; }
+			if ((k & 2u) != 0u) { p[v] = nv; }
+			let nc = vec3i(floor(p));
+			let nb = vec3i(floor(vec3f(nc) / resF));
+			let ni = relief_block(nb);
+			if (ni.solid && (ni.open & faceBit) != 0u)
+			{
+				pos = p;
+				cell = nc;
+				b = nb;
+				info = ni;
+				found = true;
+				break;
+			}
+		}
+		if (!found) { return true; }
+	}
+
+	// Exact interior fast-path: if the ray reaches depth `reach` (where the block's core is guaranteed solid) while
+	// still inside `b` and at least `reach` texels from any open side face of `b`, it can never discard.
+	let reach = max(wear.relief, wear.bevel);
+	let tCore = reach / dd;
+	let lu = pos[u] + dir[u] * tCore - f32(b[u]) * resF;
+	let lv = pos[v] + dir[v] * tCore - f32(b[v]) * resF;
+	let minU = select(0.0, reach, (info.open & (1u << (2u * u + 1u))) != 0u);
+	let maxU = resF - select(0.0, reach, (info.open & (1u << (2u * u))) != 0u);
+	let minV = select(0.0, reach, (info.open & (1u << (2u * v + 1u))) != 0u);
+	let maxV = resF - select(0.0, reach, (info.open & (1u << (2u * v))) != 0u);
+	if (lu >= minU && lu < maxU && lv >= minV && lv < maxV) { return true; }
+
+	wear.layer = in.layer;
+	wear.average = luminance(textureLoad(blockTextures, vec2i(0), in.layer, i32(textureNumLevels(blockTextures)) - 1).rgb);
+
+	let step = vec3i(select(vec3i(-1), vec3i(1), dir > vec3f(0.0)));
+	let inv = select(vec3f(1e9), 1.0 / abs(dir), abs(dir) > vec3f(1e-6));
+	var tMax = select(pos - vec3f(cell), vec3f(cell + vec3i(1)) - pos, dir > vec3f(0.0)) * inv;
+	var tEnter = 0.0;
+	for (var i = 0; i < 64; i++)
+	{
+		let nb = vec3i(floor(vec3f(cell) / resF));
+		if (any(nb != b))
+		{
+			b = nb;
+			info = relief_block(b);
+			if (!info.solid) { return false; }
+		}
+		if (relief_occupied(info, b, cell - b * wear.res, wear)) { return true; }
+		if (tEnter * dd > resF) { return false; }
+		var a = 0u;
+		if (tMax.y < tMax[a]) { a = 1u; }
+		if (tMax.z < tMax[a]) { a = 2u; }
+		tEnter = tMax[a];
+		tMax[a] += inv[a];
+		cell[a] += step[a];
+	}
+	return true;
+}
+
 fn rotate_2d(v: vec2f, c: f32, s: f32) -> vec2f
 {
 	return vec2f(v.x * c - v.y * s, v.x * s + v.y * c);
@@ -1210,7 +1309,24 @@ fn shade_voxel_opaque(in: VoxelOut, quadNormal: vec3f, s: Surface, dist: f32, vi
 	return out;
 }
 
-// Unit-scale solid opaque faces: no discard, enabling full hardware early-Z rejection on front-to-back terrain draws.
+// Depth-only relief pre-pass (used with ColorWriteMask::None): discards pixels carved away by open beveled edges so
+// the following fs_voxel_opaque pass can run with Equal-Z, no discard, and full hardware early-Z rejection.
+@fragment
+fn fs_voxel_relief_depth(in: VoxelOut) -> SceneSurface
+{
+	let dist = length(in.relative);
+	let material = materials[in.layer];
+	if ((material.relief.x > 0.0 || material.relief.y > 0.0) && dist < relief_far && frame.indirectOffset.w > 0.5
+		&& relief_section(in.section))
+	{
+		if (!relief_hit(in, material, 1.0 - smoothstep(relief_near, relief_far, dist))) { discard; }
+	}
+	var out: SceneSurface;
+	return out;
+}
+
+// Unit-scale solid opaque faces: no discard, enabling full hardware early-Z rejection on front-to-back terrain draws
+// (and Equal-Z shading after fs_voxel_relief_depth when relief is active).
 @fragment
 fn fs_voxel_opaque(in: VoxelOut) -> SceneSurface
 {
@@ -1225,7 +1341,6 @@ fn fs_voxel_opaque(in: VoxelOut) -> SceneSurface
 		&& relief_section(in.section))
 	{
 		let r = relief_march(in, material, 1.0 - smoothstep(relief_near, relief_far, dist));
-		if (!r.hit) { discard; }
 		face.uv = r.uv;
 		face.normal = r.normal;
 		// Darker down in its pits (they see less of the sky).

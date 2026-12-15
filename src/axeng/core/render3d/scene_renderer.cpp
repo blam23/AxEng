@@ -1609,8 +1609,11 @@ namespace ax
 		// changes, at most every few frames, and now and then anyway); what moves near it is drawn over a copy each frame.
 		{
 			std::array<glm::mat4, point_shadow_layers> faceMatrices{};
+			const auto shadowSlots{ std::min(m_pointShadowSlots, max_shadowed_point_lights) };
 			bool anyShadowed{ false };
-			for (std::uint32_t slot{}; slot < max_shadowed_point_lights; ++slot)
+			std::uint32_t backgroundRedraws{};
+			constexpr std::uint32_t max_background_redraws{ 4 };
+			for (std::uint32_t slot{}; slot < shadowSlots; ++slot)
 			{
 				const auto* light{ shadowedLights[slot] };
 				if (light == nullptr) continue;
@@ -1624,7 +1627,12 @@ namespace ax
 				if (changes.stillChanged && !moved)
 					for (const auto* layer : m_layers)
 						stillNear = stillNear || layer->still_changed_near(frame, centre, radius);
-				const bool redrawStill{ moved || stillNear || state.age >= 240 };
+				// Stagger periodic refreshes across slots and cap non-urgent redraws per frame so many slots never spike together.
+				const bool aged{ state.age >= 240u + slot * 7u };
+				const bool wantBackground{ stillNear || aged };
+				const bool doBackground{ wantBackground && backgroundRedraws < max_background_redraws };
+				const bool redrawStill{ moved || doBackground };
+				if (!moved && doBackground) ++backgroundRedraws;
 				bool movingNear{ false };
 				if (changes.moving)
 					for (const auto* layer : m_layers)
@@ -1669,7 +1677,7 @@ namespace ax
 				}
 			}
 			if (anyShadowed)
-				m_queue.WriteBuffer(view.pointShadowMatrices, 0, faceMatrices.data(), sizeof(faceMatrices));
+				m_queue.WriteBuffer(view.pointShadowMatrices, 0, faceMatrices.data(), sizeof(glm::mat4) * shadowSlots * 6);
 		}
 		if (keepOlder)
 		{

@@ -239,6 +239,26 @@ namespace ax
 			desc.label = "VoxelsOpaqueBatched";
 			desc.vertex.entryPoint = "vs_voxel_batched";
 			m_opaqueBatchedPipeline = m_device.CreateRenderPipeline(&desc);
+			// When relief is active, a depth-only pre-pass discards beveled silhouettes so the shading pass runs with
+			// Equal-Z and no discard, preserving full hardware early-Z rejection on occluded terrain behind it.
+			{
+				wgpu::DepthStencilState equalDepth{ depth };
+				equalDepth.depthWriteEnabled = wgpu::OptionalBool::False;
+				equalDepth.depthCompare = wgpu::CompareFunction::Equal;
+				desc.depthStencil = &equalDepth;
+				desc.label = "VoxelsOpaqueReliefBatched";
+				m_opaqueReliefBatchedPipeline = m_device.CreateRenderPipeline(&desc);
+				std::array<wgpu::ColorTargetState, 3> noColorTargets{ targets };
+				for (auto& t : noColorTargets) t.writeMask = wgpu::ColorWriteMask::None;
+				wgpu::FragmentState depthFragment{ fragmentState };
+				depthFragment.entryPoint = "fs_voxel_relief_depth";
+				depthFragment.targets = noColorTargets.data();
+				desc.depthStencil = &depth;
+				desc.fragment = &depthFragment;
+				desc.label = "VoxelsReliefDepthBatched";
+				m_reliefDepthBatchedPipeline = m_device.CreateRenderPipeline(&desc);
+				desc.fragment = &fragmentState;
+			}
 			fragmentState.entryPoint = "fs_voxel_scaled";
 			desc.label = "VoxelsScaledBatched";
 			m_scaledBatchedPipeline = m_device.CreateRenderPipeline(&desc);
@@ -397,6 +417,7 @@ namespace ax
 				readback.buffer = gpu::create_buffer(m_device, readDesc, "Voxels");
 			}
 			m_gpuCullingAvailable = m_cullPipeline != nullptr && m_opaqueBatchedPipeline != nullptr
+				&& m_reliefDepthBatchedPipeline != nullptr && m_opaqueReliefBatchedPipeline != nullptr
 				&& m_scaledBatchedPipeline != nullptr && m_cutoutBatchedPipeline != nullptr
 				&& m_shadowSolidBatchedPipeline != nullptr && m_shadowBatchedPipeline != nullptr;
 		}
@@ -473,8 +494,12 @@ namespace ax
 		std::vector<MaterialGpu> data{};
 		for (const auto& material : materials) data.push_back(to_gpu(material));
 		m_paneLayers.assign(materials.size(), false);
+		m_hasRelief = false;
 		for (std::size_t layer{}; layer < materials.size(); ++layer)
+		{
 			m_paneLayers[layer] = materials[layer].absorption == glm::vec3{ 0.0f };
+			if (materials[layer].relief > 0.0f || materials[layer].bevel > 0.0f) m_hasRelief = true;
+		}
 		// Layers past the end (and an empty list) read the default.
 		for (int spare{}; spare < 64; ++spare) data.push_back(to_gpu(VoxelMaterial{}));
 		wgpu::BufferDescriptor desc{};
@@ -1334,8 +1359,18 @@ namespace ax
 		// full hardware early-Z), then alpha-tested cutouts.
 		if (v.gpu)
 		{
-			pass.SetPipeline(m_opaqueBatchedPipeline);
-			pass.DrawIndirect(v.draws, 0);
+			if (m_hasRelief)
+			{
+				pass.SetPipeline(m_reliefDepthBatchedPipeline);
+				pass.DrawIndirect(v.draws, 0);
+				pass.SetPipeline(m_opaqueReliefBatchedPipeline);
+				pass.DrawIndirect(v.draws, 0);
+			}
+			else
+			{
+				pass.SetPipeline(m_opaqueBatchedPipeline);
+				pass.DrawIndirect(v.draws, 0);
+			}
 			pass.SetPipeline(m_scaledBatchedPipeline);
 			pass.DrawIndirect(v.draws, 7 * sizeof(DrawArgsGpu));
 			pass.SetPipeline(m_cutoutBatchedPipeline);

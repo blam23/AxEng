@@ -271,7 +271,8 @@ namespace ax
 		wgpu::BindGroupLayout m_layout{};
 		wgpu::RenderPipeline m_opaquePipeline{}, m_cutoutPipeline{}, m_translucentPipeline{}, m_shadowPipeline{};
 		// The GPU-culled draws' (vertices from the batch lists).
-		wgpu::RenderPipeline m_opaqueBatchedPipeline{}, m_scaledBatchedPipeline{}, m_cutoutBatchedPipeline{}, m_shadowSolidBatchedPipeline{}, m_shadowBatchedPipeline{};
+		wgpu::RenderPipeline m_opaqueBatchedPipeline{}, m_reliefDepthBatchedPipeline{}, m_opaqueReliefBatchedPipeline{},
+			m_scaledBatchedPipeline{}, m_cutoutBatchedPipeline{}, m_shadowSolidBatchedPipeline{}, m_shadowBatchedPipeline{};
 		wgpu::BindGroupLayout m_cascadeLayout{};
 		wgpu::Sampler m_sampler{}, m_linearSampler{};
 		gpu::TrackedTexture m_textures{}, m_materialTextures{};
@@ -279,6 +280,7 @@ namespace ax
 		gpu::TrackedBuffer m_materials{};
 		// Per texture layer: a pane (no absorption), whose colour tints light through it. Layers past the end are panes.
 		std::vector<bool> m_paneLayers{};
+		bool m_hasRelief{ false };
 		bool pane_mesh(const Mesh&) const noexcept;
 		wgpu::RenderPipeline m_tintPipeline{};
 
