@@ -641,10 +641,10 @@ fn ggx_specular(n: vec3f, v: vec3f, l: vec3f, roughness: f32, f0: vec3f) -> vec3
 fn point_shadow(light: PointLight, relative: vec3f, n: vec3f) -> f32
 {
 	let cube = u32(light.shadow.x);
-	let fromLight = relative - light.position.xyz;
-	let distance = length(fromLight);
+	let distance = length(relative - light.position.xyz);
 	// Pushed out by about a texel at that distance (a 90 degree face of point_shadow_resolution texels).
 	let p = relative + n * (0.012 * distance + 0.02);
+	let fromLight = p - light.position.xyz;
 	let a = abs(fromLight);
 	var face = 0u;
 	if (a.x >= a.y && a.x >= a.z) { face = select(1u, 0u, fromLight.x > 0.0); }
@@ -655,7 +655,7 @@ fn point_shadow(light: PointLight, relative: vec3f, n: vec3f) -> f32
 	if (clip.w <= light.shadow.z) { return 1.0; }
 	let ndc = clip.xyz / clip.w;
 	let uv = vec2f(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-	let depth = ndc.z - 0.0002;
+	let depth = ndc.z - 0.00002;
 	let size = f32(textureDimensions(pointShadowMap).x);
 	let offset = 0.5 / size;
 	var lit = textureSampleCompareLevel(pointShadowMap, shadowSampler, uv + vec2f(-offset, -offset), layer, depth);
@@ -665,9 +665,13 @@ fn point_shadow(light: PointLight, relative: vec3f, n: vec3f) -> f32
 	return lit * 0.25;
 }
 
-// Diffuse light from the frame's point lights on a camera-relative point with normal n (rgb), and (w) how much of the
-// voxel light there is left by the shadows of lights standing in for glowing blocks (PointLight shadow.y).
-fn point_lighting_shaded(relative: vec3f, n: vec3f) -> vec4f
+// Diffuse light from the frame's point lights on a camera-relative point with geometric normal `geomN` and shading
+// normal `n` (rgb), and (w) how much of the voxel light there is left by the shadows of lights standing in for glowing
+// blocks (PointLight shadow.y). Lights behind the geometric plane are shadowed directly without sampling the cubemap,
+// avoiding grazing back-face shadow acne (e.g. a glowing block flush in a wall). `voxelGate` (0..1) gates lights that
+// stand in for glowing voxel blocks (`shadow.y > 0`) by the voxel block light present, preventing shadow-map leaks
+// into sealed rooms.
+fn point_lighting_shaded_geom(relative: vec3f, geomN: vec3f, n: vec3f, voxelGate: f32) -> vec4f
 {
 	var total = vec3f(0.0);
 	var voxel = 1.0;
@@ -675,25 +679,33 @@ fn point_lighting_shaded(relative: vec3f, n: vec3f) -> vec4f
 	for (var i = 0u; i < count; i++)
 	{
 		let light = pointLights[i];
+		let gate = select(1.0, voxelGate, light.shadow.y > 0.0);
+		if (gate <= 0.0) { continue; }
 		let offset = light.position.xyz - relative;
 		let distance2 = max(dot(offset, offset), 0.25);
 		let radius = light.position.w;
 		if (distance2 >= radius * radius) { continue; }
 		let l = offset * inverseSqrt(distance2);
+		let front = dot(geomN, l) > 0.0;
 		// Inverse square, windowed to reach 0 at the radius.
 		let window = pow(clamp(1.0 - pow(distance2 / (radius * radius), 2.0), 0.0, 1.0), 2.0);
-		let facing = max(dot(n, l), 0.0);
+		let facing = select(0.0, max(dot(n, l), 0.0), front);
 		var lit = 1.0;
 		if (light.shadow.x >= 0.0)
 		{
-			lit = point_shadow(light, relative, n);
+			lit = select(0.0, point_shadow(light, relative, geomN), front);
 			// Voxel light near the light is mostly its own: its shadow darkens that too, less towards its radius.
 			let share = light.shadow.y * clamp(1.0 - sqrt(distance2) / radius, 0.0, 1.0);
 			voxel *= mix(1.0, lit, share);
 		}
-		total += light.colour.rgb * (facing * window * lit / distance2);
+		total += light.colour.rgb * (facing * window * lit * gate / distance2);
 	}
 	return vec4f(total, voxel);
+}
+
+fn point_lighting_shaded(relative: vec3f, n: vec3f) -> vec4f
+{
+	return point_lighting_shaded_geom(relative, n, n, 1.0);
 }
 
 // Diffuse light from the frame's point lights on a camera-relative point with normal n (shadowed where they cast one).

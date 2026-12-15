@@ -365,7 +365,8 @@ namespace ax
 		static constexpr std::uint32_t inset_shadow_resolution{ 1024 };
 		static constexpr std::uint32_t max_point_lights{ 64 };
 		// Point lights with shadows: a cube of maps each (6 layers of point_shadow_resolution), drawn after the sun's slots.
-		static constexpr std::uint32_t max_shadowed_point_lights{ 8 };
+		static constexpr std::uint32_t max_shadowed_point_lights{ 32 };
+		static constexpr std::uint32_t default_shadowed_point_lights{ 8 };
 		static constexpr std::uint32_t point_shadow_resolution{ 256 };
 		static constexpr std::uint32_t point_shadow_layers{ max_shadowed_point_lights * 6 };
 		// Every shadow map a layer may be asked to draw (ShadowCascade::slot is below this).
@@ -391,6 +392,9 @@ namespace ax
 		void set_precipitation_cover(const PrecipitationCover&);
 		// This frame's point lights (the nearest max_point_lights to each view are used); the caller refills them.
 		std::vector<ScenePointLight>& point_lights() noexcept { return m_pointLights; }
+		// How many of the nearest shadow-casting point lights get shadow cubemaps (0..max_shadowed_point_lights).
+		void set_point_shadow_slots(std::uint32_t count) noexcept { m_pointShadowSlots = std::min(count, max_shadowed_point_lights); }
+		std::uint32_t point_shadow_slots() const noexcept { return m_pointShadowSlots; }
 		// Voxel-traced indirect lighting volume around the camera (off by default).
 		IndirectLight& indirect_light() noexcept { return m_indirect; }
 		const IndirectLight& indirect_light() const noexcept { return m_indirect; }
@@ -544,7 +548,7 @@ namespace ax
 			ViewTargets targets;
 		};
 
-		bool create_view(ViewTargets&, std::uint32_t shadowResolution, const char* label);
+		bool create_view(ViewTargets&, std::uint32_t shadowResolution, const char* label, bool withPointShadows = false);
 		bool resize_view(ViewTargets&, std::uint32_t width, std::uint32_t height, std::uint32_t divisor);
 		// Renders a view's scene into its HDR target and post-processes it (anti-aliasing, exposure, bloom).
 		void render_view(wgpu::CommandEncoder&, ViewTargets&, std::uint32_t view, const Camera3D&, bool shadowsWanted, double time);
@@ -576,6 +580,7 @@ namespace ax
 		void update_shadow_sun();
 		std::vector<SceneLayer*> m_layers{};
 		std::vector<ScenePointLight> m_pointLights{};
+		std::uint32_t m_pointShadowSlots{ default_shadowed_point_lights };
 		PassTiming m_timing{};
 
 		wgpu::BindGroupLayout m_frameLayout{}, m_shadowFrameLayout{}, m_sceneInputsLayout{};

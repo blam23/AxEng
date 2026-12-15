@@ -715,7 +715,7 @@ namespace ax
 		}
 		return indirectReady && m_frameLayout != nullptr && m_skyPipeline != nullptr && m_cloudPipeline != nullptr
 			&& m_precipPipeline != nullptr && m_lightningPipeline != nullptr && m_tonemapShader != nullptr
-			&& create_view(m_main, shadow_resolution, "Scene");
+			&& create_view(m_main, shadow_resolution, "Scene", true);
 	}
 
 	void SceneRenderer::set_cloud_weather(const CloudWeatherMap& map)
@@ -758,7 +758,7 @@ namespace ax
 		*this = {};
 	}
 
-	bool SceneRenderer::create_view(ViewTargets& view, std::uint32_t shadowResolution, const char* label)
+	bool SceneRenderer::create_view(ViewTargets& view, std::uint32_t shadowResolution, const char* label, bool withPointShadows)
 	{
 		view = {};
 		const auto buffer{ [&](std::uint64_t size, wgpu::BufferUsage usage)
@@ -833,29 +833,34 @@ namespace ax
 			view.shadowTintLayers.push_back(view.shadowTint.CreateView(&layerView));
 		}
 
-		// Shadowed point lights' cubes, and the kept maps of their still casters.
+		// Shadowed point lights' cubes, and the kept maps of their still casters (insets skip point shadows, so a
+		// single dummy cube satisfies the shared bind group layout).
+		const std::uint32_t pointLayers{ withPointShadows ? point_shadow_layers : 6u };
 		wgpu::TextureDescriptor pointDesc{};
 		pointDesc.label = "ScenePointShadows";
-		pointDesc.size = { point_shadow_resolution, point_shadow_resolution, point_shadow_layers };
+		pointDesc.size = { point_shadow_resolution, point_shadow_resolution, pointLayers };
 		pointDesc.format = shadow_format;
 		pointDesc.usage = wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::CopyDst;
 		view.pointShadowMap = gpu::create_texture(m_device, pointDesc, "Scene3D");
-		pointDesc.usage = wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::CopySrc;
-		view.pointStillMap = gpu::create_texture(m_device, pointDesc, "Scene3D");
 		view.pointShadowView = view.pointShadowMap.CreateView(&arrayView);
 		view.pointShadowLayers.clear();
 		view.pointStillLayers.clear();
-		for (std::uint32_t layer{}; layer < point_shadow_layers; ++layer)
+		if (withPointShadows)
 		{
-			wgpu::TextureViewDescriptor layerView{};
-			layerView.dimension = wgpu::TextureViewDimension::e2D;
-			layerView.baseArrayLayer = layer;
-			layerView.arrayLayerCount = 1;
-			view.pointShadowLayers.push_back(view.pointShadowMap.CreateView(&layerView));
-			view.pointStillLayers.push_back(view.pointStillMap.CreateView(&layerView));
+			pointDesc.usage = wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::CopySrc;
+			view.pointStillMap = gpu::create_texture(m_device, pointDesc, "Scene3D");
+			for (std::uint32_t layer{}; layer < pointLayers; ++layer)
+			{
+				wgpu::TextureViewDescriptor layerView{};
+				layerView.dimension = wgpu::TextureViewDimension::e2D;
+				layerView.baseArrayLayer = layer;
+				layerView.arrayLayerCount = 1;
+				view.pointShadowLayers.push_back(view.pointShadowMap.CreateView(&layerView));
+				view.pointStillLayers.push_back(view.pointStillMap.CreateView(&layerView));
+			}
 		}
 		view.pointSlots = {};
-		view.pointShadowMatrices = buffer(sizeof(glm::mat4) * point_shadow_layers, wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopyDst);
+		view.pointShadowMatrices = buffer(sizeof(glm::mat4) * pointLayers, wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopyDst);
 
 		view.cloudShadow = create_target(m_device, "SceneCloudShadow", cloud_shadow_texels, cloud_shadow_texels, cloud_shadow_format,
 			wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::TextureBinding);
@@ -863,7 +868,7 @@ namespace ax
 
 		const std::array entries{ bind(0, view.frameBuffer, sizeof(FrameGpu)), bind(1, view.shadowView), bind(2, m_shadowSampler),
 			bind(3, view.pointLightBuffer, sizeof(PointLightGpu) * max_point_lights), bind(4, view.cloudShadowView), bind(5, m_linearSampler),
-			bind(6, view.shadowTintView), bind(7, view.pointShadowView), bind(8, view.pointShadowMatrices, sizeof(glm::mat4) * point_shadow_layers),
+			bind(6, view.shadowTintView), bind(7, view.pointShadowView), bind(8, view.pointShadowMatrices, sizeof(glm::mat4) * pointLayers),
 			bind(9, m_indirect.state(), m_indirect.state_bytes()), bind(10, m_indirect.voxels_view()), bind(11, m_cloudWeatherView),
 			bind(12, m_linearSampler), bind(13, m_precipCoverView) };
 		view.frameGroup = create_group(m_device, m_frameLayout, entries);
@@ -1325,16 +1330,19 @@ namespace ax
 			std::partial_sort(nearest.begin(), nearest.begin() + static_cast<std::ptrdiff_t>(count), nearest.end(),
 				[](const auto& a, const auto& b) { return a.first < b.first; });
 			std::vector<std::int32_t> slotOf(count, -1);
+			const auto shadowSlots{ std::min(m_pointShadowSlots, max_shadowed_point_lights) };
 			if (viewIndex == 0)
 			{
+				for (std::uint32_t slot{ shadowSlots }; slot < max_shadowed_point_lights; ++slot)
+					view.pointSlots[slot].valid = false;
 				std::vector<std::size_t> wanted{};
-				for (std::size_t index{}; index < count && wanted.size() < max_shadowed_point_lights; ++index)
+				for (std::size_t index{}; index < count && wanted.size() < shadowSlots; ++index)
 					if (nearest[index].second->shadows && nearest[index].second->radius > nearest[index].second->shadowNear) wanted.push_back(index);
 				std::array<bool, max_shadowed_point_lights> taken{};
 				for (const auto index : wanted)
 				{
 					const auto& light{ *nearest[index].second };
-					for (std::uint32_t slot{}; slot < max_shadowed_point_lights; ++slot)
+					for (std::uint32_t slot{}; slot < shadowSlots; ++slot)
 					{
 						const auto& state{ view.pointSlots[slot] };
 						if (taken[slot] || !state.valid || state.position != light.position || state.radius != light.radius) continue;
@@ -1346,7 +1354,7 @@ namespace ax
 				for (const auto index : wanted)
 				{
 					if (slotOf[index] >= 0) continue;
-					for (std::uint32_t slot{}; slot < max_shadowed_point_lights; ++slot)
+					for (std::uint32_t slot{}; slot < shadowSlots; ++slot)
 					{
 						if (taken[slot]) continue;
 						taken[slot] = true;
@@ -1359,6 +1367,9 @@ namespace ax
 			for (std::size_t index{}; index < count; ++index)
 			{
 				const auto& light{ *nearest[index].second };
+				// A shadow-casting light must not fall back to unshadowed when all shadow slots are full, or it would
+				// shine straight through solid walls.
+				if (slotOf[index] < 0 && light.shadows) continue;
 				if (slotOf[index] >= 0) shadowedLights[static_cast<std::size_t>(slotOf[index])] = &light;
 				lights.push_back({ .position = { glm::vec3{ light.position - camera.position }, light.radius }, .colour = { light.colour, 0.0f },
 					.shadow = { static_cast<float>(slotOf[index]), std::clamp(light.voxelShadow, 0.0f, 1.0f), light.shadowNear, 0.0f } });

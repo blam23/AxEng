@@ -624,17 +624,52 @@ fn relief_march(in: VoxelOut, material: Material, fade: f32) -> Relief
 	let viewDir = normalize(in.relative);
 	let dir = viewDir * resF;	// texels per block travelled
 	let dd = -sgn * dir[axis];	// depth gained per block travelled
-	if (dd <= 1e-3) { return r; }
+	if (dd <= 0.0) { r.hit = false; return r; }
 	let planeT = round(local[axis]) * resF;
 
-	// Start just inside the face, in its own block. A pixel on an edge can round into the empty block beside: it draws the
-	// plain face rather than let the ray through.
+	// Start just inside the face, in its own block. A pixel right on a block edge can round slightly across the boundary
+	// into an empty neighbour (open silhouette edge) or a buried neighbour whose face is not open: nudge it back into
+	// the block that owns this face so it marches (and bevels/discards) instead of drawing a flat outline or wrong block.
+	let faceBit = 1u << in.faceId;
 	var pos = local * resF;
 	pos[axis] = planeT - sgn * 1e-3;
 	var cell = vec3i(floor(pos));
 	var b = vec3i(floor(vec3f(cell) / resF));
 	var info = relief_block(b);
-	if (!info.solid) { return r; }
+	if (!info.solid || (info.open & faceBit) == 0u)
+	{
+		let u = (axis + 1u) % 3u;
+		let v = (axis + 2u) % 3u;
+		let bu = round(pos[u] / resF) * resF;
+		let bv = round(pos[v] / resF) * resF;
+		let nearU = abs(pos[u] - bu) < 0.05;
+		let nearV = abs(pos[v] - bv) < 0.05;
+		let nu = bu + select(-1e-3, 1e-3, pos[u] < bu);
+		let nv = bv + select(-1e-3, 1e-3, pos[v] < bv);
+		var found = false;
+		for (var k = 1u; k <= 3u; k++)
+		{
+			if ((k & 1u) != 0u && !nearU) { continue; }
+			if ((k & 2u) != 0u && !nearV) { continue; }
+			var p = pos;
+			if ((k & 1u) != 0u) { p[u] = nu; }
+			if ((k & 2u) != 0u) { p[v] = nv; }
+			let nc = vec3i(floor(p));
+			let nb = vec3i(floor(vec3f(nc) / resF));
+			let ni = relief_block(nb);
+			if (ni.solid && (ni.open & faceBit) != 0u)
+			{
+				pos = p;
+				cell = nc;
+				b = nb;
+				info = ni;
+				found = true;
+				break;
+			}
+		}
+		if (!found) { return r; }
+	}
+	let b0 = b;
 
 	let step = vec3i(select(vec3i(-1), vec3i(1), dir > vec3f(0.0)));
 	let inv = select(vec3f(1e9), 1.0 / abs(dir), abs(dir) > vec3f(1e-6));
@@ -649,6 +684,12 @@ fn relief_march(in: VoxelOut, material: Material, fade: f32) -> Relief
 		{
 			b = nb;
 			info = relief_block(b);
+			if (!info.solid)
+			{
+				// Left solid terrain through an open edge: nothing of this block is here.
+				r.hit = false;
+				return r;
+			}
 		}
 		if (relief_occupied(info, b, cell - b * wear.res, wear))
 		{
@@ -658,7 +699,6 @@ fn relief_march(in: VoxelOut, material: Material, fade: f32) -> Relief
 		}
 		if (tEnter * dd > resF)
 		{
-			// Through an open edge and down past the block's face: nothing of this block here.
 			r.hit = false;
 			return r;
 		}
@@ -673,12 +713,18 @@ fn relief_march(in: VoxelOut, material: Material, fade: f32) -> Relief
 	if (tHit < 0.0) { return r; }
 	r.depth = tHit * dd;
 	let hitPos = pos + dir * tHit;
-	// The texel hit (a wall's just inside its cell; moving along the face's own normal changes nothing).
-	r.uv = relief_uv(axis, (hitPos - r.normal * 0.25) / resF);
+	if (tHit > 0.0)
+	{
+		// The texel hit (a wall's just inside its cell), clamped inside the starting block so stepping into a solid
+		// neighbour never wraps the face's texture to its opposite edge.
+		let bMin = vec3f(b0 * wear.res) + 0.5;
+		let bMax = vec3f((b0 + 1) * wear.res) - 0.5;
+		r.uv = relief_uv(axis, clamp(hitPos - r.normal * 0.25, bMin, bMax) / resF);
+	}
 
-	// The sun kept off by the relief: from the hit towards the sun, cell by cell, until above the face.
+	// The sun kept off by the relief: from the hit towards the sun, cell by cell, until above the face or out in air.
 	let sun = frame.sunDirection.xyz;
-	if (r.depth > 0.0 && dot(sun, in.normal) > 0.0)
+	if (r.depth > 0.0 && dot(sun, r.normal) > 0.0)
 	{
 		let sdir = sun * resF;
 		let spos = hitPos + r.normal * 0.01;
@@ -701,6 +747,7 @@ fn relief_march(in: VoxelOut, material: Material, fade: f32) -> Relief
 			{
 				b = nb;
 				info = relief_block(b);
+				if (!info.solid) { break; }
 			}
 			if (relief_occupied(info, b, scell - b * wear.res, wear))
 			{
@@ -1084,14 +1131,15 @@ fn luminance(c: vec3f) -> f32
 }
 
 // Light falling on a point from everything but the sun's direct light and reflections: the sky (by sky light and
-// ambient occlusion), block light, and point lights.
-fn diffuse_light(in: VoxelOut, n: vec3f, occlusion: f32) -> vec3f
+// ambient occlusion), block light, and point lights. `quadNormal` is the un-perturbed face normal for shadow biasing.
+fn diffuse_light(in: VoxelOut, quadNormal: vec3f, n: vec3f, occlusion: f32) -> vec3f
 {
 	let hemisphere = mix(0.45, 1.0, n.y * 0.5 + 0.5);
 	let sky = frame.ambient.rgb * hemisphere * occlusion * sky_light_factor(in.light.w);
-	let ambient = indirect_light(in.relative, in.normal, n, sky, occlusion);
+	let ambient = indirect_light(in.relative, quadNormal, n, sky, occlusion);
 	let block = in.light.rgb;
-	let points = point_lighting_shaded(in.relative, n);
+	let voxelGate = smoothstep(0.0, 0.06, max(block.r, max(block.g, block.b)));
+	let points = point_lighting_shaded_geom(in.relative, quadNormal, n, voxelGate);
 	let blockLight = block * block * frame.lighting.x * mix(0.5, 1.0, in.ambient) * points.w;
 	return ambient + blockLight + points.rgb;
 }
@@ -1115,7 +1163,7 @@ fn sun_reach(in: VoxelOut, n: vec3f, dist: f32) -> vec3f
 	return sun_light(snappedRelative, in.normal) * smoothstep(0.05, 0.45, in.light.w);
 }
 
-fn shade_voxel_opaque(in: VoxelOut, s: Surface, dist: f32, viewDir: vec3f) -> SceneSurface
+fn shade_voxel_opaque(in: VoxelOut, quadNormal: vec3f, s: Surface, dist: f32, viewDir: vec3f) -> SceneSurface
 {
 	let material = materials[in.layer];
 	let metalness = material.surface.x;
@@ -1145,7 +1193,7 @@ fn shade_voxel_opaque(in: VoxelOut, s: Surface, dist: f32, viewDir: vec3f) -> Sc
 				+ ggx_specular(sunN, v, sun, roughness, f0));
 		}
 	}
-	colour += diffuseColour * diffuse_light(in, n, occlusion);
+	colour += diffuseColour * diffuse_light(in, quadNormal, n, occlusion);
 	// The sky reflected, fading out on rough surfaces (screen-space reflections replace it where they find something).
 	let skyLight = sky_light_factor(in.light.w);
 	let envFresnel = fresnel_schlick_rough(nv, f0, roughness);
@@ -1186,7 +1234,7 @@ fn fs_voxel_opaque(in: VoxelOut) -> SceneSurface
 	}
 	var s = surface_opaque(face, face.normal, dist, grad);
 	s.shade = shade;
-	return shade_voxel_opaque(face, s, dist, viewDir);
+	return shade_voxel_opaque(face, in.normal, s, dist, viewDir);
 }
 
 // Relief fades out between these distances (blocks).
@@ -1300,7 +1348,7 @@ fn fs_voxel_cutout(in: VoxelOut) -> SceneSurface
 	let viewDir = in.relative / max(dist, 1e-6);
 	let s = surface_opaque(in, in.normal, dist, vec4f(dpdx(in.uv), dpdy(in.uv)));
 	if (s.albedo.a < 0.5) { discard; }
-	return shade_voxel_opaque(in, s, dist, viewDir);
+	return shade_voxel_opaque(in, in.normal, s, dist, viewDir);
 }
 
 // Smooth 2D value noise for world-anchored shoreline foam breakup and shallow-water caustics.
@@ -1425,7 +1473,7 @@ fn fs_voxel_translucent(in: VoxelOut) -> @location(0) vec4f
 	}
 	// A pane's cover (its frame) is lit like a solid surface.
 	let cover = select(s.albedo.a, 0.0, volume);
-	let coverColour = s.albedo.rgb * (diffuse_light(in, geometric, 0.2 + 0.8 * in.ambient * in.ambient)
+	let coverColour = s.albedo.rgb * (diffuse_light(in, geometric, geometric, 0.2 + 0.8 * in.ambient * in.ambient)
 		+ frame.sunColour.rgb * reach * max(dot(n, sun), 0.0));
 	body = mix(body, coverColour, cover);
 
