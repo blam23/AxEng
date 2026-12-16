@@ -9,6 +9,10 @@
 // Each voxel keeps the average light reaching it and the direction most of it comes from; surfaces read it from the open
 // voxels in front of them (so light does not leak through a wall), falling back to the plain ambient light outside the
 // volume or where it has not gathered yet.
+//
+// With `cascades` on (the default) the light is gathered by radiance cascades instead (indirect_cascades.wgsl): every
+// open voxel, every frame, with no noise, and with light given off by glowing blocks (IndirectMaterial::emission), so
+// lamps and other glowing blocks light their surroundings with soft shadows from everything in the volume.
 
 #include "axeng/core/voxel/voxel_chunk.h"
 #include "axeng/debug/gpu_memory.h"
@@ -38,6 +42,9 @@ namespace ax
 	{
 		glm::vec3 colour{ 0.5f };
 		IndirectKind kind{ IndirectKind::Empty };
+		// Light the block gives off (with cascades only): a solid block's faces' radiance, or what a see-through block adds
+		// to a ray crossing it (glowing plants).
+		glm::vec3 emission{ 0.0f };
 	};
 
 	class IndirectLight
@@ -57,8 +64,13 @@ namespace ax
 
 		// Off, surfaces get the plain ambient light and nothing is traced.
 		bool enabled{ false };
-		// Rays traced from each updated voxel, each frame.
+		// Radiance cascades (on) or a few random rays from an eighth of the voxels a frame (off).
+		bool cascades{ true };
+		// Rays traced from each updated voxel, each frame (without cascades).
 		std::uint32_t rays{ 4 };
+		// Radiance cascades (keep in step with rc_cascades in indirect_cascades.wgsl): each reaches twice as far, the last to
+		// 63 voxels, beyond which rays see the sky.
+		static constexpr std::uint32_t cascade_count{ 6 };
 
 		void set_source(ChunkSource);
 		// Indexed by block id (ids past the end are empty).
@@ -80,6 +92,8 @@ namespace ax
 
 	private:
 		void upload(const voxel::ChunkCoord&);
+		bool init_cascades(const wgpu::BindGroupLayout& shadowFrameLayout, std::string_view commonShader);
+		void encode_cascades(wgpu::ComputePassEncoder&);
 
 		wgpu::Device m_device{};
 		wgpu::Queue m_queue{};
@@ -89,9 +103,17 @@ namespace ax
 		wgpu::BindGroupLayout m_layout{};
 		wgpu::BindGroup m_group{};
 		wgpu::ComputePipeline m_pipeline{};
+		// Radiance cascades: each voxel's emission (rgb9e5), whether the sun reaches each open voxel, the cascades' light,
+		// and a slot of parameters per dispatch (dynamic offsets).
+		gpu::TrackedTexture m_emission{};
+		wgpu::TextureView m_emissionView{};
+		gpu::TrackedBuffer m_sunCache{}, m_cascadeLight{}, m_cascadeParams{}, m_probeVisibility{};
+		wgpu::BindGroupLayout m_cascadeLayout{};
+		wgpu::BindGroup m_cascadeGroup{};
+		wgpu::ComputePipeline m_sunPipeline{}, m_visibilityPipeline{}, m_cascadePipeline{}, m_gatherPipeline{};
 		ChunkSource m_source{};
 		std::vector<IndirectMaterial> m_materials{};
-		std::vector<std::uint32_t> m_materialColours{};
+		std::vector<std::uint32_t> m_materialColours{}, m_materialEmission{};
 		// Which chunk each slot of the volume holds, and whether it is up to date.
 		struct Slot
 		{
@@ -102,6 +124,9 @@ namespace ax
 		glm::ivec3 m_origin{};
 		std::uint32_t m_frame{};
 		bool m_cleared{ false };
-		std::vector<std::uint8_t> m_scratch{}, m_ordered{};
+		std::vector<std::uint8_t> m_scratch{}, m_ordered{}, m_emissionScratch{}, m_emissionOrdered{};
+		// Where the cascades last gathered (the volume's origin), and whether they have.
+		glm::ivec3 m_cascadeOrigin{};
+		bool m_cascadesValid{ false };
 	};
 }

@@ -1549,7 +1549,7 @@ fn relief_distant(in: VoxelOut, material: Material, dist: f32, uvGrad: vec4f) ->
 		let sunRatio = clamp(seen / max(topNl, 0.05), 0.0, 2.5) * pits * (1.0 - dipVar * 0.45);
 
 		// Diffuse sky/ambient loss from vertical walls and micro-pits.
-		let meanAmb = mix(1.0 - 0.12 * depthFactor, 0.72, wall);
+		let meanAmb = mix(1.0 - 0.12 * depthFactor, 0.4, wall);
 
 		amb *= mix(1.0, clamp(meanAmb - dipVar * 0.22 * depthFactor, 0.58, 1.0), gf);
 		gain = mix(1.0, sunRatio, gf);
