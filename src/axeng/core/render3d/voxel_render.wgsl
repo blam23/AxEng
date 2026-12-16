@@ -9,7 +9,8 @@ struct Material
 	clear: vec4f,	// ior, refraction, waves, wave scale
 	absorption: vec4f,	// xyz absorption per block, w foam
 	scatter: vec4f,	// xyz scattered colour
-	relief: vec4f,	// x relief, y bevel (texels; see relief_march)
+	relief: vec4f,	// x relief, y bevel (texels), z noise (0..1), w grain (0..1)
+	reliefExtra: vec4f,	// x texture strength (0..1), y top layer (-1 self), z side layer (-1 self), w distance (blocks)
 };
 
 @group(1) @binding(0) var<storage, read> quads: array<vec2u>;
@@ -466,7 +467,7 @@ struct Surface
 	tilt: vec2f,	// the tangent-space normal's x and y (refraction offsets)
 	height: f32,	// animated wave height (0..1, 0.5 at rest)
 	splash: f32,	// rain impact splash and ring crest highlight on open water
-	shade: f32,	// how much of the sun's direct light the relief's own walls keep off (0 none)
+	shade: f32,	// how much of the sun's direct light the relief's own walls keep off (0 none; below 0, sunlit walls add)
 };
 
 // Relief (VoxelMaterial::relief). Each solid block is a grid of texel-sized cells, worn from its open faces: a cell is
@@ -491,15 +492,77 @@ struct ReliefBlock
 	open: u32,
 };
 
-// What a march wears blocks with (the material of the face drawing).
-struct ReliefWear
+// Relief wear for one face group (top +Y or sides).
+struct FaceWear
 {
 	relief: f32,
 	bevel: f32,
-	res: i32,
+	noise: f32,
+	grain: f32,
+	texStrength: f32,
 	layer: u32,
 	average: f32,	// the texture's average luminance
 };
+
+// What a march wears blocks with: separate profiles for top (+Y) and side faces so multi-material blocks agree at edges.
+struct ReliefWear
+{
+	res: i32,
+	top: FaceWear,
+	side: FaceWear,
+};
+
+fn material_has_relief(m: Material) -> bool
+{
+	if (m.relief.x > 0.0 || m.relief.y > 0.0) { return true; }
+	if (m.reliefExtra.y >= 0.0)
+	{
+		let tm = materials[u32(m.reliefExtra.y)];
+		if (tm.relief.x > 0.0 || tm.relief.y > 0.0) { return true; }
+	}
+	if (m.reliefExtra.z >= 0.0)
+	{
+		let sm = materials[u32(m.reliefExtra.z)];
+		if (sm.relief.x > 0.0 || sm.relief.y > 0.0) { return true; }
+	}
+	return false;
+}
+
+fn make_face_wear(layer: u32, loadAverage: bool) -> FaceWear
+{
+	let m = materials[layer];
+	var w: FaceWear;
+	w.relief = round(m.relief.x);
+	w.bevel = round(m.relief.y);
+	w.noise = clamp(m.relief.z, 0.0, 1.0);
+	w.grain = clamp(m.relief.w, 0.0, 1.0);
+	w.texStrength = clamp(m.reliefExtra.x, 0.0, 1.0);
+	w.layer = layer;
+	w.average = 0.0;
+	if (loadAverage && w.relief > 0.0 && w.texStrength > 0.0)
+	{
+		w.average = luminance(textureLoad(blockTextures, vec2i(0), layer, i32(textureNumLevels(blockTextures)) - 1).rgb);
+	}
+	return w;
+}
+
+fn make_relief_wear(in: VoxelOut, material: Material, loadAverage: bool) -> ReliefWear
+{
+	var wear: ReliefWear;
+	wear.res = i32(textureDimensions(blockTextures).x);
+	let topLayer = select(in.layer, u32(material.reliefExtra.y), material.reliefExtra.y >= 0.0);
+	let sideLayer = select(in.layer, u32(material.reliefExtra.z), material.reliefExtra.z >= 0.0);
+	wear.top = make_face_wear(topLayer, loadAverage);
+	if (sideLayer == topLayer)
+	{
+		wear.side = wear.top;
+	}
+	else
+	{
+		wear.side = make_face_wear(sideLayer, loadAverage);
+	}
+	return wear;
+}
 
 // Opaque solid in the indirect light volume (`cell` in the volume's voxels): outside it, or not yet known, counts as
 // solid so nothing is cut away by mistake. See-through voxels (water, glass, leaves; alpha <= 0.75) count as open,
@@ -543,12 +606,11 @@ fn relief_lumps(u: i32, v: i32, plane: i32, size: f32) -> f32
 }
 
 // How deep (texels) open face `f` of the block at world block `wb` is worn over the cell `t` (0..res-1 in each axis).
-fn relief_face_height(wb: vec3i, t: vec3i, f: u32, open: u32, wear: ReliefWear) -> f32
+fn relief_face_height(wb: vec3i, t: vec3i, f: u32, open: u32, fw: FaceWear, res: i32) -> f32
 {
 	let axis = f / 2u;
 	let u = (axis + 1u) % 3u;
 	let v = (axis + 2u) % 3u;
-	let res = wear.res;
 	// The plane the face lies in, shared by every block's face in it, so the wear runs on across them.
 	let plane = (wb[axis] + select(0, 1, (f & 1u) == 0u)) * 8 + i32(f);
 	let wu = wb[u] * res + t[u];
@@ -560,28 +622,50 @@ fn relief_face_height(wb: vec3i, t: vec3i, f: u32, open: u32, wear: ReliefWear) 
 	if ((open & (1u << (2u * v))) != 0u) { edge = min(edge, res - 1 - t[v]); }
 	if ((open & (1u << (2u * v + 1u))) != 0u) { edge = min(edge, t[v]); }
 	var h = 0.0;
-	if (wear.relief > 0.0)
+	if (fw.relief > 0.0)
 	{
-		// Mostly whole, worn in patches.
-		let broad = relief_lumps(wu, wv, plane, 6.0);
-		let mid = relief_lumps(wu + 1013, wv - 2087, plane, 2.5);
-		let fine = lattice_hash(vec3i(wu, wv, plane + 7919));
-		let worn = max(0.0, (broad * 0.6 + mid * 0.3 + fine * 0.1) * 1.8 - 0.8);
-		h = min(floor(worn * (wear.relief + 1.0)), wear.relief);
-		// The texture's darker texels sunk, in patches, away from the open edges (where another face's wear can reach, the
-		// face drawing might have another texture: kept to what every face agrees on).
-		if (f32(edge) >= max(wear.relief, wear.bevel) && relief_lumps(wu - 577, wv + 331, plane, 9.0) > 0.45)
+		if (fw.noise > 0.0)
 		{
-			var q = vec3f(0.0);
-			q[u] = (f32(wu) + 0.5) / f32(res);
-			q[v] = (f32(wv) + 0.5) / f32(res);
-			let texel = vec2i(floor(fract(relief_uv(axis, q)) * f32(res)));
-			let lum = luminance(textureLoad(blockTextures, texel, wear.layer, 0).rgb);
-			h = max(h, round(clamp((wear.average - lum) / max(wear.average, 0.04) * 2.0, 0.0, 1.0) * wear.relief));
+			let g = fw.grain;
+			let wBroad = mix(0.80, 0.10, g);
+			let wFine = g * g * 0.65;
+			let wMid = 1.0 - wBroad - wFine;
+			let broad = relief_lumps(wu, wv, plane, 6.0);
+			let mid = relief_lumps(wu + 1013, wv - 2087, plane, 2.5);
+			let fine = lattice_hash(vec3i(wu, wv, plane + 7919));
+			let n = broad * wBroad + mid * wMid + fine * wFine;
+			let cut = mix(0.48, 0.12, g * g);
+			let worn = clamp((n - cut) / max(1.0 - cut, 0.01), 0.0, 1.0) * fw.noise;
+			h = min(floor(worn * (fw.relief + 1.0)), fw.relief);
+		}
+		if (fw.texStrength > 0.0)
+		{
+			// Uniform/processed materials (noise == 0, bevel == 0) carve texture grooves cleanly to open edges;
+			// noisy/beveled materials keep texture carving away from open edges and blend in a broad patch mask.
+			let inBounds = (fw.noise <= 0.0 && fw.bevel <= 0.0) || f32(edge) >= max(fw.relief, fw.bevel);
+			if (inBounds)
+			{
+				var texFactor = fw.texStrength;
+				if (fw.noise > 0.0)
+				{
+					let patchMask = smoothstep(0.35, 0.55, relief_lumps(wu - 577, wv + 331, plane, 9.0));
+					texFactor *= mix(1.0, patchMask, fw.noise);
+				}
+				if (texFactor > 0.01)
+				{
+					var q = vec3f(0.0);
+					q[u] = (f32(wu) + 0.5) / f32(res);
+					q[v] = (f32(wv) + 0.5) / f32(res);
+					let texel = vec2i(floor(fract(relief_uv(axis, q)) * f32(res)));
+					let lum = luminance(textureLoad(blockTextures, texel, fw.layer, 0).rgb);
+					let dark = clamp((fw.average - lum) / max(fw.average, 0.04) * 2.0, 0.0, 1.0);
+					h = max(h, round(dark * texFactor * fw.relief));
+				}
+			}
 		}
 	}
 	// Worn round towards open edges.
-	return max(h, wear.bevel - f32(edge));
+	return max(h, fw.bevel - f32(edge));
 }
 
 // Whether cell `t` of the block at volume block `b` is solid.
@@ -589,34 +673,33 @@ fn relief_occupied(info: ReliefBlock, b: vec3i, t: vec3i, wear: ReliefWear) -> b
 {
 	if (!info.solid) { return false; }
 	if (info.open == 0u) { return true; }
-	let reach = max(wear.relief, wear.bevel);
 	let wb = frame.indirectOrigin.xyz + b;
 	for (var f = 0u; f < 6u; f++)
 	{
 		if ((info.open & (1u << f)) == 0u) { continue; }
+		var fw = wear.side;
+		if (f == 2u) { fw = wear.top; }
+		let reach = max(fw.relief, fw.bevel);
+		if (reach <= 0.0) { continue; }
 		let axis = f / 2u;
 		let d = select(t[axis], wear.res - 1 - t[axis], (f & 1u) == 0u);
 		if (f32(d) >= reach) { continue; }
-		if (f32(d) < relief_face_height(wb, t, f, info.open, wear)) { return false; }
+		if (f32(d) < relief_face_height(wb, t, f, info.open, fw, wear.res)) { return false; }
 	}
 	return true;
 }
 
-// Marches the ray from the camera through the cells from a face's pixel. `fade` scales the relief down with distance.
-fn relief_march(in: VoxelOut, material: Material, fade: f32) -> Relief
+// Marches the ray from the camera through the cells from a face's pixel.
+fn relief_march(in: VoxelOut, material: Material) -> Relief
 {
 	var r: Relief;
 	r.hit = true;
 	r.normal = in.normal;
 	r.uv = in.uv;
-	var wear: ReliefWear;
-	wear.res = i32(textureDimensions(blockTextures).x);
+	let wear = make_relief_wear(in, material, true);
 	let resF = f32(wear.res);
-	wear.relief = round(material.relief.x * fade);
-	wear.bevel = round(material.relief.y * fade);
-	if (wear.relief <= 0.0 && wear.bevel <= 0.0) { return r; }
-	wear.layer = in.layer;
-	wear.average = luminance(textureLoad(blockTextures, vec2i(0), in.layer, i32(textureNumLevels(blockTextures)) - 1).rgb);
+	let maxReach = max(max(wear.top.relief, wear.top.bevel), max(wear.side.relief, wear.side.bevel));
+	if (maxReach <= 0.0) { return r; }
 
 	let axis = in.faceId / 2u;
 	let sgn = select(-1.0, 1.0, (in.faceId & 1u) == 0u);
@@ -760,14 +843,12 @@ fn relief_march(in: VoxelOut, material: Material, fade: f32) -> Relief
 }
 
 // Fast hit-only march for the depth pre-pass: no uv, no normal, no sun shadow march.
-fn relief_hit(in: VoxelOut, material: Material, fade: f32) -> bool
+fn relief_hit(in: VoxelOut, material: Material) -> bool
 {
-	var wear: ReliefWear;
-	wear.res = i32(textureDimensions(blockTextures).x);
+	var wear = make_relief_wear(in, material, false);
 	let resF = f32(wear.res);
-	wear.relief = round(material.relief.x * fade);
-	wear.bevel = round(material.relief.y * fade);
-	if (wear.relief <= 0.0 && wear.bevel <= 0.0) { return true; }
+	let reach = max(max(wear.top.relief, wear.top.bevel), max(wear.side.relief, wear.side.bevel));
+	if (reach <= 0.0) { return true; }
 
 	let axis = in.faceId / 2u;
 	let sgn = select(-1.0, 1.0, (in.faceId & 1u) == 0u);
@@ -820,7 +901,6 @@ fn relief_hit(in: VoxelOut, material: Material, fade: f32) -> bool
 
 	// Exact interior fast-path: if the ray reaches depth `reach` (where the block's core is guaranteed solid) while
 	// still inside `b` and at least `reach` texels from any open side face of `b`, it can never discard.
-	let reach = max(wear.relief, wear.bevel);
 	let tCore = reach / dd;
 	let lu = pos[u] + dir[u] * tCore - f32(b[u]) * resF;
 	let lv = pos[v] + dir[v] * tCore - f32(b[v]) * resF;
@@ -830,8 +910,19 @@ fn relief_hit(in: VoxelOut, material: Material, fade: f32) -> bool
 	let maxV = resF - select(0.0, reach, (info.open & (1u << (2u * v))) != 0u);
 	if (lu >= minU && lu < maxU && lv >= minV && lv < maxV) { return true; }
 
-	wear.layer = in.layer;
-	wear.average = luminance(textureLoad(blockTextures, vec2i(0), in.layer, i32(textureNumLevels(blockTextures)) - 1).rgb);
+	let maxMip = i32(textureNumLevels(blockTextures)) - 1;
+	if (wear.top.relief > 0.0 && wear.top.texStrength > 0.0)
+	{
+		wear.top.average = luminance(textureLoad(blockTextures, vec2i(0), wear.top.layer, maxMip).rgb);
+	}
+	if (wear.side.layer == wear.top.layer)
+	{
+		wear.side.average = wear.top.average;
+	}
+	else if (wear.side.relief > 0.0 && wear.side.texStrength > 0.0)
+	{
+		wear.side.average = luminance(textureLoad(blockTextures, vec2i(0), wear.side.layer, maxMip).rgb);
+	}
 
 	let step = vec3i(select(vec3i(-1), vec3i(1), dir > vec3f(0.0)));
 	let inv = select(vec3f(1e9), 1.0 / abs(dir), abs(dir) > vec3f(1e-6));
@@ -915,10 +1006,18 @@ fn wave_swell(p: vec2f, dx: vec2f, dy: vec2f, t: f32, scale: f32) -> vec3f
 	return vec3f(g * (scale * 0.045), clamp(0.5 + 0.5 * h, 0.0, 1.0));
 }
 
+// World coordinates across a surface facing `n`: x and z on floors and ceilings, round the sides on walls.
+fn surface_plane(in: VoxelOut, n: vec3f) -> vec2f
+{
+	let world = in.relative + frame.wrapped.xyz;
+	return select(vec2f(world.x + world.z, -world.y), world.xz, abs(n.y) >= 0.5);
+}
+
 // Lean surface evaluation for unit-scale opaque/cutout geometry: blockSampler uses Nearest magnification (crisp
 // close-up pixel art) and Linear trilinear minification (smooth distance mips) in a single texture fetch.
-// `grad`: the texture coordinates' screen derivatives (x then y), taken from the face before any relief moved them.
-fn surface_opaque(in: VoxelOut, n: vec3f, dist: f32, grad: vec4f) -> Surface
+// `grad`: the texture coordinates' screen derivatives (x then y), taken from the face before any relief moved them;
+// `planeGrad`: likewise surface_plane's (so it can be called where control flow is not uniform).
+fn surface_opaque(in: VoxelOut, n: vec3f, dist: f32, grad: vec4f, planeGrad: vec4f) -> Surface
 {
 	let material = materials[in.layer];
 	var out: Surface;
@@ -932,10 +1031,9 @@ fn surface_opaque(in: VoxelOut, n: vec3f, dist: f32, grad: vec4f) -> Surface
 	out.splash = 0.0;
 	let normalFade = 1.0 - smoothstep(40.0, 140.0, dist);
 	var tilt = (detailRg * 2.0 - 1.0) * material.surface.z * normalFade;
-	let world = in.relative + frame.wrapped.xyz;
-	let p = select(vec2f(world.x + world.z, -world.y), world.xz, abs(n.y) >= 0.5);
-	let dx = dpdx(p);
-	let dy = dpdy(p);
+	let p = surface_plane(in, n);
+	let dx = planeGrad.xy;
+	let dy = planeGrad.zw;
 	if (waves > 0.0)
 	{
 		let t = frame.time.x;
@@ -986,7 +1084,8 @@ fn weather_on_ground(s: ptr<function, Surface>, in: VoxelOut, n: vec3f, p: vec2f
 		let wet = rain * mix(0.55, 1.0, up);
 		albedo *= 1.0 - 0.4 * wet;
 		roughness = mix(roughness, 0.1, wet * 0.85);
-		if (detail && up > 0.0)
+		// Flat 2D surface splash fallback when no precipitation cover heightmap is set (otherwise 3D splashes draw in SceneWeather).
+		if (detail && up > 0.0 && frame.precipitationCover.w < 0.5)
 		{
 			let near = 1.0 - smoothstep(14.0, 32.0, dist);
 			if (near > 0.0)
@@ -1309,44 +1408,46 @@ fn shade_voxel_opaque(in: VoxelOut, quadNormal: vec3f, s: Surface, dist: f32, vi
 	return out;
 }
 
-// Smooth continuous wear value (0..1) matching relief_face_height's broad + mid octaves (without the 1-texel fine
-// hash, which would shimmer in the distance).
-fn relief_wear_smooth(wu: f32, wv: f32, plane: i32) -> f32
+// Smooth value noise (0..1) over a plane of texels at continuous coordinates, in lumps `size` texels across.
+fn relief_lumps_smooth(wu: f32, wv: f32, plane: i32, size: f32) -> f32
 {
-	let p1 = vec2f(wu, wv) / 6.0;
-	let i1 = vec2i(floor(p1));
-	let f1 = fract(p1);
-	let s1 = f1 * f1 * (3.0 - 2.0 * f1);
-	let b1 = mix(
-		mix(lattice_hash(vec3i(i1.x, i1.y, plane)), lattice_hash(vec3i(i1.x + 1, i1.y, plane)), s1.x),
-		mix(lattice_hash(vec3i(i1.x, i1.y + 1, plane)), lattice_hash(vec3i(i1.x + 1, i1.y + 1, plane)), s1.x), s1.y);
-	let p2 = vec2f(wu + 1013.0, wv - 2087.0) / 2.5;
-	let i2 = vec2i(floor(p2));
-	let f2 = fract(p2);
-	let s2 = f2 * f2 * (3.0 - 2.0 * f2);
-	let b2 = mix(
-		mix(lattice_hash(vec3i(i2.x, i2.y, plane)), lattice_hash(vec3i(i2.x + 1, i2.y, plane)), s2.x),
-		mix(lattice_hash(vec3i(i2.x, i2.y + 1, plane)), lattice_hash(vec3i(i2.x + 1, i2.y + 1, plane)), s2.x), s2.y);
-	return max(0.0, (b1 * 0.65 + b2 * 0.35) * 1.8 - 0.8);
+	let p = vec2f(wu, wv) / size;
+	let i = vec2i(floor(p));
+	let f = fract(p);
+	let s = f * f * (3.0 - 2.0 * f);
+	return mix(
+		mix(lattice_hash(vec3i(i.x, i.y, plane)), lattice_hash(vec3i(i.x + 1, i.y, plane)), s.x),
+		mix(lattice_hash(vec3i(i.x, i.y + 1, plane)), lattice_hash(vec3i(i.x + 1, i.y + 1, plane)), s.x), s.y);
 }
 
-// Cheap procedural approximation of relief beyond relief_near: uses the same world-space wear pattern as
-// relief_face_height to tilt the normal and darken worn patches, fading out smoothly with distance so the LoD
-// transition is invisible and distant surfaces do not shimmer.
+// Smooth continuous wear value (0..1) matching relief_face_height's broad + mid octaves (for clumpy materials).
+fn relief_wear_smooth(wu: f32, wv: f32, plane: i32, grain: f32) -> f32
+{
+	let b1 = relief_lumps_smooth(wu, wv, plane, 6.0);
+	let b2 = relief_lumps_smooth(wu + 1013.0, wv - 2087.0, plane, 2.5);
+	let wBroad = mix(0.80, 0.55, grain);
+	let n = b1 * wBroad + b2 * (1.0 - wBroad);
+	let cut = mix(0.48, 0.44, grain);
+	return clamp((n - cut) / max(1.0 - cut, 0.01), 0.0, 1.0);
+}
+
+// Cheap procedural approximation of relief beyond relief_near (calibrated against the marched relief's average): clumpy materials keep their broad/mid pit footprints,
+// while high-grain noisy materials transition into fine, footprint-filtered micro-roughness without macro dark blotches.
 struct DistantRelief
 {
 	normal: vec3f,
 	ambient: f32,
-	shade: f32,
+	shade: f32,	// as Surface's: below 0 where the lumps' sunlit walls face the viewer
 };
 
-fn relief_distant(in: VoxelOut, material: Material, weight: f32, dist: f32) -> DistantRelief
+fn relief_distant(in: VoxelOut, material: Material, dist: f32, uvGrad: vec4f) -> DistantRelief
 {
 	var out: DistantRelief;
 	out.normal = in.normal;
 	out.ambient = 1.0;
 	out.shade = 0.0;
-	let distFade = (1.0 - smoothstep(56.0, 125.0, dist)) * weight;
+	let noiseAmp = clamp(material.relief.z, 0.0, 1.0);
+	let distFade = (1.0 - smoothstep(56.0, 125.0, dist)) * noiseAmp;
 	if (distFade <= 0.001 || material.relief.x <= 0.0) { return out; }
 
 	let res = i32(textureDimensions(blockTextures).x);
@@ -1359,27 +1460,104 @@ fn relief_distant(in: VoxelOut, material: Material, weight: f32, dist: f32) -> D
 	let wu = f32(frame.indirectOrigin[u] * res) + local[u] * resF;
 	let wv = f32(frame.indirectOrigin[v] * res) + local[v] * resF;
 
-	// Match relief_face_height's exact pit threshold (worn * (relief + 1) >= 1) so pits keep the same footprint and
-	// crisp dark self-shadowing across the LoD transition.
-	let thresh = 1.0 / (material.relief.x + 1.0);
-	let w0 = relief_wear_smooth(wu, wv, plane);
-	let wu1 = relief_wear_smooth(wu + 1.0, wv, plane);
-	let wv1 = relief_wear_smooth(wu, wv + 1.0, plane);
-	let p0 = smoothstep(thresh - 0.07, thresh + 0.11, w0);
-	let pu1 = smoothstep(thresh - 0.07, thresh + 0.11, wu1);
-	let pv1 = smoothstep(thresh - 0.07, thresh + 0.11, wv1);
-	let du = pu1 - p0;
-	let dv = pv1 - p0;
-
 	var axisU = vec3f(0.0);
 	axisU[u] = 1.0;
 	var axisV = vec3f(0.0);
 	axisV[v] = 1.0;
-	out.normal = normalize(in.normal + (axisU * du + axisV * dv) * (1.25 * distFade));
-	let rim = clamp(length(vec2f(du, dv)) * 1.5, 0.0, 1.0);
+
+	let grain = clamp(material.relief.w, 0.0, 1.0);
+	let grainFactor = smoothstep(0.35, 0.85, grain);
+	let clumpFactor = 1.0 - grainFactor;
 	let depthScale = clamp(material.relief.x * 0.5, 0.75, 1.25);
-	out.ambient = mix(1.0, (1.0 - 0.16 * p0 * depthScale) * (1.0 - 0.20 * rim), distFade);
-	out.shade = clamp((p0 * 0.82 + rim * 0.35) * distFade, 0.0, 0.92);
+
+	var tilt = vec2f(0.0);
+	var amb = 1.0;
+	var shade = 0.0;
+	var gain = 1.0;
+
+	// Broad/mid clumpy pits (stone, dirt, soil sides): preserve exact pit footprints across the LoD transition.
+	if (clumpFactor > 0.001)
+	{
+		let thresh = 1.0 / (material.relief.x + 1.0);
+		let w0 = relief_wear_smooth(wu, wv, plane, grain) * noiseAmp;
+		let wu1 = relief_wear_smooth(wu + 1.0, wv, plane, grain) * noiseAmp;
+		let wv1 = relief_wear_smooth(wu, wv + 1.0, plane, grain) * noiseAmp;
+		let p0 = smoothstep(thresh - 0.07, thresh + 0.11, w0);
+		let pu1 = smoothstep(thresh - 0.07, thresh + 0.11, wu1);
+		let pv1 = smoothstep(thresh - 0.07, thresh + 0.11, wv1);
+		let du = pu1 - p0;
+		let dv = pv1 - p0;
+		let cf = distFade * clumpFactor;
+		tilt += vec2f(du, dv) * (1.25 * cf);
+		let rim = clamp(length(vec2f(du, dv)) * 1.5, 0.0, 1.0);
+		amb *= mix(1.0, (1.0 - 0.16 * p0 * depthScale) * (1.0 - 0.20 * rim), cf);
+		shade = max(shade, clamp((p0 * 0.82 + rim * 0.35) * cf, 0.0, 0.92));
+	}
+
+	// Fine high-grain surfaces (grass tops, gravel): match the marched relief's average light even when individual
+	// 1-texel lumps become sub-pixel, with two footprint-filtered fine octaves so distant grass stays visibly noisy and
+	// textured without shimmering. The constants are fitted to the marched relief from several heights and suns (see the
+	// ReliefHandOffKeepsNoisyFloorBrightnessSteady test).
+	if (grainFactor > 0.001)
+	{
+		let viewDir = normalize(in.relative);
+		let viewUp = abs(dot(viewDir, in.normal));
+		// How much of what is seen is the lumps' walls facing the viewer rather than their tops: most of it at a shallow
+		// angle.
+		let wallFrac = 0.62 * (1.0 - smoothstep(0.04, 0.4, viewUp));
+		let depthFactor = clamp(material.relief.x / 3.0, 0.35, 1.0);
+		let wall = wallFrac * depthFactor;
+		// Those walls face back along the view, across the face.
+		let toViewer = -viewDir - in.normal * dot(-viewDir, in.normal);
+		let wallNormal = toViewer / max(length(toViewer), 1e-4);
+
+		let texelFootprint = max(length(uvGrad.xy), length(uvGrad.zw)) * resF;
+		let fineFilter1 = 1.0 - smoothstep(1.0, 3.2, texelFootprint);
+		let fineFilter2 = 1.0 - smoothstep(2.0, 5.8, texelFootprint);
+		let gf = distFade * grainFactor;
+
+		// Fine 1.5-texel tuft noise + 2.8-texel clump noise, each filtered at its own scale.
+		let f1 = relief_lumps_smooth(wu + 313.0, wv - 617.0, plane + 17, 1.5);
+		let f1u = relief_lumps_smooth(wu + 314.0, wv - 617.0, plane + 17, 1.5);
+		let f1v = relief_lumps_smooth(wu + 313.0, wv - 616.0, plane + 17, 1.5);
+		let f2 = relief_lumps_smooth(wu - 491.0, wv + 823.0, plane + 53, 2.8);
+		let f2u = relief_lumps_smooth(wu - 490.0, wv + 823.0, plane + 53, 2.8);
+		let f2v = relief_lumps_smooth(wu - 491.0, wv + 824.0, plane + 53, 2.8);
+
+		let du = (f1u - f1) * fineFilter1 * 0.70 + (f2u - f2) * fineFilter2 * 0.55;
+		let dv = (f1v - f1) * fineFilter1 * 0.70 + (f2v - f2) * fineFilter2 * 0.55;
+		tilt += vec2f(du, dv) * (2.2 * gf);
+
+		let dip1 = (smoothstep(0.24, 0.76, f1) - 0.5) * fineFilter1;
+		let dip2 = (smoothstep(0.26, 0.78, f2) - 0.5) * fineFilter2;
+		let dipVar = dip1 * 0.65 + dip2 * 0.50;
+
+		// The sun on the tops and on the walls facing the viewer, as a share of what the flat face would get: more than
+		// all of it where the sun is behind the viewer, lighting the walls, little where it is ahead.
+		let sun = frame.sunDirection.xyz;
+		let topNl = max(dot(in.normal, sun), 0.0);
+		let wallNl = max(dot(wallNormal, sun), 0.0);
+		// The tops shade each other more as the sun sinks, and more of those shadows are seen where they fall across the
+		// view than along it (behind the lumps casting them), and seen from above.
+		let steep = smoothstep(0.05, 0.45, viewUp);
+		let sunAcross = sun - in.normal * dot(sun, in.normal);
+		let lateral = abs(dot(sunAcross, cross(in.normal, wallNormal))) / max(length(sunAcross), 1e-4);
+		let topLit = max(1.0 - (0.25 + 0.7 * lateral + 0.42 * steep) * depthFactor * (1.0 - topNl), 0.0);
+		let seen = (1.0 - wall) * topNl * topLit + wall * wallNl;
+		// Looking down more steeply, the pits between the lumps and their shadows are seen too.
+		let pits = 1.0 - 0.38 * depthFactor * steep;
+		let sunRatio = clamp(seen / max(topNl, 0.05), 0.0, 2.5) * pits * (1.0 - dipVar * 0.45);
+
+		// Diffuse sky/ambient loss from vertical walls and micro-pits.
+		let meanAmb = mix(1.0 - 0.12 * depthFactor, 0.72, wall);
+
+		amb *= mix(1.0, clamp(meanAmb - dipVar * 0.22 * depthFactor, 0.58, 1.0), gf);
+		gain = mix(1.0, sunRatio, gf);
+	}
+
+	out.normal = normalize(in.normal + axisU * tilt.x + axisV * tilt.y);
+	out.ambient = amb;
+	out.shade = 1.0 - (1.0 - shade) * gain;
 	return out;
 }
 
@@ -1390,10 +1568,10 @@ fn fs_voxel_relief_depth(in: VoxelOut) -> SceneSurface
 {
 	let dist = length(in.relative);
 	let material = materials[in.layer];
-	if ((material.relief.x > 0.0 || material.relief.y > 0.0) && dist < relief_far && frame.indirectOffset.w > 0.5
+	if (material_has_relief(material) && dist < relief_far(material) && frame.indirectOffset.w > 0.5
 		&& relief_section(in.section))
 	{
-		if (!relief_hit(in, material, 1.0 - smoothstep(relief_near, relief_far, dist))) { discard; }
+		if (!relief_hit(in, material)) { discard; }
 	}
 	var out: SceneSurface;
 	return out;
@@ -1407,45 +1585,62 @@ fn fs_voxel_opaque(in: VoxelOut) -> SceneSurface
 	let dist = length(in.relative);
 	let viewDir = in.relative / max(dist, 1e-6);
 	let grad = vec4f(dpdx(in.uv), dpdy(in.uv));
-	var face = in;
-	var shade = 0.0;
+	let plane = surface_plane(in, in.normal);
+	let planeGrad = vec4f(dpdx(plane), dpdy(plane));
 	// Relief close by, on faces the indirect light volume covers, of unrotated unit-scale meshes (the terrain).
 	let material = materials[in.layer];
-	let hasRelief = (material.relief.x > 0.0 || material.relief.y > 0.0) && frame.indirectOffset.w > 0.5
+	let hasRelief = material_has_relief(material) && frame.indirectOffset.w > 0.5
 		&& relief_section(in.section);
-	if (hasRelief && dist < 125.0)
+	if (!hasRelief || dist >= 125.0)
 	{
-		let fade = 1.0 - smoothstep(relief_near, relief_far, dist);
-		// Fade the 3D relief shading out smoothly before round(relief * fade) drops from 1 to 0, handing off to the
-		// continuous distant approximation with no visible ring.
-		let cutoff = 0.5 / max(max(material.relief.x, material.relief.y), 1.0);
-		let nearWeight = smoothstep(cutoff, min(cutoff + 0.35, 1.0), fade);
-		if (dist < relief_far && nearWeight > 0.0)
-		{
-			let r = relief_march(in, material, fade);
-			face.uv = r.uv;
-			face.normal = normalize(mix(in.normal, r.normal, nearWeight));
-			let reliefAmb = (1.0 - 0.06 * r.depth) * select(1.0, 0.8, dot(r.normal, in.normal) < 0.5);
-			face.ambient = in.ambient * mix(1.0, reliefAmb, nearWeight);
-			shade = r.shade * nearWeight;
-		}
-		let farWeight = 1.0 - nearWeight;
-		if (farWeight > 0.001 && material.relief.x > 0.0)
-		{
-			let d = relief_distant(in, material, farWeight, dist);
-			face.normal = normalize(mix(face.normal, d.normal, farWeight));
-			face.ambient *= d.ambient;
-			shade = max(shade, d.shade);
-		}
+		return shade_voxel_opaque(in, in.normal, surface_opaque(in, in.normal, dist, grad, planeGrad), dist, viewDir);
 	}
-	var s = surface_opaque(face, face.normal, dist, grad);
+	// The marched relief close by, the distant approximation further out. Between them each texel of the face takes one
+	// or the other, the marched relief ever fewer of them. Blending the two instead brightens the band between: blended
+	// normals turn the marched walls (most of what a shallow view sees) towards the sky and the sun, and even blended
+	// colours lose the marched relief's contrast, which the tone curve turns into extra brightness.
+	let nearWeight = 1.0 - smoothstep(relief_near(material), relief_far(material), dist);
+	var marched = nearWeight >= 1.0;
+	if (nearWeight > 0.0 && !marched)
+	{
+		// The texel (just inside the face), in world texels.
+		let res = i32(textureDimensions(blockTextures).x);
+		let local = in.relative + frame.indirectOffset.xyz - in.normal * 0.01;
+		let texel = frame.indirectOrigin.xyz * res + vec3i(floor(local * f32(res)));
+		marched = lattice_hash(texel + vec3i(0, 0, 7121)) < nearWeight;
+	}
+	var face = in;
+	var shade = 0.0;
+	if (marched)
+	{
+		let r = relief_march(in, material);
+		face.uv = r.uv;
+		face.normal = r.normal;
+		face.ambient = in.ambient * (1.0 - 0.06 * r.depth) * select(1.0, 0.8, dot(r.normal, in.normal) < 0.5);
+		shade = r.shade;
+	}
+	else if (material.relief.x > 0.0)
+	{
+		let d = relief_distant(in, material, dist, grad);
+		face.normal = d.normal;
+		face.ambient *= d.ambient;
+		shade = d.shade;
+	}
+	var s = surface_opaque(face, face.normal, dist, grad, planeGrad);
 	s.shade = shade;
 	return shade_voxel_opaque(face, in.normal, s, dist, viewDir);
 }
 
-// Relief fades out between these distances (blocks).
-const relief_near = 20.0;
-const relief_far = 36.0;
+// Where a material's marched relief begins handing off to the distant approximation, and where it is done (blocks).
+fn relief_near(m: Material) -> f32
+{
+	return m.reliefExtra.w;
+}
+
+fn relief_far(m: Material) -> f32
+{
+	return m.reliefExtra.w * 1.8 + 1e-3;
+}
 
 // Whether a section is drawn unrotated at unit scale (its voxels the world's).
 fn relief_section(section: u32) -> bool
@@ -1552,7 +1747,8 @@ fn fs_voxel_cutout(in: VoxelOut) -> SceneSurface
 {
 	let dist = length(in.relative);
 	let viewDir = in.relative / max(dist, 1e-6);
-	let s = surface_opaque(in, in.normal, dist, vec4f(dpdx(in.uv), dpdy(in.uv)));
+	let plane = surface_plane(in, in.normal);
+	let s = surface_opaque(in, in.normal, dist, vec4f(dpdx(in.uv), dpdy(in.uv)), vec4f(dpdx(plane), dpdy(plane)));
 	if (s.albedo.a < 0.5) { discard; }
 	return shade_voxel_opaque(in, in.normal, s, dist, viewDir);
 }

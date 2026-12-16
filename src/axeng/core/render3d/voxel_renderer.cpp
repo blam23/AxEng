@@ -36,9 +36,10 @@ namespace
 		glm::vec4 clear;
 		glm::vec4 absorption;
 		glm::vec4 scatter;
-		glm::vec4 relief;	// relief, bevel (texels), unused, unused
+		glm::vec4 relief;	// relief, bevel (texels), noise (0..1), grain (0..1)
+		glm::vec4 reliefExtra;	// texture strength (0..1), top layer (-1 self), side layer (-1 self), distance (blocks)
 	};
-	static_assert(sizeof(MaterialGpu) == 80);
+	static_assert(sizeof(MaterialGpu) == 96);
 
 	// struct Cull in voxel_cull.wgsl.
 	struct CullGpu
@@ -145,13 +146,20 @@ namespace
 		return texture;
 	}
 
-	MaterialGpu to_gpu(const ax::VoxelMaterial& m)
+	MaterialGpu to_gpu(const ax::VoxelMaterial& m, std::size_t layerCount = 0)
 	{
+		const auto valid_layer{ [&](std::int32_t layer) -> float
+		{
+			return layer >= 0 && static_cast<std::size_t>(layer) < layerCount ? static_cast<float>(layer) : -1.0f;
+		} };
 		return { .surface = { m.metalness, m.specular, m.normalStrength, m.emissive },
 			.clear = { m.ior, m.refraction, m.waves, std::max(m.waveScale, 0.01f) },
 			.absorption = { m.absorption, m.foam },
 			.scatter = { m.scatter, 0.0f },
-			.relief = { std::max(m.relief, 0.0f), std::max(m.bevel, 0.0f), 0.0f, 0.0f } };
+			.relief = { std::max(m.relief, 0.0f), std::max(m.bevel, 0.0f), std::clamp(m.reliefNoise, 0.0f, 1.0f),
+				std::clamp(m.reliefGrain, 0.0f, 1.0f) },
+			.reliefExtra = { std::clamp(m.reliefTexture, 0.0f, 1.0f), valid_layer(m.reliefTopLayer),
+				valid_layer(m.reliefSideLayer), std::max(m.reliefDistance, 0.0f) } };
 	}
 
 	wgpu::BindGroupLayoutEntry storage_entry(std::uint32_t binding, wgpu::ShaderStage visibility, bool writable = false)
@@ -492,7 +500,7 @@ namespace ax
 	void VoxelRenderer::set_materials(std::span<const VoxelMaterial> materials)
 	{
 		std::vector<MaterialGpu> data{};
-		for (const auto& material : materials) data.push_back(to_gpu(material));
+		for (const auto& material : materials) data.push_back(to_gpu(material, materials.size()));
 		m_paneLayers.assign(materials.size(), false);
 		m_hasRelief = false;
 		for (std::size_t layer{}; layer < materials.size(); ++layer)
