@@ -163,6 +163,147 @@ fn fs_precip(in: PrecipOut) -> @location(0) vec4f
 	return vec4f(in.colour.rgb * a, a);
 }
 
+// ---------- 3D rain splashes (surface-anchored expanding ring + parabolic bouncing droplets) ----------
+
+struct SplashOut
+{
+	@builtin(position) position: vec4f,
+	@location(0) uv: vec2f,
+	@location(1) colour: vec4f,
+	@location(2) @interpolate(flat) kind: f32,	// 0: horizontal impact ring, 1: 3D parabolic droplet
+	@location(3) @interpolate(flat) age: f32,
+};
+
+@vertex
+fn vs_rain_splash(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> SplashOut
+{
+	var out: SplashOut;
+	out.position = vec4f(0.0, 0.0, 2.0, 1.0);
+	out.colour = vec4f(0.0);
+	out.kind = 0.0;
+	out.age = 0.0;
+
+	let intensity = frame.weather.x;
+	let snowMix = frame.weather.y;
+	let rain = intensity * (1.0 - snowMix);
+	if (rain <= 0.005 || frame.precipitationCover.w < 0.5) { return out; }
+
+	const quadPos = array<vec2f, 6>(
+		vec2f(-1.0, -1.0), vec2f(1.0, -1.0), vec2f(1.0, 1.0),
+		vec2f(-1.0, -1.0), vec2f(1.0, 1.0), vec2f(-1.0, 1.0)
+	);
+	// 5 quads per splash: quad 0 is the expanding 3D surface ring, quads 1..4 are 4 bouncing 3D droplets.
+	let subQuad = vertex / 6u;
+	let corner = quadPos[vertex % 6u];
+	out.uv = corner;
+
+	let t = frame.time.x;
+	let hDur = rand01(instance * 5u + 13u);
+	let hPhase = rand01(instance * 5u + 29u);
+	let duration = mix(0.28, 0.44, hDur);
+	let phase = t / duration + hPhase;
+	let cycle = u32(floor(phase));
+	let age = fract(phase);
+	out.age = age;
+
+	// Re-randomise XZ each cycle inside a 32x32 wrapping world box around the camera (divides 65536 evenly).
+	let boxSize = 32.0;
+	let cycleSeed = instance * 17u + cycle * 911u;
+	let seedXZ = vec2f(rand01(cycleSeed + 1u), rand01(cycleSeed + 2u)) * boxSize;
+	let relXZ = (fract((seedXZ - frame.wrapped.xz) / boxSize) - 0.5) * boxSize;
+
+	// Snap splash onto the highest rain-exposed surface in this column.
+	let texel = vec2i(floor(relXZ - frame.precipitationCover.xy));
+	let size = vec2i(textureDimensions(precipitationCoverMap));
+	if (any(texel < vec2i(0)) || any(texel >= size)) { return out; }
+	let top = textureLoad(precipitationCoverMap, texel, 0).r;
+	if (top < -1.0e6) { return out; }
+
+	let origin = vec3f(relXZ.x, top - frame.precipitationCover.z, relXZ.y);
+	let dist = length(origin);
+	let farFade = (1.0 - smoothstep(14.0, 24.0, dist)) * (1.0 - smoothstep(boxSize * 0.4, boxSize * 0.49, max(abs(relXZ.x), abs(relXZ.y))));
+	let cloudFade = cloud_overhead(relXZ);
+	let fade = farFade * cloudFade * min(rain * 1.4, 1.0);
+	if (fade <= 0.005) { return out; }
+
+	let heavy = smoothstep(0.65, 1.0, rain);
+	let lightning = frame.weather.w;
+	let skyLight = frame.ambient.rgb * 1.45 + frame.skyHorizon.rgb * 0.45 + frame.sunColour.rgb * 0.25;
+	let flash = vec3f(0.65, 0.78, 1.0) * lightning * 2.0;
+	let baseRgb = vec3f(0.84, 0.90, 0.97) * (skyLight + flash);
+
+	if (subQuad == 0u)
+	{
+		// Expanding 3D splash ring just above the surface.
+		if (age > 0.72) { return out; }
+		let ringAge = age / 0.72;
+		let radius = mix(0.025, 0.14 + heavy * 0.04, sqrt(ringAge));
+		let worldVert = origin + vec3f(corner.x * radius, 0.02 + ringAge * 0.015, corner.y * radius);
+		out.position = frame.viewProjection * vec4f(worldVert, 1.0);
+		let alpha = (1.0 - ringAge) * (1.0 - ringAge) * (0.48 + heavy * 0.18) * fade;
+		out.colour = vec4f(baseRgb, alpha);
+		out.kind = 0.0;
+		return out;
+	}
+
+	// Parabolic 3D bouncing droplet (quads 1..4).
+	let dropIdx = subQuad - 1u;
+	let dSeed = cycleSeed + dropIdx * 37u + 101u;
+	let angle = (f32(dropIdx) + rand01(dSeed + 1u) * 0.85) * (pi * 0.5) + rand01(cycleSeed + 7u) * (pi * 2.0);
+	let vHoriz = mix(0.32, 0.78, rand01(dSeed + 2u)) * (1.0 + heavy * 0.25);
+	let vUp = mix(1.05, 1.95, rand01(dSeed + 3u)) * (1.0 + heavy * 0.25);
+	let elapsed = age * duration;
+	let gravity = 9.8;
+	let dy = vUp * elapsed - 0.5 * gravity * elapsed * elapsed;
+	if (dy < -0.01) { return out; }
+
+	let dirXZ = vec2f(cos(angle), sin(angle));
+	let pos = origin + vec3f(dirXZ.x * vHoriz * elapsed, max(dy, 0.0) + 0.018, dirXZ.y * vHoriz * elapsed);
+	let vel = vec3f(dirXZ.x * vHoriz, vUp - gravity * elapsed, dirXZ.y * vHoriz);
+	let velLen = length(vel);
+	let upAxis = select(vec3f(0.0, 1.0, 0.0), vel / velLen, velLen > 1e-4);
+	let viewDir = normalize(pos);
+	let side = cross(viewDir, upAxis);
+	let sideLen = length(side);
+	let right = select(vec3f(1.0, 0.0, 0.0), side / sideLen, sideLen > 1e-4);
+
+	// Slightly stretched along the droplet's 3D trajectory, shrinking gently near the end of its arc.
+	let lifeFade = smoothstep(0.0, 0.08, age) * (1.0 - smoothstep(0.55, 1.0, age));
+	let dropSize = mix(0.016, 0.026, rand01(dSeed + 4u)) * (1.0 + heavy * 0.2) * mix(0.65, 1.0, lifeFade);
+	let stretch = 1.0 + min(velLen * 0.55, 1.35);
+	let worldVert = pos + right * (corner.x * dropSize) + upAxis * (corner.y * dropSize * stretch);
+	out.position = frame.viewProjection * vec4f(worldVert, 1.0);
+	let alpha = lifeFade * (0.68 + heavy * 0.18) * fade;
+	out.colour = vec4f(baseRgb, alpha);
+	out.kind = 1.0;
+	return out;
+}
+
+@fragment
+fn fs_rain_splash(in: SplashOut) -> @location(0) vec4f
+{
+	if (in.colour.a <= 0.001) { discard; }
+	let r2 = dot(in.uv, in.uv);
+	if (r2 >= 1.0) { discard; }
+	var mask: f32;
+	if (in.kind < 0.5)
+	{
+		// Expanding 3D splash ring with a brief central impact crown flash.
+		let r = sqrt(r2);
+		let ring = exp(-pow((r - 0.72) * 5.2, 2.0));
+		let core = (1.0 - smoothstep(0.0, 0.45, r)) * (1.0 - smoothstep(0.0, 0.25, in.age));
+		mask = clamp(ring * 0.85 + core * 0.9, 0.0, 1.0);
+	}
+	else
+	{
+		// Soft glistening 3D droplet bead.
+		mask = (1.0 - r2) * (1.0 - r2);
+	}
+	let a = in.colour.a * mask;
+	if (a <= 0.001) { discard; }
+	return vec4f(in.colour.rgb * a, a);
+}
+
 // ---------- Lightning bolt (procedural jagged branching 3D ribbon) ----------
 
 struct LightningOut

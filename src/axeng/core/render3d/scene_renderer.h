@@ -587,8 +587,8 @@ namespace ax
 		wgpu::RenderPipeline m_skyPipeline{};
 		// Volumetric clouds: a full-screen raymarch blended over the sky and depth-occluded by geometry.
 		wgpu::RenderPipeline m_cloudPipeline{};
-		// 3D precipitation (rain/snow) and lightning bolts, depth-tested against the opaque scene.
-		wgpu::RenderPipeline m_precipPipeline{}, m_lightningPipeline{};
+		// 3D precipitation (rain/snow), 3D rain splashes and lightning bolts, depth-tested against the opaque scene.
+		wgpu::RenderPipeline m_precipPipeline{}, m_splashPipeline{}, m_lightningPipeline{};
 		// Light shafts: a full-screen pass over the scene's depth, adding scattered sunlight.
 		wgpu::BindGroupLayout m_volumeLayout{};
 		wgpu::RenderPipeline m_volumePipeline{};
