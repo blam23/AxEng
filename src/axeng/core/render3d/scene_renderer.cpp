@@ -212,6 +212,8 @@ namespace
 	constexpr std::uint32_t s_bloom_levels{ 6 };
 	// Rain streaks and snowflakes drawn round the camera at full precipitation (scene_weather.wgsl).
 	constexpr std::uint32_t s_precipitation_particles{ 32768 };
+	// 3D surface rain splashes (expanding ring + 4 parabolic droplets each) drawn at full rain.
+	constexpr std::uint32_t s_rain_splashes{ 1536 };
 	// The share of this frame blended into a still pixel's history.
 	constexpr float s_taa_blend{ 0.05f };
 
@@ -637,6 +639,7 @@ namespace ax
 				return device.CreateRenderPipeline(&desc);
 			} };
 			m_precipPipeline = create_weather("ScenePrecip", "vs_precip", "fs_precip", &premultiplied);
+			m_splashPipeline = create_weather("SceneRainSplash", "vs_rain_splash", "fs_rain_splash", &premultiplied);
 			m_lightningPipeline = create_weather("SceneLightning", "vs_lightning", "fs_lightning", &additive);
 		}
 		{
@@ -714,7 +717,7 @@ namespace ax
 			m_effectBuffer = gpu::create_buffer(device, desc, "Scene3D");
 		}
 		return indirectReady && m_frameLayout != nullptr && m_skyPipeline != nullptr && m_cloudPipeline != nullptr
-			&& m_precipPipeline != nullptr && m_lightningPipeline != nullptr && m_tonemapShader != nullptr
+			&& m_precipPipeline != nullptr && m_splashPipeline != nullptr && m_lightningPipeline != nullptr && m_tonemapShader != nullptr
 			&& create_view(m_main, shadow_resolution, "Scene", true);
 	}
 
@@ -1851,6 +1854,14 @@ namespace ax
 				pass.SetPipeline(m_precipPipeline);
 				pass.SetBindGroup(0, view.frameGroup);
 				pass.Draw(6, instances);
+				const float rain{ precip * (1.0f - std::clamp(env.precipitationSnow, 0.0f, 1.0f)) };
+				if (rain > 0.005f && m_precipCoverActive)
+				{
+					const auto splashCount{ std::max<std::uint32_t>(1, static_cast<std::uint32_t>(static_cast<float>(s_rain_splashes) * rain)) };
+					pass.SetPipeline(m_splashPipeline);
+					pass.SetBindGroup(0, view.frameGroup);
+					pass.Draw(30, splashCount);
+				}
 			}
 			if (lightning > 0.001f && env.lightningSeed != 0)
 			{

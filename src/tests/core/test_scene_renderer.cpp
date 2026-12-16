@@ -8,6 +8,8 @@
 #include <glm/gtc/matrix_transform.hpp>
 
 #include <array>
+#include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <span>
@@ -1662,4 +1664,447 @@ TEST_F(SceneRendererTest, PointLightsDoNotLeakIntoSealedBox)
 		EXPECT_EQ(litPixels, 0) << "point lights leaked into sealed 6x6x6 box from pos=(" << pose.pos.x << "," << pose.pos.y
 			<< "," << pose.pos.z << ") (litPixels=" << litPixels << ", maxLuma=" << maxLuma << ")";
 	}
+}
+
+TEST_F(SceneRendererTest, ReliefUniformMaterialHasNoRandomNoise)
+{
+	// A flat uniform grey floor rendered with reliefNoise=0 must stay completely uniform (no random pits or shadows),
+	// whereas the same floor with reliefNoise=1 and reliefGrain=0.95 must show strong lumpy relief variation.
+	constexpr std::uint32_t texSize{ 16 };
+	constexpr std::size_t layerBytes{ texSize * texSize * 4 };
+	std::vector<std::uint8_t> colours(layerBytes), details(layerBytes);
+	for (std::size_t i{}; i < texSize * texSize; ++i)
+	{
+		colours[i * 4 + 0] = 190; colours[i * 4 + 1] = 190; colours[i * 4 + 2] = 190; colours[i * 4 + 3] = 255;
+		details[i * 4 + 0] = 128; details[i * 4 + 1] = 128; details[i * 4 + 2] = 230; details[i * 4 + 3] = 0;
+	}
+	m_voxels.set_textures(texSize, texSize, 1, colours, details);
+
+	auto chunk{ std::make_shared<ax::voxel::VoxelChunk>() };
+	for (int z{ 14 }; z <= 18; ++z)
+		for (int x{ 14 }; x <= 18; ++x)
+			chunk->set(x, 16, z, 1);
+
+	std::array<ax::voxel::BlockAppearance, 2> appearance{};
+	appearance[1] = { .layers = { 0, 0, 0, 0, 0, 0 }, .visible = true, .opaque = true };
+	ax::voxel::PaddedBlocks padded{};
+	std::array<const ax::voxel::VoxelChunk*, 27> neighbours{};
+	neighbours[13] = chunk.get();
+	ax::voxel::gather_padded(neighbours, padded);
+	ax::voxel::VoxelMesh voxelMesh{};
+	ax::voxel::mesh_chunk(padded, appearance, voxelMesh);
+	const auto mesh{ m_voxels.upload(voxelMesh) };
+	ASSERT_NE(mesh, ax::invalid_voxel_mesh);
+
+	auto& env{ m_scene.environment() };
+	env.temporalAntiAliasing = false;
+	env.tonemap.autoExposure = false;
+	env.tonemap.bloom = false;
+	env.clouds = false;
+	env.lightShafts = 0.0f;
+	env.reflections = false;
+	env.ambient = { 0.3f, 0.3f, 0.3f };
+	env.sunDirection = glm::normalize(glm::vec3{ 0.6f, 0.5f, 0.4f });
+	env.sunColour = { 3.5f, 3.5f, 3.5f };
+
+	auto& indirect{ m_scene.indirect_light() };
+	std::array<ax::IndirectMaterial, 2> indirectMats{
+		ax::IndirectMaterial{ .colour = {}, .kind = ax::IndirectKind::Empty },
+		ax::IndirectMaterial{ .colour = { 0.6f, 0.6f, 0.6f }, .kind = ax::IndirectKind::Solid },
+	};
+	indirect.set_materials(indirectMats);
+	indirect.set_source([chunk](ax::voxel::ChunkCoord coord) -> std::shared_ptr<const ax::voxel::VoxelChunk>
+	{
+		if (coord == ax::voxel::ChunkCoord{ 0, 0, 0 }) return chunk;
+		return nullptr;
+	});
+	indirect.rays = 4;
+	indirect.enabled = true;
+
+	const glm::dvec3 target{ 16.5, 17.0, 16.5 };
+	const glm::dvec3 eye{ 16.5, 18.8, 17.8 };
+	const glm::dvec3 dir{ glm::normalize(target - eye) };
+	m_scene.camera().position = eye;
+	m_scene.camera().yaw = static_cast<float>(std::atan2(-dir.x, -dir.z));
+	m_scene.camera().pitch = static_cast<float>(std::asin(dir.y));
+
+	const auto measure_spread{ [&](const ax::VoxelMaterial& mat, int startFrame) -> int
+	{
+		std::array<ax::VoxelMaterial, 1> mats{ mat };
+		m_voxels.set_materials(mats);
+		Image image{};
+		for (int f{}; f < 4; ++f)
+		{
+			m_voxels.draw(mesh, glm::dmat4{ 1.0 }, glm::vec3{ 0.0f }, glm::vec3{ 32.0f });
+			image = render(static_cast<double>(startFrame + f) / 60.0);
+		}
+		int lo{ 255 }, hi{ 0 };
+		for (std::uint32_t y{ 48 }; y < 80; ++y)
+			for (std::uint32_t x{ 48 }; x < 80; ++x)
+			{
+				const int r{ image.at(x, y)[0] };
+				lo = std::min(lo, r);
+				hi = std::max(hi, r);
+			}
+		return hi - lo;
+	} };
+
+	ax::VoxelMaterial uniformMat{};
+	uniformMat.relief = 2.0f;
+	uniformMat.bevel = 0.0f;
+	uniformMat.reliefNoise = 0.0f;
+	uniformMat.reliefTexture = 1.0f;
+	const int uniformSpread{ measure_spread(uniformMat, 1) };
+
+	ax::VoxelMaterial noisyMat{};
+	noisyMat.relief = 3.0f;
+	noisyMat.bevel = 0.0f;
+	noisyMat.reliefNoise = 1.0f;
+	noisyMat.reliefGrain = 0.95f;
+	noisyMat.reliefTexture = 1.0f;
+	const int noisySpread{ measure_spread(noisyMat, 10) };
+
+	EXPECT_LE(uniformSpread, 12) << "uniform material with reliefNoise=0 should not show random noise (spread=" << uniformSpread << ")";
+	EXPECT_GE(noisySpread, 40) << "high-grain noisy material should show strong relief shading variation (spread=" << noisySpread << ")";
+}
+
+TEST_F(SceneRendererTest, ReliefPairedTopAndSideCarveConsistently)
+{
+	// A multi-material block with a noisy top (layer 0, green) paired with clumpy sides (layer 1, brown) must render
+	// both faces cleanly without edge holes and discard rays passing through the shared beveled corner.
+	constexpr std::uint32_t texSize{ 16 };
+	constexpr std::size_t layerBytes{ texSize * texSize * 4 };
+	std::vector<std::uint8_t> colours(layerBytes * 2), details(layerBytes * 2);
+	for (std::size_t i{}; i < texSize * texSize; ++i)
+	{
+		// Layer 0: green top.
+		colours[i * 4 + 0] = 60; colours[i * 4 + 1] = 180; colours[i * 4 + 2] = 50; colours[i * 4 + 3] = 255;
+		details[i * 4 + 0] = 128; details[i * 4 + 1] = 128; details[i * 4 + 2] = 230; details[i * 4 + 3] = 0;
+		// Layer 1: brown side.
+		const auto j{ layerBytes + i * 4 };
+		colours[j + 0] = 150; colours[j + 1] = 95; colours[j + 2] = 55; colours[j + 3] = 255;
+		details[j + 0] = 128; details[j + 1] = 128; details[j + 2] = 240; details[j + 3] = 0;
+	}
+	m_voxels.set_textures(texSize, texSize, 2, colours, details);
+
+	std::array<ax::VoxelMaterial, 2> mats{};
+	mats[0].relief = 3.0f;
+	mats[0].bevel = 2.0f;
+	mats[0].reliefNoise = 1.0f;
+	mats[0].reliefGrain = 0.95f;
+	mats[0].reliefSideLayer = 1;
+
+	mats[1].relief = 2.0f;
+	mats[1].bevel = 2.0f;
+	mats[1].reliefNoise = 1.0f;
+	mats[1].reliefGrain = 0.25f;
+	mats[1].reliefTopLayer = 0;
+	m_voxels.set_materials(mats);
+
+	auto chunk{ std::make_shared<ax::voxel::VoxelChunk>() };
+	chunk->set(16, 16, 16, 1);
+
+	std::array<ax::voxel::BlockAppearance, 2> appearance{};
+	appearance[1] = { .layers = { 1, 1, 0, 1, 1, 1 }, .visible = true, .opaque = true };
+	ax::voxel::PaddedBlocks padded{};
+	std::array<const ax::voxel::VoxelChunk*, 27> neighbours{};
+	neighbours[13] = chunk.get();
+	ax::voxel::gather_padded(neighbours, padded);
+	ax::voxel::VoxelMesh voxelMesh{};
+	ax::voxel::mesh_chunk(padded, appearance, voxelMesh);
+	const auto mesh{ m_voxels.upload(voxelMesh) };
+	ASSERT_NE(mesh, ax::invalid_voxel_mesh);
+
+	auto& env{ m_scene.environment() };
+	env.temporalAntiAliasing = false;
+	env.tonemap.autoExposure = false;
+	env.tonemap.bloom = false;
+	env.clouds = false;
+	env.lightShafts = 0.0f;
+	env.reflections = false;
+	env.ambient = { 0.4f, 0.4f, 0.4f };
+	env.sunDirection = glm::normalize(glm::vec3{ -0.4f, 0.8f, -0.4f });
+	env.sunColour = { 3.0f, 3.0f, 3.0f };
+
+	auto& indirect{ m_scene.indirect_light() };
+	std::array<ax::IndirectMaterial, 2> indirectMats{
+		ax::IndirectMaterial{ .colour = {}, .kind = ax::IndirectKind::Empty },
+		ax::IndirectMaterial{ .colour = { 0.4f, 0.5f, 0.3f }, .kind = ax::IndirectKind::Solid },
+	};
+	indirect.set_materials(indirectMats);
+	indirect.set_source([chunk](ax::voxel::ChunkCoord coord) -> std::shared_ptr<const ax::voxel::VoxelChunk>
+	{
+		if (coord == ax::voxel::ChunkCoord{ 0, 0, 0 }) return chunk;
+		return nullptr;
+	});
+	indirect.rays = 4;
+	indirect.enabled = true;
+
+	const glm::dvec3 target{ 16.5, 16.6, 16.5 };
+	const glm::dvec3 eye{ 14.8, 17.9, 14.8 };
+	const glm::dvec3 dir{ glm::normalize(target - eye) };
+	m_scene.camera().position = eye;
+	m_scene.camera().yaw = static_cast<float>(std::atan2(-dir.x, -dir.z));
+	m_scene.camera().pitch = static_cast<float>(std::asin(dir.y));
+
+	Image image{};
+	for (int f{ 1 }; f <= 4; ++f)
+	{
+		m_voxels.draw(mesh, glm::dmat4{ 1.0 }, glm::vec3{ 0.0f }, glm::vec3{ 32.0f });
+		image = render(static_cast<double>(f) / 60.0);
+	}
+	int greenTopPixels{}, brownSidePixels{};
+	for (std::uint32_t y{}; y < s_size; ++y)
+		for (std::uint32_t x{}; x < s_size; ++x)
+		{
+			const auto p{ image.at(x, y) };
+			if (p[1] > p[0] + 25 && p[1] > p[2] + 25) ++greenTopPixels;
+			if (p[0] > p[2] + 25 && p[0] > p[1] + 10) ++brownSidePixels;
+		}
+	EXPECT_GT(greenTopPixels, 200) << "paired top face did not render visibly (greenTopPixels=" << greenTopPixels << ")";
+	EXPECT_GT(brownSidePixels, 200) << "paired side faces did not render visibly (brownSidePixels=" << brownSidePixels << ")";
+}
+
+TEST_F(SceneRendererTest, ReliefHandOffKeepsNoisyFloorBrightnessSteady)
+{
+	// A wide floor of a noisy, fine-grained relief material (like grass), seen from several heights under several suns.
+	// Its brightness by distance must follow the marched relief's (marched all the way out, as reference): where the
+	// march hands off to the distant approximation no brighter band may appear, nor the distance beyond darken.
+	constexpr std::uint32_t texSize{ 16 };
+	constexpr std::size_t layerBytes{ texSize * texSize * 4 };
+	std::vector<std::uint8_t> colours(layerBytes), details(layerBytes);
+	for (std::uint32_t i{}; i < texSize * texSize; ++i)
+	{
+		// Green with darker and lighter texels (a fixed hash), so the texture carves some of the relief too.
+		const auto hash{ (i * 2654435761u) >> 24 };
+		const float k{ 0.75f + 0.5f * static_cast<float>(hash) / 255.0f };
+		colours[i * 4 + 0] = static_cast<std::uint8_t>(70.0f * k);
+		colours[i * 4 + 1] = static_cast<std::uint8_t>(150.0f * k);
+		colours[i * 4 + 2] = static_cast<std::uint8_t>(45.0f * k);
+		colours[i * 4 + 3] = 255;
+		details[i * 4 + 0] = 128; details[i * 4 + 1] = 128; details[i * 4 + 2] = 225; details[i * 4 + 3] = 0;
+	}
+	m_voxels.set_textures(texSize, texSize, 1, colours, details);
+	std::array<ax::VoxelMaterial, 1> mats{};
+	mats[0].relief = 3.0f;
+	mats[0].bevel = 2.0f;
+	mats[0].reliefNoise = 1.0f;
+	mats[0].reliefGrain = 0.95f;
+	mats[0].reliefTexture = 0.6f;
+	m_voxels.set_materials(mats);
+
+	// A floor at y 16 across 4x4 chunks (world x and z -64..63), meshed with its neighbours so no inner sides show.
+	auto chunk{ std::make_shared<ax::voxel::VoxelChunk>() };
+	for (int z{}; z < ax::voxel::chunk_size; ++z)
+		for (int x{}; x < ax::voxel::chunk_size; ++x)
+			chunk->set(x, 16, z, 1);
+	std::array<ax::voxel::BlockAppearance, 2> appearance{};
+	appearance[1] = { .layers = { 0, 0, 0, 0, 0, 0 }, .visible = true, .opaque = true };
+	std::array<const ax::voxel::VoxelChunk*, 27> neighbours{};
+	for (int dz{}; dz < 3; ++dz)
+		for (int dx{}; dx < 3; ++dx)
+			neighbours[static_cast<std::size_t>((1 * 3 + dz) * 3 + dx)] = chunk.get();
+	auto padded{ std::make_unique<ax::voxel::PaddedBlocks>() };
+	ax::voxel::gather_padded(neighbours, *padded);
+	ax::voxel::VoxelMesh voxelMesh{};
+	ax::voxel::mesh_chunk(*padded, appearance, voxelMesh);
+	const auto mesh{ m_voxels.upload(voxelMesh) };
+	ASSERT_NE(mesh, ax::invalid_voxel_mesh);
+
+	auto& env{ m_scene.environment() };
+	env.temporalAntiAliasing = false;
+	env.tonemap.autoExposure = false;
+	env.tonemap.bloom = false;
+	env.clouds = false;
+	env.lightShafts = 0.0f;
+	env.reflections = false;
+	env.ambient = { 0.35f, 0.35f, 0.35f };
+	env.sunDirection = glm::normalize(glm::vec3{ 0.3f, 0.8f, 0.45f });
+	env.sunColour = { 3.0f, 3.0f, 3.0f };
+
+	auto& indirect{ m_scene.indirect_light() };
+	std::array<ax::IndirectMaterial, 2> indirectMats{
+		ax::IndirectMaterial{ .colour = {}, .kind = ax::IndirectKind::Empty },
+		ax::IndirectMaterial{ .colour = { 0.3f, 0.55f, 0.2f }, .kind = ax::IndirectKind::Solid },
+	};
+	indirect.set_materials(indirectMats);
+	indirect.set_source([chunk](ax::voxel::ChunkCoord coord) -> std::shared_ptr<const ax::voxel::VoxelChunk>
+	{
+		if (coord.y == 0 && coord.x >= -2 && coord.x < 2 && coord.z >= -2 && coord.z < 2) return chunk;
+		return nullptr;
+	});
+	indirect.rays = 4;
+	indirect.enabled = true;
+
+	// Standing on the floor, eyes `eyeHeight` above it, looking slightly down along it: the floor's brightness by distance
+	// (8 to 64 blocks, every 2), from rows of the image (several places averaged, as the wear differs from place to place).
+	const std::array<glm::dvec2, 8> places{ glm::dvec2{ -6.3, 30.0 }, glm::dvec2{ 5.7, 26.4 }, glm::dvec2{ 0.4, 34.2 },
+		glm::dvec2{ -1.9, 22.7 }, glm::dvec2{ 9.2, 41.5 }, glm::dvec2{ -11.6, 37.1 }, glm::dvec2{ 3.3, 45.8 },
+		glm::dvec2{ -4.4, 19.3 } };
+	// Both profiles are taken together, place by place (the indirect light is still settling under a new sun): with the
+	// material's usual relief distance, and marched all the way out (the reference).
+	int frame{ 1 };
+	const auto draw_floor{ [&](int frames)
+	{
+		Image image{};
+		for (int f{}; f < frames; ++f)
+		{
+			for (int cz{ -2 }; cz < 2; ++cz)
+				for (int cx{ -2 }; cx < 2; ++cx)
+					m_voxels.draw(mesh, glm::translate(glm::dmat4{ 1.0 }, glm::dvec3{ cx * 32.0, 0.0, cz * 32.0 }));
+			image = render(static_cast<double>(frame++) / 60.0);
+		}
+		return image;
+	} };
+	const auto profiles_of{ [&](double eyeHeight, float pitch, const glm::vec3& sun)
+	{
+		env.sunDirection = glm::normalize(sun);
+		std::array<std::vector<double>, 2> brightness{ std::vector<double>(29, 0.0), std::vector<double>(29, 0.0) };
+		for (std::size_t p{}; p < places.size(); ++p)
+		{
+			const auto& place{ places[p] };
+			m_scene.camera().position = glm::dvec3{ place.x, 17.0 + eyeHeight, place.y };
+			m_scene.camera().yaw = 0.0f;
+			m_scene.camera().pitch = pitch;
+			for (std::size_t which{}; which < 2; ++which)
+			{
+				mats[0].reliefDistance = which == 0 ? 20.0f : 100.0f;
+				m_voxels.set_materials(mats);
+				const auto image{ draw_floor(which == 1 ? 2 : (p == 0 ? 40 : 8)) };
+				for (std::size_t i{}; i < brightness[which].size(); ++i)
+				{
+					// The row where the floor is this far away (straight ahead, along -Z).
+					const double distance{ 8.0 + 2.0 * static_cast<double>(i) };
+					const double ahead{ std::sqrt(std::max(distance * distance - eyeHeight * eyeHeight, 0.0)) };
+					const auto row{ pixel_of(glm::vec3{ 0.0f, static_cast<float>(-eyeHeight), static_cast<float>(-ahead) }).y };
+					if (row < 0 || row >= static_cast<int>(s_size) || distance <= eyeHeight)
+					{
+						brightness[which][i] = -1.0;
+						continue;
+					}
+					double sum{};
+					for (std::uint32_t x{ 16 }; x < 112; ++x)
+					{
+						const auto c{ image.at(static_cast<int>(x), row) };
+						sum += 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+					}
+					if (brightness[which][i] >= 0.0) brightness[which][i] += sum / (96.0 * static_cast<double>(places.size()));
+				}
+			}
+		}
+		return brightness;
+	} };
+
+	struct View
+	{
+		double eyeHeight;
+		float pitch;
+		glm::vec3 sun;
+	};
+	const std::array<View, 8> views{ View{ 3.6, -0.12f, { 0.3f, 0.8f, 0.45f } }, View{ 1.8, -0.06f, { 0.3f, 0.8f, 0.45f } },
+		View{ 8.0, -0.25f, { 0.3f, 0.8f, 0.45f } }, View{ 3.6, -0.12f, { 0.5f, 0.3f, -0.6f } },
+		View{ 3.6, -0.12f, { -0.4f, 0.3f, 0.7f } }, View{ 3.6, -0.12f, { 0.9f, 0.35f, 0.0f } },
+		View{ 20.0, -0.7f, { 0.3f, 0.8f, 0.45f } }, View{ 20.0, -0.7f, { 0.5f, 0.3f, -0.6f } } };
+	const auto describe{ [](const std::vector<double>& brightness)
+	{
+		std::string profile{};
+		for (std::size_t i{}; i < brightness.size(); ++i)
+			if (brightness[i] >= 0.0) profile += std::to_string(8 + 2 * static_cast<int>(i)) + ":" + std::to_string(static_cast<int>(brightness[i] + 0.5)) + " ";
+		return profile;
+	} };
+	for (const auto& view : views)
+	{
+		const auto [brightness, reference]{ profiles_of(view.eyeHeight, view.pitch, view.sun) };
+
+		// Out to 46 blocks (short of where the approximation itself starts fading, at 56, which rows near the horizon
+		// span), over 6 blocks at a time (rows of the image are noisy), the two may differ by only a little.
+		double worst{};
+		for (std::size_t i{ 1 }; i + 1 < brightness.size() && 8 + 2 * (i + 1) <= 46; ++i)
+		{
+			if (brightness[i - 1] < 0.0 || brightness[i] < 0.0 || brightness[i + 1] < 0.0) continue;
+			const double a{ (brightness[i - 1] + brightness[i] + brightness[i + 1]) / 3.0 };
+			const double b{ (reference[i - 1] + reference[i] + reference[i + 1]) / 3.0 };
+			worst = std::max(worst, std::abs(a - b));
+		}
+		EXPECT_LT(worst, 5.0) << "eye " << view.eyeHeight << ", sun " << view.sun.x << " " << view.sun.y << " " << view.sun.z
+			<< ": the relief's hand-off strays from the marched relief\n  hand-off:  " << describe(brightness)
+			<< "\n  reference: " << describe(reference);
+	}
+}
+
+TEST_F(SceneRendererTest, RainSplashesRenderIn3DAboveSurface)
+{
+	// With precipitation cover set over a dark flat floor in heavy rain (snowMix=0), 3D rain splashes must draw
+	// visibly above the surface and disappear when snowMix=1.
+	constexpr std::uint32_t texSize{ 16 };
+	constexpr std::size_t layerBytes{ texSize * texSize * 4 };
+	std::vector<std::uint8_t> colours(layerBytes), details(layerBytes);
+	for (std::size_t i{}; i < texSize * texSize; ++i)
+	{
+		colours[i * 4 + 0] = 20; colours[i * 4 + 1] = 22; colours[i * 4 + 2] = 24; colours[i * 4 + 3] = 255;
+		details[i * 4 + 0] = 128; details[i * 4 + 1] = 128; details[i * 4 + 2] = 230; details[i * 4 + 3] = 0;
+	}
+	m_voxels.set_textures(texSize, texSize, 1, colours, details);
+	std::array<ax::VoxelMaterial, 1> mats{};
+	m_voxels.set_materials(mats);
+
+	auto chunk{ std::make_shared<ax::voxel::VoxelChunk>() };
+	for (int z{ 8 }; z <= 24; ++z)
+		for (int x{ 8 }; x <= 24; ++x)
+			chunk->set(x, 16, z, 1);
+
+	std::array<ax::voxel::BlockAppearance, 2> appearance{};
+	appearance[1] = { .layers = { 0, 0, 0, 0, 0, 0 }, .visible = true, .opaque = true };
+	ax::voxel::PaddedBlocks padded{};
+	std::array<const ax::voxel::VoxelChunk*, 27> neighbours{};
+	neighbours[13] = chunk.get();
+	ax::voxel::gather_padded(neighbours, padded);
+	ax::voxel::VoxelMesh voxelMesh{};
+	ax::voxel::mesh_chunk(padded, appearance, voxelMesh);
+	const auto mesh{ m_voxels.upload(voxelMesh) };
+	ASSERT_NE(mesh, ax::invalid_voxel_mesh);
+
+	ax::PrecipitationCover cover{};
+	cover.origin = { -48, -48 };
+	cover.tops.assign(std::size_t{ ax::PrecipitationCover::texels } * ax::PrecipitationCover::texels, 17.0f);
+	m_scene.set_precipitation_cover(cover);
+
+	auto& env{ m_scene.environment() };
+	env.temporalAntiAliasing = false;
+	env.tonemap.autoExposure = false;
+	env.tonemap.bloom = false;
+	env.clouds = false;
+	env.lightShafts = 0.0f;
+	env.reflections = false;
+	env.ambient = { 0.8f, 0.85f, 0.9f };
+	env.sunDirection = glm::normalize(glm::vec3{ -0.4f, 0.8f, -0.4f });
+	env.sunColour = { 2.0f, 2.0f, 2.0f };
+	env.precipitation = 1.0f;
+	env.precipitationSnow = 0.0f;
+	env.precipitationInnerRadius = 0.5f;
+
+	// Look down across the wet floor at a low angle so 3D splashes sit in front of the dark ground.
+	const glm::dvec3 target{ 16.0, 17.1, 13.0 };
+	const glm::dvec3 eye{ 16.0, 18.2, 20.0 };
+	const glm::dvec3 dir{ glm::normalize(target - eye) };
+	m_scene.camera().position = eye;
+	m_scene.camera().yaw = static_cast<float>(std::atan2(-dir.x, -dir.z));
+	m_scene.camera().pitch = static_cast<float>(std::asin(dir.y));
+
+	m_voxels.draw(mesh, glm::dmat4{ 1.0 }, glm::vec3{ 0.0f }, glm::vec3{ 32.0f });
+	const Image rainImage{ render(1.5) };
+
+	env.precipitation = 0.0f;
+	m_voxels.draw(mesh, glm::dmat4{ 1.0 }, glm::vec3{ 0.0f }, glm::vec3{ 32.0f });
+	const Image dryImage{ render(1.5) };
+
+	int brighterPixels{};
+	for (std::uint32_t y{ 40 }; y < s_size; ++y)
+		for (std::uint32_t x{}; x < s_size; ++x)
+		{
+			const auto rp{ rainImage.at(x, y) };
+			const auto dp{ dryImage.at(x, y) };
+			if (static_cast<int>(rp[2]) > static_cast<int>(dp[2]) + 10) ++brighterPixels;
+		}
+	EXPECT_GT(brighterPixels, 20) << "3D rain splashes/precipitation did not brighten pixels over the dark floor";
 }

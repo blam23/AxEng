@@ -69,12 +69,22 @@ namespace ax
 		float waveScale{ 12.0f };
 
 		// Relief, close by on opaque faces of unrotated unit-scale meshes while the scene's indirect light volume is on (it
-		// says which blocks are empty): each texel sinks into the face by how much darker it is than the texture's average,
-		// up to `relief` texels, and texels within `bevel` of an open edge (the block beyond it empty) are worn down
-		// towards it. A ray march through that height field draws pits and their walls in place of the flat face, and rays
-		// leaving through an open edge show what lies past it, so the block's outline is ragged too. 0 for flat.
+		// says which blocks are empty): each texel sinks into the face by procedural world-space wear (`reliefNoise`
+		// amplitude, `reliefGrain` frequency/density from 0 broad/smooth to 1 fine/noisy) and darker texture texels
+		// (`reliefTexture`), up to `relief` texels, while texels within `bevel` of an open edge are worn down towards it.
+		// Setting `reliefNoise` to 0 produces a uniform, texture-driven surface with no random noise. For multi-material
+		// blocks whose top (+Y) and side faces use different relief profiles, `reliefTopLayer` and `reliefSideLayer`
+		// (-1 for self) reference the paired texture layer so both faces carve the same 3D volume seamlessly. 0 for flat.
 		float relief{ 0.0f };
 		float bevel{ 0.0f };
+		float reliefNoise{ 1.0f };
+		float reliefGrain{ 0.25f };
+		float reliefTexture{ 1.0f };
+		std::int32_t reliefTopLayer{ -1 };
+		std::int32_t reliefSideLayer{ -1 };
+		// How far (blocks) the relief is marched; over the next 80% further it hands off, texel by texel, to a cheap
+		// approximation of its average look, which fades out by 125 blocks.
+		float reliefDistance{ 20.0f };
 	};
 
 	class VoxelRenderer final : public SceneLayer
