@@ -56,6 +56,16 @@ looks like is the application's choice.
   GPU subtracts from each corner's height.
 - **Determinism:** the same input always gives the same quads in the same order.
 
+## Downsampling (`voxel_downsample.h`)
+
+`downsample(chunk, factor, counts, threshold)` sums a chunk up in cubes of `factor` voxels a side (2 to 32), for drawing
+real voxels far away (distant levels of detail built from what is really there, not from a heightfield). Each cube holds
+the commonest block it contains that counts (`counts[id]` non-zero; the caller decides, for example only solid visible
+blocks), the lowest id winning a tie, once at least `threshold` of its voxels count. A low threshold keeps thin
+features: with a factor of 2 and a threshold of 2, a column one voxel thick survives; a threshold of `factor * factor`
+(one layer's worth) keeps walls and towers but drops single posts at coarse factors. Uniform chunks take a fast path.
+Pure and deterministic.
+
 ## Tests
 
 `src/tests/core/test_voxel.cpp` covers:
@@ -68,3 +78,4 @@ looks like is the application's choice.
 - neighbour borders
 - determinism
 - light averaged round corners, and merging only where light matches
+- downsampling: commonest counted block, thresholds, uniform chunks and thin columns

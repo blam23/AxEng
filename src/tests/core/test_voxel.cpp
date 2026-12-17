@@ -2,8 +2,10 @@
 
 #include "axeng/core/fixed/random.h"
 #include "axeng/core/voxel/voxel_chunk.h"
+#include "axeng/core/voxel/voxel_downsample.h"
 #include "axeng/core/voxel/voxel_mesher.h"
 
+#include <algorithm>
 #include <memory>
 
 using namespace ax::voxel;
@@ -572,4 +574,47 @@ TEST(VoxelMesher, FacesOnlyMergeWhereTheirLightMatches)
 	mesh_chunk(*padded, look, split, light.get());
 	EXPECT_GT(split.opaque.size(), 6u);
 	EXPECT_EQ(split.opaque.size(), split.opaqueLight.size());
+}
+
+namespace
+{
+	// Blocks 1 and 2 count, 3 does not.
+	constexpr std::array<std::uint8_t, 4> s_counted{ 0, 1, 1, 0 };
+}
+
+TEST(VoxelDownsample, CubesTakeTheirCommonestCountedBlock)
+{
+	VoxelChunk chunk{};
+	// The first 4x4x4 cube: 40 of stone (1), 20 of dirt (2), 4 of an uncounted block (3).
+	int n{};
+	for (int y{}; y < 4; ++y)
+		for (int z{}; z < 4; ++z)
+			for (int x{}; x < 4; ++x, ++n) chunk.set(x, y, z, n < 40 ? 1 : (n < 60 ? 2 : 3));
+	// The next cube along x: only 3 of dirt, under the threshold.
+	chunk.set(4, 0, 0, 2);
+	chunk.set(5, 0, 0, 2);
+	chunk.set(6, 0, 0, 2);
+	const auto coarse{ downsample(chunk, 4, s_counted, 8) };
+	ASSERT_EQ(coarse.size(), 8u * 8u * 8u);
+	EXPECT_EQ(coarse[static_cast<std::size_t>(coarse_index(0, 0, 0, 8))], 1);
+	EXPECT_EQ(coarse[static_cast<std::size_t>(coarse_index(1, 0, 0, 8))], empty_block);
+	EXPECT_EQ(std::count(coarse.begin(), coarse.end(), empty_block), 8 * 8 * 8 - 1);
+	// The same chunk always gives the same result, at every factor.
+	for (const int factor : { 2, 4, 8, 16, 32 }) EXPECT_EQ(downsample(chunk, factor, s_counted, 1), downsample(chunk, factor, s_counted, 1));
+}
+
+TEST(VoxelDownsample, UniformChunksAndThinColumns)
+{
+	const VoxelChunk full{ 2 };
+	const auto whole{ downsample(full, 32, s_counted, 100) };
+	ASSERT_EQ(whole.size(), 1u);
+	EXPECT_EQ(whole[0], 2);
+	EXPECT_EQ(downsample(VoxelChunk{ 3 }, 8, s_counted, 1)[0], empty_block);
+	// A mast one voxel thick survives a factor of 2 with a threshold of 2, but not a factor of 8 with a layer's worth.
+	VoxelChunk mast{};
+	for (int y{}; y < chunk_size; ++y) mast.set(5, y, 5, 1);
+	const auto fine{ downsample(mast, 2, s_counted, 2) };
+	for (int y{}; y < chunk_size / 2; ++y) EXPECT_EQ(fine[static_cast<std::size_t>(coarse_index(2, y, 2, 16))], 1);
+	const auto coarse{ downsample(mast, 8, s_counted, 8 * 8) };
+	EXPECT_EQ(std::count(coarse.begin(), coarse.end(), empty_block), 4 * 4 * 4);
 }
