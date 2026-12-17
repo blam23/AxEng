@@ -40,6 +40,7 @@ struct Frame
 	cloudWeather: vec4f,	// xy: the cloud weather map's corner relative to the camera (clouds' space); z: 1 / its span; w: 1 when set
 	precipitationCover: vec4f,	// xy: the precipitation cover's corner relative to the camera (world XZ); z: the camera's world Y; w: 1 when set
 	precipitationSnow: vec4f,	// xy: the snow map's corner relative to the camera (world XZ); z: 1 / its span; w: 1 when set
+	blockLightShape: vec4f,	// x: the block light's hotspot strength, y: the level it starts at (SceneEnvironment); zw: unused
 };
 
 struct PointLight
@@ -784,6 +785,15 @@ fn indirect_glow_weight(relative: vec3f) -> f32
 	let local = relative + frame.indirectOffset.xyz;
 	let margin = min(local, vec3f(indirect_size) - local);
 	return clamp((min(min(margin.x, margin.y), margin.z) - 8.0) / 16.0, 0.0, 1.0);
+}
+
+// The light block light (each channel 0..1, as voxels store it) gives: its square times the block light's radiance, and
+// brighter by a light's side (SceneEnvironment::blockLightHotspot), scaled by its brightest channel so it keeps its colour.
+fn block_light_radiance(block: vec3f) -> vec3f
+{
+	let peak = max(block.r, max(block.g, block.b));
+	let over = max(peak - frame.blockLightShape.y, 0.0);
+	return block * block * frame.lighting.x * (1.0 + frame.blockLightShape.x * over * over);
 }
 
 // Samples indirect light for a surface at camera-relative `relative` with geometric normal `geomNormal` and shading

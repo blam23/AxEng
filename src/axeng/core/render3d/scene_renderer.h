@@ -89,6 +89,12 @@ namespace ax
 		// places the sky cannot see (so caves are dark but not black).
 		float blockLight{ 2.2f };
 		float darkestSkyLight{ 0.015f };
+		// A hotspot round glowing blocks in the block light: where the brightest channel `b` (0..1) is above
+		// `blockLightHotspotFrom`, the light counts 1 + blockLightHotspot * (b - from)^2 times. Block light falls off a level a
+		// block, flat by a light's side; real light (and the indirect light's radiance cascades) falls off as the inverse
+		// square, bright close by. Zero for none.
+		float blockLightHotspot{ 0.0f };
+		float blockLightHotspotFrom{ 0.6f };
 		// Screen-space ambient occlusion: up close in the creases of small detail and between blocks, and on coarse scaled
 		// voxel sections (distant terrain), whose baked occlusion is mostly off.
 		bool ambientOcclusion{ true };

@@ -1391,7 +1391,7 @@ fn diffuse_light(in: VoxelOut, quadNormal: vec3f, n: vec3f, occlusion: f32) -> v
 	let block = in.light.rgb;
 	let voxelGate = smoothstep(0.0, 0.06, max(block.r, max(block.g, block.b)));
 	let points = point_lighting_shaded_geom(in.relative, quadNormal, n, voxelGate);
-	let blockLight = block * block * frame.lighting.x * mix(0.5, 1.0, in.ambient) * points.w;
+	let blockLight = block_light_radiance(block) * mix(0.5, 1.0, in.ambient) * points.w;
 	return ambient + blockLight + points.rgb;
 }
 
@@ -1739,7 +1739,7 @@ fn shade_voxel_scaled(in: VoxelOut, s: Surface, lodFactor: f32) -> SceneSurface
 	let hemisphere = mix(0.45, 1.0, shadeN.y * 0.5 + 0.5);
 	let sky = frame.ambient.rgb * hemisphere * occlusion * skyLight;
 	let block = in.light.rgb;
-	let blockLight = block * block * frame.lighting.x * mix(0.5, 1.0, in.ambient);
+	let blockLight = block_light_radiance(block) * mix(0.5, 1.0, in.ambient);
 	colour += diffuseColour * (sky + blockLight);
 
 	let envFresnel = fresnel_schlick_rough(nv, f0, roughness);
@@ -1895,7 +1895,7 @@ fn fs_voxel_translucent(in: VoxelOut) -> @location(0) vec4f
 	let reach = select(0.0, sun_visibility(in.relative, geometric) * smoothstep(0.05, 0.45, in.light.w), dot(n, sun) > 0.0);
 	let ambient = indirect_light(in.relative, geometric, n, frame.ambient.rgb * skyLight, 1.0);
 	let lightOnSurface = ambient + frame.sunColour.rgb * reach * max(dot(geometric, sun), 0.0)
-		+ in.light.rgb * in.light.rgb * frame.lighting.x;
+		+ block_light_radiance(in.light.rgb);
 
 	let t = frame.time.x;
 	let worldPos = in.relative + frame.wrapped.xyz;

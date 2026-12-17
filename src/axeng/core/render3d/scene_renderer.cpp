@@ -111,8 +111,9 @@ namespace
 		glm::vec4 cloudWeather;
 		glm::vec4 precipitationCover;
 		glm::vec4 precipitationSnow;
+		glm::vec4 blockLightShape;
 	};
-	static_assert(sizeof(FrameGpu) == 10 * 64 + 33 * 16);
+	static_assert(sizeof(FrameGpu) == 10 * 64 + 34 * 16);
 
 	// struct PointLight in scene_common.wgsl.
 	struct PointLightGpu
@@ -1467,6 +1468,7 @@ namespace ax
 			.cloudWeather = {},
 			.precipitationCover = {},
 			.precipitationSnow = {},
+			.blockLightShape = { std::max(env.blockLightHotspot, 0.0f), std::clamp(env.blockLightHotspotFrom, 0.0f, 1.0f), 0.0f, 0.0f },
 		};
 		if (m_precipSnowActive)
 			frameData.precipitationSnow = { glm::vec2{ m_precipSnowOrigin - glm::dvec2{ camera.position.x, camera.position.z } },
