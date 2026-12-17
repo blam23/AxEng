@@ -95,6 +95,10 @@ namespace ax
 		// square, bright close by. Zero for none.
 		float blockLightHotspot{ 0.0f };
 		float blockLightHotspotFrom{ 0.6f };
+		// Share of baked block light's radiance kept inside the indirect light volume while radiance cascades are
+		// active (0..1): 0 replaces baked block light completely inside the volume; a positive value blends the two so
+		// lighting transitions smoothly across the volume's edge.
+		float blockLightInCascades{ 0.0f };
 		// Screen-space ambient occlusion: up close in the creases of small detail and between blocks, and on coarse scaled
 		// voxel sections (distant terrain), whose baked occlusion is mostly off.
 		bool ambientOcclusion{ true };

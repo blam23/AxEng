@@ -40,7 +40,7 @@ struct Frame
 	cloudWeather: vec4f,	// xy: the cloud weather map's corner relative to the camera (clouds' space); z: 1 / its span; w: 1 when set
 	precipitationCover: vec4f,	// xy: the precipitation cover's corner relative to the camera (world XZ); z: the camera's world Y; w: 1 when set
 	precipitationSnow: vec4f,	// xy: the snow map's corner relative to the camera (world XZ); z: 1 / its span; w: 1 when set
-	blockLightShape: vec4f,	// x: the block light's hotspot strength, y: the level it starts at (SceneEnvironment); zw: unused
+	blockLightShape: vec4f,	// x: the block light's hotspot strength, y: the level it starts at, z: blockLightInCascades (SceneEnvironment); w: unused
 };
 
 struct PointLight
@@ -750,11 +750,11 @@ fn pixel_noise(pixel: vec2f) -> f32
 }
 
 // Indirect light volume helpers (keep indirect_size in step with ax::IndirectLight::size).
-const indirect_size = vec3i(128, 64, 128);
+const indirect_size = vec3i(128, 128, 128);
 
 fn indirect_wrap(world: vec3i) -> vec3i
 {
-	return vec3i(world.x & 127, world.y & 63, world.z & 127);
+	return vec3i(world.x & 127, world.y & 127, world.z & 127);
 }
 
 fn indirect_index(wrapped: vec3i) -> u32
@@ -765,7 +765,7 @@ fn indirect_index(wrapped: vec3i) -> u32
 fn indirect_tag(world: vec3i) -> u32
 {
 	let kx = u32(world.x >> 7u) & 0x3FFu;
-	let ky = u32(world.y >> 6u) & 0x3FFu;
+	let ky = u32(world.y >> 7u) & 0x3FFu;
 	let kz = u32(world.z >> 7u) & 0x3FFu;
 	return kx | (ky << 10u) | (kz << 20u) | 0x80000000u;
 }
@@ -776,15 +776,28 @@ fn indirect_eval(irradiance: vec3f, dir: vec3f, n: vec3f) -> vec3f
 	return irradiance * directional;
 }
 
+// How much the indirect volume counts at camera-relative `relative`: 1 within 42 voxels of the camera on each axis,
+// fading smoothly to 0 by 47.5 voxels (safely inside the 48-voxel minimum margin of the 128^3 volume), and clamped by
+// the volume's own edge for secondary views. Because it follows the camera rather than the volume's 32-voxel snapped
+// origin, crossing a chunk boundary never causes a sudden jump.
+fn indirect_fade(relative: vec3f) -> f32
+{
+	let dist = max(abs(relative.x), max(abs(relative.y), abs(relative.z)));
+	let distFade = 1.0 - smoothstep(42.0, 47.5, dist);
+	if (distFade <= 0.0) { return 0.0; }
+	let local = relative + frame.indirectOffset.xyz;
+	let margin = min(local, vec3f(indirect_size) - local);
+	let boxFade = clamp(min(min(margin.x, margin.y), margin.z) / 2.0, 0.0, 1.0);
+	return distFade * boxFade;
+}
+
 // How much of the block light baked into a mesh whose voxels the indirect volume gathers from its radiance cascades stand
-// in for, at camera-relative `relative`: 0 outside the volume or without cascades, rising to 1 between 8 and 24 voxels
-// inside its edge (just past where indirect_light has faded in), so the two cross over smoothly.
+// in for, at camera-relative `relative`: 0 outside the volume or without cascades, rising to 1 - blockLightInCascades
+// in lockstep with indirect_light's fade, so the two crossfade smoothly without doubling up.
 fn indirect_glow_weight(relative: vec3f) -> f32
 {
 	if (frame.indirectOffset.w < 0.5 || frame.indirectOrigin.w == 0) { return 0.0; }
-	let local = relative + frame.indirectOffset.xyz;
-	let margin = min(local, vec3f(indirect_size) - local);
-	return clamp((min(min(margin.x, margin.y), margin.z) - 8.0) / 16.0, 0.0, 1.0);
+	return indirect_fade(relative) * (1.0 - frame.blockLightShape.z);
 }
 
 // The light block light (each channel 0..1, as voxels store it) gives: its square times the block light's radiance, and
@@ -802,10 +815,9 @@ fn block_light_radiance(block: vec3f) -> vec3f
 fn indirect_light(relative: vec3f, geomNormal: vec3f, shadeNormal: vec3f, fallback: vec3f, occlusion: f32) -> vec3f
 {
 	if (frame.indirectOffset.w < 0.5) { return fallback; }
-	let local = relative + frame.indirectOffset.xyz;
-	let margin = min(local, vec3f(indirect_size) - local);
-	let edgeFade = clamp(min(min(margin.x, margin.y), margin.z) / 8.0, 0.0, 1.0);
+	let edgeFade = indirect_fade(relative);
 	if (edgeFade <= 0.0) { return fallback; }
+	let local = relative + frame.indirectOffset.xyz;
 
 	let samplePos = local + geomNormal * 0.5;
 	let p = samplePos - vec3f(0.5);

@@ -109,65 +109,137 @@ namespace
 		return ax::voxel::voxel_light(average(0), average(1), average(2), average(3));
 	}
 
-	// Light to mesh with: a one-voxel border (PaddedLight), or two (WidePaddedLight, which directional light needs).
-	struct LightView
-	{
-		const ax::voxel::VoxelLight* data{};
-		bool wide{};
-		int index(int x, int y, int z) const noexcept { return wide ? ax::voxel::wide_padded_index(x, y, z) : ax::voxel::padded_index(x, y, z); }
-		// Block light's brightest channel.
-		int bright(int x, int y, int z) const noexcept
-		{
-			const auto value{ data[static_cast<std::size_t>(index(x, y, z))] };
-			return std::max({ value & 15, (value >> 4) & 15, (value >> 8) & 15 });
-		}
-	};
+	constexpr int s_max_traced_lights{ 16 };
 
-	// How much of its block light a face keeps (of its levels, 0..1), judged at one voxel in the layer it looks into
-	// (along `normal`: axis d, sign). The light's levels rise towards where it comes from, so their slope there, against
-	// the face's normal, says how much the face looks at it: along the normal, from this voxel to the next one out;
-	// across the face (axes u and v), between the voxels to either side. Only the light is read, so every face judges
-	// alike, wherever it is in the chunk: light falls by at most a level a block through open space, so a voxel with
-	// none next to one with 2 or more is solid, and says nothing.
-	float facing_share(const LightView& light, int x, int y, int z, int d, int sign, int u, int v, float away) noexcept
+	// Exact 3D voxel DDA from `o` (inside open voxel `q`) to the centre of light voxel `l`. Stops when it reaches `l`
+	// (unoccluded) or hits any other non-zero cell in `occluders` (occluded).
+	bool has_line_of_sight(std::span<const std::uint8_t> occluders, int side, int margin, int qx, int qy, int qz,
+		float ox, float oy, float oz, int lx, int ly, int lz) noexcept
 	{
-		const int here{ light.bright(x, y, z) };
-		if (here == 0) return 1.0f;
-		const auto at{ [&](int axis, int step)
+		int vx{ qx }, vy{ qy }, vz{ qz };
+		if (vx == lx && vy == ly && vz == lz) return true;
+		const float dx{ static_cast<float>(lx) + 0.5f - ox };
+		const float dy{ static_cast<float>(ly) + 0.5f - oy };
+		const float dz{ static_cast<float>(lz) + 0.5f - oz };
+		const int sx{ dx > 0.0f ? 1 : (dx < 0.0f ? -1 : 0) };
+		const int sy{ dy > 0.0f ? 1 : (dy < 0.0f ? -1 : 0) };
+		const int sz{ dz > 0.0f ? 1 : (dz < 0.0f ? -1 : 0) };
+		const float tDeltaX{ sx != 0 ? std::abs(1.0f / dx) : 1e30f };
+		const float tDeltaY{ sy != 0 ? std::abs(1.0f / dy) : 1e30f };
+		const float tDeltaZ{ sz != 0 ? std::abs(1.0f / dz) : 1e30f };
+		float tMaxX{ sx != 0 ? ((sx > 0 ? static_cast<float>(vx + 1) : static_cast<float>(vx)) - ox) / dx : 1e30f };
+		float tMaxY{ sy != 0 ? ((sy > 0 ? static_cast<float>(vy + 1) : static_cast<float>(vy)) - oy) / dy : 1e30f };
+		float tMaxZ{ sz != 0 ? ((sz > 0 ? static_cast<float>(vz + 1) : static_cast<float>(vz)) - oz) / dz : 1e30f };
+		const int maxSteps{ std::abs(lx - qx) + std::abs(ly - qy) + std::abs(lz - qz) + 2 };
+		for (int step{}; step < maxSteps; ++step)
 		{
-			int q[3]{ x, y, z };
-			q[axis] += step;
-			const int value{ light.bright(q[0], q[1], q[2]) };
-			return value == 0 && here >= 2 ? -1 : value;
-		} };
-		const int next{ at(d, sign) };
-		// Solid two out: which way the light runs along the normal is unknown.
-		if (next < 0) return 1.0f;
-		const auto across{ [&](int axis)
-		{
-			const int below{ at(axis, -1) }, above{ at(axis, 1) };
-			if (below >= 0 && above >= 0) return static_cast<float>(above - below) * 0.5f;
-			if (above >= 0) return static_cast<float>(above - here);
-			if (below >= 0) return static_cast<float>(here - below);
-			return 0.0f;
-		} };
-		const auto along{ static_cast<float>(next - here) };
-		const auto total{ std::abs(along) + std::abs(across(u)) + std::abs(across(v)) };
-		// 1 facing the light, 0 facing away, a half side on (or where the light is flat).
-		const auto towards{ total > 0.0f ? 0.5f + 0.5f * along / total : 0.5f };
-		// Brightness is the level squared.
-		return std::sqrt(away + (1.0f - away) * towards);
+			if (tMaxX < tMaxY)
+			{
+				if (tMaxX < tMaxZ) { vx += sx; tMaxX += tDeltaX; }
+				else { vz += sz; tMaxZ += tDeltaZ; }
+			}
+			else
+			{
+				if (tMaxY < tMaxZ) { vy += sy; tMaxY += tDeltaY; }
+				else { vz += sz; tMaxZ += tDeltaZ; }
+			}
+			if (vx == lx && vy == ly && vz == lz) return true;
+			const int rx{ vx + margin }, ry{ vy + margin }, rz{ vz + margin };
+			if (rx < 0 || ry < 0 || rz < 0 || rx >= side || ry >= side || rz >= side) return false;
+			if (occluders[static_cast<std::size_t>((ry * side + rz) * side + rx)] != 0) return false;
+		}
+		return false;
 	}
 
-	// A light's block light channels scaled (rounded to nearest; sky light kept).
-	ax::voxel::VoxelLight scaled_block(ax::voxel::VoxelLight value, float share) noexcept
+	// Linear RGB block light at open voxel `q` for a face with normal `(d, sign)`: direct light traced to the strongest
+	// `maxLights` nearby sources plus `ambient` of the flood-filled block light at `q`.
+	std::array<float, 3> trace_voxel_light(std::span<const ax::voxel::LightSource> sliceLights,
+		std::span<const std::uint8_t> occluders, int side, int margin, float reach, float ambient, int maxLights,
+		const ax::voxel::VoxelLight* floodLight, int qx, int qy, int qz, int d, int sign) noexcept
 	{
-		const auto scale{ [&](int channel) { return static_cast<int>(static_cast<float>((value >> (channel * 4)) & 15) * share + 0.5f); } };
-		return ax::voxel::voxel_light(scale(0), scale(1), scale(2), value >> 12);
+		float o[3]{ static_cast<float>(qx) + 0.5f, static_cast<float>(qy) + 0.5f, static_cast<float>(qz) + 0.5f };
+		o[d] = static_cast<float>(d == 0 ? qx : (d == 1 ? qy : qz)) + (sign > 0 ? 0.02f : 0.98f);
+
+		struct Candidate
+		{
+			const ax::voxel::LightSource* source{};
+			float score{};
+			float distSq{};
+			float dist{};
+			float dotNL{};
+			float maxDist{};
+		};
+		std::array<Candidate, s_max_traced_lights> best{};
+		int count{};
+		const auto better{ [](const Candidate& a, const Candidate& b)
+		{
+			if (a.score != b.score) return a.score > b.score;
+			if (a.distSq != b.distSq) return a.distSq < b.distSq;
+			if (a.source->y != b.source->y) return a.source->y < b.source->y;
+			if (a.source->z != b.source->z) return a.source->z < b.source->z;
+			return a.source->x < b.source->x;
+		} };
+
+		for (const auto& src : sliceLights)
+		{
+			const float dx{ static_cast<float>(src.x) + 0.5f - o[0] };
+			const float dy{ static_cast<float>(src.y) + 0.5f - o[1] };
+			const float dz{ static_cast<float>(src.z) + 0.5f - o[2] };
+			const float dotNL{ (d == 0 ? dx : (d == 1 ? dy : dz)) * static_cast<float>(sign) };
+			if (dotNL <= 0.0f) continue;
+			const int peak{ std::max({ src.red, src.green, src.blue }) };
+			if (peak <= 0) continue;
+			const float maxDist{ std::min(reach, static_cast<float>(peak)) };
+			const float distSq{ dx * dx + dy * dy + dz * dz };
+			if (distSq >= maxDist * maxDist) continue;
+			const float dist{ std::sqrt(distSq) };
+			const float falloff{ 1.0f - dist / maxDist };
+			const float cosTheta{ dotNL / dist };
+			const float score{ static_cast<float>(peak) * falloff * falloff * std::sqrt(cosTheta) };
+			const Candidate cand{ &src, score, distSq, dist, dotNL, maxDist };
+			if (count < maxLights)
+			{
+				best[static_cast<std::size_t>(count++)] = cand;
+				for (int i{ count - 1 }; i > 0 && better(best[static_cast<std::size_t>(i)], best[static_cast<std::size_t>(i - 1)]); --i)
+					std::swap(best[static_cast<std::size_t>(i)], best[static_cast<std::size_t>(i - 1)]);
+			}
+			else if (better(cand, best[static_cast<std::size_t>(maxLights - 1)]))
+			{
+				best[static_cast<std::size_t>(maxLights - 1)] = cand;
+				for (int i{ maxLights - 1 }; i > 0 && better(best[static_cast<std::size_t>(i)], best[static_cast<std::size_t>(i - 1)]); --i)
+					std::swap(best[static_cast<std::size_t>(i)], best[static_cast<std::size_t>(i - 1)]);
+			}
+		}
+
+		std::array<float, 3> direct{};
+		for (int i{}; i < count; ++i)
+		{
+			const auto& cand{ best[static_cast<std::size_t>(i)] };
+			const auto& src{ *cand.source };
+			if (!has_line_of_sight(occluders, side, margin, qx, qy, qz, o[0], o[1], o[2], src.x, src.y, src.z)) continue;
+			const float falloff{ 1.0f - cand.dist / cand.maxDist };
+			const float cosTheta{ cand.dotNL / cand.dist };
+			const float weight{ falloff * falloff * std::sqrt(cosTheta) };
+			direct[0] += static_cast<float>(src.red * src.red) * (1.0f / 225.0f) * weight;
+			direct[1] += static_cast<float>(src.green * src.green) * (1.0f / 225.0f) * weight;
+			direct[2] += static_cast<float>(src.blue * src.blue) * (1.0f / 225.0f) * weight;
+		}
+
+		const auto flood{ floodLight[static_cast<std::size_t>(ax::voxel::padded_index(qx, qy, qz))] };
+		const auto floodLin{ [&](int channel)
+		{
+			const int level{ (flood >> (channel * 4)) & 15 };
+			return static_cast<float>(level * level) * (1.0f / 225.0f);
+		} };
+		return {
+			std::min(direct[0] + ambient * floodLin(0), 1.0f),
+			std::min(direct[1] + ambient * floodLin(1), 1.0f),
+			std::min(direct[2] + ambient * floodLin(2), 1.0f),
+		};
 	}
 
 	void mesh(const ax::voxel::PaddedBlocks& blocks, std::span<const BlockAppearance> appearance, ax::voxel::VoxelMesh& out,
-		LightView lightView, const ax::voxel::DirectionalLight* directional);
+		const ax::voxel::VoxelLight* light, const ax::voxel::TracedLight* traced);
 }
 
 namespace ax::voxel
@@ -197,13 +269,13 @@ namespace ax::voxel
 
 	void mesh_chunk(const PaddedBlocks& blocks, std::span<const BlockAppearance> appearance, VoxelMesh& out, const PaddedLight* light)
 	{
-		mesh(blocks, appearance, out, { light ? light->data() : nullptr, false }, nullptr);
+		mesh(blocks, appearance, out, light ? light->data() : nullptr, nullptr);
 	}
 
 	void mesh_chunk(const PaddedBlocks& blocks, std::span<const BlockAppearance> appearance, VoxelMesh& out,
-		const WidePaddedLight& light, DirectionalLight directional)
+		const PaddedLight& light, const TracedLight& traced)
 	{
-		mesh(blocks, appearance, out, { light.data(), true }, &directional);
+		mesh(blocks, appearance, out, light.data(), &traced);
 	}
 }
 
@@ -214,12 +286,25 @@ namespace
 	using ax::voxel::VoxelQuad;
 
 	void mesh(const ax::voxel::PaddedBlocks& blocks, std::span<const BlockAppearance> appearance, ax::voxel::VoxelMesh& out,
-		LightView lightView, const ax::voxel::DirectionalLight* directional)
+		const ax::voxel::VoxelLight* light, const ax::voxel::TracedLight* traced)
 	{
 		ZoneScopedN("Voxel::mesh_chunk");
 		out.clear();
-		const auto* light{ lightView.data };
 		const Lookup lookup{ blocks, appearance };
+		const int traceMargin{ traced ? traced->margin : 0 };
+		const int traceSide{ chunk_size + 2 * traceMargin };
+		const bool useTraced{ light != nullptr && traced != nullptr && !traced->sources.empty() && traceMargin > 0
+			&& traced->occluders.size() == static_cast<std::size_t>(traceSide) * static_cast<std::size_t>(traceSide)
+				* static_cast<std::size_t>(traceSide) };
+		const float traceReach{ std::max(0.0f, static_cast<float>(traceMargin) - 0.5f) };
+		const float traceAmbient{ traced ? std::clamp(traced->ambient, 0.0f, 1.0f) : 1.0f };
+		const int traceMaxLights{ traced ? std::clamp(traced->maxLights, 1, s_max_traced_lights) : 1 };
+
+		// Per-slice cache for traced light: each open voxel in front of the slice is traced at most once and shared
+		// across the four corners of neighbouring faces.
+		std::vector<ax::voxel::LightSource> sliceLights{};
+		std::array<std::array<float, 3>, ax::voxel::padded_size * ax::voxel::padded_size> sliceRgb{};
+		std::array<std::uint8_t, ax::voxel::padded_size * ax::voxel::padded_size> sliceDone{};
 
 		// One slice of faces at a time: a key per cell (0 = no face), merged greedily into rectangles. With light, a
 		// cell's four corner lights must match too.
@@ -234,6 +319,7 @@ namespace
 			for (int slice{}; slice < chunk_size; ++slice)
 			{
 				bool any{ false };
+				bool sliceReady{ false };
 				for (int b{}; b < chunk_size; ++b)
 					for (int a{}; a < chunk_size; ++a)
 					{
@@ -304,32 +390,75 @@ namespace
 								int q[3]{ n[0], n[1], n[2] };
 								q[u] += du;
 								q[v] += dv;
-								return lightView.index(q[0], q[1], q[2]);
+								return ax::voxel::padded_index(q[0], q[1], q[2]);
 							} };
-							// With direction, each corner keeps the average share of the voxels its light is averaged from, so
-							// neighbouring faces meet smoothly.
-							const auto away{ directional ? std::clamp(directional->away, 0.0f, 1.0f) : 1.0f };
-							const auto shareAt{ [&](int du, int dv)
+							if (useTraced)
 							{
-								int q[3]{ n[0], n[1], n[2] };
-								q[u] += du;
-								q[v] += dv;
-								return facing_share(lightView, q[0], q[1], q[2], d, sign, u, v, away);
-							} };
-							const auto lightAt{ [&](int du, int dv, bool sideU, bool sideV)
+								if (!sliceReady)
+								{
+									sliceReady = true;
+									sliceDone.fill(0);
+									sliceLights.clear();
+									const float plane{ static_cast<float>(n[d]) + (sign > 0 ? 0.02f : 0.98f) };
+									for (const auto& src : traced->sources)
+									{
+										const float coord{ static_cast<float>(d == 0 ? src.x : (d == 1 ? src.y : src.z)) + 0.5f };
+										const float along{ (coord - plane) * static_cast<float>(sign) };
+										if (along > 0.0f && along < traceReach) sliceLights.push_back(src);
+									}
+								}
+								const auto rgbAt{ [&](int du, int dv) -> const std::array<float, 3>&
+								{
+									const int qu{ n[u] + du }, qv{ n[v] + dv };
+									const auto cacheIdx{ static_cast<std::size_t>((qv + 1) * ax::voxel::padded_size + (qu + 1)) };
+									if (!sliceDone[cacheIdx])
+									{
+										sliceDone[cacheIdx] = 1;
+										int q[3]{ n[0], n[1], n[2] };
+										q[u] = qu;
+										q[v] = qv;
+										sliceRgb[cacheIdx] = trace_voxel_light(sliceLights, traced->occluders, traceSide, traceMargin,
+											traceReach, traceAmbient, traceMaxLights, light, q[0], q[1], q[2], d, sign);
+									}
+									return sliceRgb[cacheIdx];
+								} };
+								const auto lightAt{ [&](int du, int dv, bool sideU, bool sideV)
+								{
+									const bool open1{ !sideU }, open2{ !sideV }, openCorner{ !solid(du, dv) };
+									const auto base{ corner_light(light, at(0, 0), at(du, 0), at(0, dv), at(du, dv), open1, open2, openCorner) };
+									std::array<float, 3> sum{ rgbAt(0, 0) };
+									int count{ 1 };
+									const auto add{ [&](int ou, int ov)
+									{
+										const auto& c{ rgbAt(ou, ov) };
+										sum[0] += c[0];
+										sum[1] += c[1];
+										sum[2] += c[2];
+										++count;
+									} };
+									if (open1) add(du, 0);
+									if (open2) add(0, dv);
+									if (openCorner && (open1 || open2)) add(du, dv);
+									const float inv{ 1.0f / static_cast<float>(count) };
+									const auto toLevel{ [&](int channel)
+									{
+										return std::clamp(static_cast<int>(std::sqrt(sum[static_cast<std::size_t>(channel)] * inv) * 15.0f + 0.5f), 0, 15);
+									} };
+									return static_cast<std::uint64_t>(ax::voxel::voxel_light(toLevel(0), toLevel(1), toLevel(2), base >> 12));
+								} };
+								lights[static_cast<std::size_t>(b * chunk_size + a)] = lightAt(-1, -1, su0, sv0) | lightAt(1, -1, su1, sv0) << 16
+									| lightAt(1, 1, su1, sv1) << 32 | lightAt(-1, 1, su0, sv1) << 48;
+							}
+							else
 							{
-								const auto value{ corner_light(light, at(0, 0), at(du, 0), at(0, dv), at(du, dv), !sideU, !sideV, !solid(du, dv)) };
-								if (away >= 1.0f) return static_cast<std::uint64_t>(value);
-								float share{ shareAt(0, 0) };
-								int count{ 1 };
-								if (!sideU) { share += shareAt(du, 0); ++count; }
-								if (!sideV) { share += shareAt(0, dv); ++count; }
-								if (!solid(du, dv) && (!sideU || !sideV)) { share += shareAt(du, dv); ++count; }
-								share /= static_cast<float>(count);
-								return static_cast<std::uint64_t>(share < 1.0f ? scaled_block(value, share) : value);
-							} };
-							lights[static_cast<std::size_t>(b * chunk_size + a)] = lightAt(-1, -1, su0, sv0) | lightAt(1, -1, su1, sv0) << 16
-								| lightAt(1, 1, su1, sv1) << 32 | lightAt(-1, 1, su0, sv1) << 48;
+								const auto lightAt{ [&](int du, int dv, bool sideU, bool sideV)
+								{
+									return static_cast<std::uint64_t>(corner_light(light, at(0, 0), at(du, 0), at(0, dv), at(du, dv),
+										!sideU, !sideV, !solid(du, dv)));
+								} };
+								lights[static_cast<std::size_t>(b * chunk_size + a)] = lightAt(-1, -1, su0, sv0) | lightAt(1, -1, su1, sv0) << 16
+									| lightAt(1, 1, su1, sv1) << 32 | lightAt(-1, 1, su0, sv1) << 48;
+							}
 						}
 					}
 				if (!any) continue;
@@ -399,7 +528,7 @@ namespace
 					std::uint64_t lightKey{};
 					if (light)
 					{
-						const auto value{ static_cast<std::uint64_t>(light[static_cast<std::size_t>(lightView.index(x, y, z))]) };
+						const auto value{ static_cast<std::uint64_t>(light[static_cast<std::size_t>(ax::voxel::padded_index(x, y, z))]) };
 						lightKey = value | value << 16 | value << 32 | value << 48;
 					}
 					for (int plane{}; plane < 2; ++plane)

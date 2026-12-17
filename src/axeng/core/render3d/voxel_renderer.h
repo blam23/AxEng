@@ -96,8 +96,8 @@ namespace ax
 		// Uploads a mesh (its opaque and translucent quads, and their light if it has any; without, it is drawn in open
 		// sky light). Returns invalid_voxel_mesh for an empty mesh. `glowFromIndirect`: the mesh's voxels are the ones the
 		// indirect light volume gathers from (IndirectLight), so inside the volume, with radiance cascades on, the
-		// cascades' light from glowing blocks stands in for the block light baked into it (crossfading over 16 blocks inside
-		// the volume's edge). Further out, its baked block light lights it as before, so glowing blocks light their
+		// cascades' light from glowing blocks stands in for the block light baked into it (crossfading smoothly with
+		// distance from the camera). Further out, its baked block light lights it as before, so glowing blocks light their
 		// surroundings at any distance.
 		VoxelMeshId upload(const voxel::VoxelMesh&, bool glowFromIndirect = false);
 		void release(VoxelMeshId);

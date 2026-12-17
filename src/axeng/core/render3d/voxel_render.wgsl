@@ -406,7 +406,7 @@ fn expand(vertex: u32, instance: u32) -> VoxelOut
 	if ((section.flags & 8u) != 0u)
 	{
 		let inVolume = section.model * vec4f(local, 1.0);
-		light = vec4f(light.rgb * (1.0 - indirect_glow_weight(inVolume.xyz)), light.w);
+		light = vec4f(light.rgb * sqrt(max(1.0 - indirect_glow_weight(inVolume.xyz), 0.0)), light.w);
 	}
 
 	var relative = section.model * vec4f(local, 1.0);

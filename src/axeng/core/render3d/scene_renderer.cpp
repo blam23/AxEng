@@ -1468,7 +1468,8 @@ namespace ax
 			.cloudWeather = {},
 			.precipitationCover = {},
 			.precipitationSnow = {},
-			.blockLightShape = { std::max(env.blockLightHotspot, 0.0f), std::clamp(env.blockLightHotspotFrom, 0.0f, 1.0f), 0.0f, 0.0f },
+			.blockLightShape = { std::max(env.blockLightHotspot, 0.0f), std::clamp(env.blockLightHotspotFrom, 0.0f, 1.0f),
+				std::clamp(env.blockLightInCascades, 0.0f, 1.0f), 0.0f },
 		};
 		if (m_precipSnowActive)
 			frameData.precipitationSnow = { glm::vec2{ m_precipSnowOrigin - glm::dvec2{ camera.position.x, camera.position.z } },

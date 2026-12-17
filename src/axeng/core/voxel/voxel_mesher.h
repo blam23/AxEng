@@ -138,15 +138,6 @@ namespace ax::voxel
 	using PaddedBlocks = std::array<BlockId, padded_volume>;
 	// Light for the same voxels (padded_index).
 	using PaddedLight = std::array<VoxelLight, padded_volume>;
-	// Light with a two-voxel border: (chunk_size + 4)^3 in the same order, with (0, 0, 0) at the chunk's (-2, -2, -2). The
-	// second voxel out lets the mesher see which way block light comes from (see DirectionalLight).
-	constexpr int wide_padded_size{ chunk_size + 4 };
-	constexpr int wide_padded_volume{ wide_padded_size * wide_padded_size * wide_padded_size };
-	constexpr int wide_padded_index(int x, int y, int z) noexcept
-	{
-		return ((y + 2) * wide_padded_size + (z + 2)) * wide_padded_size + (x + 2);
-	}
-	using WidePaddedLight = std::array<VoxelLight, wide_padded_volume>;
 
 	// Fills `out` from a chunk and its 26 neighbours, indexed (dx + 1) + (dz + 1) * 3 + (dy + 1) * 9 for offsets in
 	// [-1, 1] (13 is the chunk itself). A missing neighbour (null) reads as `missing`.
@@ -170,17 +161,33 @@ namespace ax::voxel
 	void mesh_chunk(const PaddedBlocks& blocks, std::span<const BlockAppearance> appearance, VoxelMesh& out,
 		const PaddedLight* light = nullptr);
 
-	// Block light with a direction, for light that has none (a flood fill's levels). Its levels rise towards where the
-	// light comes from, so for each face the mesher compares the light in front of it with the light two in front and
-	// to either side: a face turned towards the light keeps its block light, one turned away keeps `away` of it (of its
-	// brightness, which AxEng's shaders take as the level squared), one side on to it between. Sky light is untouched.
-	// Approximate where lights overlap, and right by a light, where the levels are too coarse to show its direction.
-	struct DirectionalLight
+	// A light-emitting voxel in chunk-local coordinates (may lie in a neighbouring chunk, within `margin` of
+	// [0, chunk_size)).
+	struct LightSource
 	{
-		// The share of its brightness a face turned away from the light keeps (0..1): 1 is no direction.
-		float away{ 0.3f };
+		std::int16_t x{}, y{}, z{};
+		// Emitted light levels (0..15 per channel), on the same scale as VoxelLight.
+		std::uint8_t red{}, green{}, blue{};
 	};
-	// As above, with light two voxels out (`light`) and directional block light.
+
+	// Mesh-time traced block light: each face traces rays towards the nearest lights, giving accurate facing falloff
+	// and voxel shadows, while keeping `ambient` of the flood-filled `PaddedLight` (of its brightness, which AxEng's
+	// shaders take as the level squared) for bounced light in shadowed and away-facing areas. Sky light is untouched.
+	struct TracedLight
+	{
+		// Light-emitting voxels within `margin` of the chunk (chunk-local coordinates).
+		std::span<const LightSource> sources{};
+		// Occluder grid of (chunk_size + 2 * margin)^3 bytes, x fastest, then z, then y, with (0, 0, 0) at
+		// (-margin, -margin, -margin): non-zero blocks direct light.
+		std::span<const std::uint8_t> occluders{};
+		// Voxel border around the chunk in `occluders` (bounds the reach of traced lights).
+		int margin{ 0 };
+		// Share of the flood-filled block light's brightness kept as bounced light (0..1).
+		float ambient{ 0.12f };
+		// Maximum number of nearest lights traced per sample point (clamped to 1..16).
+		int maxLights{ 8 };
+	};
+	// As above, with flood-filled `light` (for sky light and bounced light) and direct block light traced to `traced`.
 	void mesh_chunk(const PaddedBlocks& blocks, std::span<const BlockAppearance> appearance, VoxelMesh& out,
-		const WidePaddedLight& light, DirectionalLight directional);
+		const PaddedLight& light, const TracedLight& traced);
 }

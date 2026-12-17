@@ -576,8 +576,94 @@ TEST(VoxelMesher, FacesOnlyMergeWhereTheirLightMatches)
 	EXPECT_EQ(split.opaque.size(), split.opaqueLight.size());
 }
 
-TEST(VoxelMesher, DirectionalLightDimsFacesTurnedAway)
+TEST(VoxelMesher, TracedLightDimsFarSidesAndCastsShadows)
 {
+	// A stone floor at y = 9, a red light at (10, 10, 10), and a 3-tall pillar at (13, 10..12, 10).
+	VoxelChunk chunk{};
+	for (int z{ 6 }; z <= 18; ++z)
+		for (int x{ 6 }; x <= 18; ++x) chunk.set(x, 9, z, 1);
+	for (int y{ 10 }; y <= 12; ++y) chunk.set(13, y, 10, 1);
+	std::array<const VoxelChunk*, 27> chunks{};
+	chunks[13] = &chunk;
+	auto padded{ std::make_unique<PaddedBlocks>() };
+	gather_padded(chunks, *padded);
+	const auto look{ appearances() };
+
+	constexpr int margin{ 15 };
+	constexpr int side{ chunk_size + 2 * margin };
+	std::vector<std::uint8_t> occluders(static_cast<std::size_t>(side * side * side), 0);
+	const auto occIndex{ [&](int x, int y, int z)
+	{
+		return static_cast<std::size_t>(((y + margin) * side + (z + margin)) * side + (x + margin));
+	} };
+	for (int y{}; y < chunk_size; ++y)
+		for (int z{}; z < chunk_size; ++z)
+			for (int x{}; x < chunk_size; ++x)
+				if (chunk.get(x, y, z) != empty_block) occluders[occIndex(x, y, z)] = 1;
+
+	// Flood-filled ambient field (simplified Manhattan falloff) with full sky light.
+	auto flood{ std::make_unique<PaddedLight>() };
+	for (int y{ -1 }; y <= chunk_size; ++y)
+		for (int z{ -1 }; z <= chunk_size; ++z)
+			for (int x{ -1 }; x <= chunk_size; ++x)
+			{
+				const int level{ std::max(14 - (std::abs(x - 10) + std::abs(y - 10) + std::abs(z - 10)), 0) };
+				(*flood)[static_cast<std::size_t>(padded_index(x, y, z))] = voxel_light(level, 0, 0, 15);
+			}
+
+	const std::array<LightSource, 1> sources{ LightSource{ .x = 10, .y = 10, .z = 10, .red = 14, .green = 0, .blue = 0 } };
+	const TracedLight traced{ .sources = sources, .occluders = occluders, .margin = margin, .ambient = 0.12f };
+	VoxelMesh plain{}, lit{}, emptySources{};
+	mesh_chunk(*padded, look, plain, flood.get());
+	mesh_chunk(*padded, look, lit, *flood, traced);
+	mesh_chunk(*padded, look, emptySources, *flood, TracedLight{ .occluders = occluders, .margin = margin, .ambient = 0.12f });
+	// With no sources, traced meshing falls back to the flood-filled light unchanged.
+	EXPECT_EQ(emptySources.opaque, plain.opaque);
+	EXPECT_EQ(emptySources.opaqueLight, plain.opaqueLight);
+
+	// Helper: average red level of the quad covering (x, y, z) on `face`.
+	const auto redAt{ [&](const VoxelMesh& mesh, int x, int y, int z, Face face)
+	{
+		for (std::size_t i{}; i < mesh.opaque.size(); ++i)
+		{
+			const auto& q{ mesh.opaque[i] };
+			if (q.face() != face) continue;
+			const int d{ static_cast<int>(face) / 2 };
+			const int u{ (d + 1) % 3 }, v{ (d + 2) % 3 };
+			const int p[3]{ x, y, z };
+			const int qp[3]{ q.x(), q.y(), q.z() };
+			if (p[d] != qp[d]) continue;
+			if (p[u] < qp[u] || p[u] >= qp[u] + q.width()) continue;
+			if (p[v] < qp[v] || p[v] >= qp[v] + q.height()) continue;
+			int sum{};
+			for (int k{}; k < 4; ++k) sum += mesh.opaqueLight[i].corner(k) & 15;
+			return sum / 4;
+		}
+		return -1;
+	} };
+
+	// Pillar's -X face looks at the light (bright); its +X far side and +Z side face away (only ambient bounce).
+	const int pillarFront{ redAt(lit, 13, 10, 10, Face::NegX) };
+	const int pillarBack{ redAt(lit, 13, 10, 10, Face::PosX) };
+	const int pillarSide{ redAt(lit, 13, 10, 10, Face::PosZ) };
+	EXPECT_GE(pillarFront, 10);
+	EXPECT_GT(pillarBack, 0);
+	EXPECT_LE(pillarBack, 4);
+	EXPECT_LE(pillarSide, 4);
+
+	// Floor behind the pillar at (15, 9, 10) is in shadow, dimmer than the open floor at (10, 9, 15) at the same
+	// distance from the light (its corners touch the lit air beside the 1-wide pillar, so the penumbra stays soft).
+	const int floorShadowed{ redAt(lit, 15, 9, 10, Face::PosY) };
+	const int floorOpen{ redAt(lit, 10, 9, 15, Face::PosY) };
+	EXPECT_GE(floorOpen, floorShadowed + 2);
+
+	// Sky light is untouched.
+	for (const auto& quadLight : lit.opaqueLight) EXPECT_EQ(quadLight.corner(0) >> 12, 15);
+}
+
+TEST(VoxelMesher, TracedLightKeepsOppositeColouredLightsSeparate)
+{
+	// A single block at (10, 10, 10) with a red light on -X and a blue light on +X.
 	VoxelChunk chunk{};
 	chunk.set(10, 10, 10, 1);
 	std::array<const VoxelChunk*, 27> chunks{};
@@ -585,41 +671,31 @@ TEST(VoxelMesher, DirectionalLightDimsFacesTurnedAway)
 	auto padded{ std::make_unique<PaddedBlocks>() };
 	gather_padded(chunks, *padded);
 	const auto look{ appearances() };
-	// A red light four blocks along -x from the block, falling a level a block (straight through it, for simplicity).
-	auto wide{ std::make_unique<WidePaddedLight>() };
-	auto narrow{ std::make_unique<PaddedLight>() };
-	for (int y{ -2 }; y < chunk_size + 2; ++y)
-		for (int z{ -2 }; z < chunk_size + 2; ++z)
-			for (int x{ -2 }; x < chunk_size + 2; ++x)
-			{
-				const int level{ std::max(14 - (std::abs(x - 6) + std::abs(y - 10) + std::abs(z - 10)), 0) };
-				const auto value{ voxel_light(level, 0, 0, 15) };
-				(*wide)[static_cast<std::size_t>(wide_padded_index(x, y, z))] = value;
-				if (x >= -1 && y >= -1 && z >= -1 && x <= chunk_size && y <= chunk_size && z <= chunk_size)
-					(*narrow)[static_cast<std::size_t>(padded_index(x, y, z))] = value;
-			}
-	VoxelMesh plain{}, directed{}, undirected{};
-	mesh_chunk(*padded, look, plain, narrow.get());
-	mesh_chunk(*padded, look, directed, *wide, { .away = 0.3f });
-	mesh_chunk(*padded, look, undirected, *wide, { .away = 1.0f });
-	ASSERT_EQ(directed.opaque, plain.opaque);
-	// Keeping all its light, it is the light without direction.
-	EXPECT_EQ(undirected.opaqueLight, plain.opaqueLight);
-	const auto red{ [&](const VoxelMesh& mesh, Face face)
+
+	constexpr int margin{ 15 };
+	constexpr int side{ chunk_size + 2 * margin };
+	std::vector<std::uint8_t> occluders(static_cast<std::size_t>(side * side * side), 0);
+	occluders[static_cast<std::size_t>(((10 + margin) * side + (10 + margin)) * side + (10 + margin))] = 1;
+	auto flood{ std::make_unique<PaddedLight>() };
+	flood->fill(voxel_light(10, 0, 10, 15));
+
+	const std::array<LightSource, 2> sources{
+		LightSource{ .x = 7, .y = 10, .z = 10, .red = 14, .green = 0, .blue = 0 },
+		LightSource{ .x = 13, .y = 10, .z = 10, .red = 0, .green = 0, .blue = 14 },
+	};
+	VoxelMesh lit{};
+	mesh_chunk(*padded, look, lit, *flood, { .sources = sources, .occluders = occluders, .margin = margin, .ambient = 0.0f });
+	const auto channel{ [&](Face face, int shift)
 	{
-		for (std::size_t index{}; index < mesh.opaque.size(); ++index)
-			if (mesh.opaque[index].face() == face) return mesh.opaqueLight[index].corner(0) & 15;
+		for (std::size_t i{}; i < lit.opaque.size(); ++i)
+			if (lit.opaque[i].face() == face) return (lit.opaqueLight[i].corner(0) >> shift) & 15;
 		return -1;
 	} };
-	// Facing the light: (nearly) all of it. Turned away: well under. Side on (the top): between. (Each corner averages
-	// its share with the voxels beside it, as its light, so neither is exactly sqrt(0.3) or 1.)
-	EXPECT_GE(red(directed, Face::NegX), red(plain, Face::NegX) - 1);
-	EXPECT_LE(red(directed, Face::PosX) * 10, red(plain, Face::PosX) * 8);
-	EXPECT_GT(red(directed, Face::PosX), 0);
-	EXPECT_LT(red(directed, Face::PosY), red(plain, Face::PosY));
-	EXPECT_GT(red(directed, Face::PosY), red(directed, Face::PosX));
-	// Sky light is untouched.
-	for (const auto& quadLight : directed.opaqueLight) EXPECT_EQ(quadLight.corner(0) >> 12, 15);
+	// -X face sees only red; +X face sees only blue.
+	EXPECT_GE(channel(Face::NegX, 0), 10);
+	EXPECT_EQ(channel(Face::NegX, 8), 0);
+	EXPECT_GE(channel(Face::PosX, 8), 10);
+	EXPECT_EQ(channel(Face::PosX, 0), 0);
 }
 
 namespace

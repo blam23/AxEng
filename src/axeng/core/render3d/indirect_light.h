@@ -51,7 +51,7 @@ namespace ax
 	{
 	public:
 		// The volume, in voxels (whole chunks; keep in step with indirect_size in scene_common.wgsl).
-		static constexpr glm::ivec3 size{ 128, 64, 128 };
+		static constexpr glm::ivec3 size{ 128, 128, 128 };
 		static constexpr glm::ivec3 chunks{ size / voxel::chunk_size };
 		static constexpr std::uint32_t voxel_count{ static_cast<std::uint32_t>(size.x * size.y * size.z) };
 		// Chunks brought into the volume each frame, at most.

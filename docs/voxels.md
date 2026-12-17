@@ -38,13 +38,13 @@ looks like is the application's choice.
   each), each face corner gets the average of the open voxels round it in the face's layer (smooth lighting), stored
   per quad in `VoxelMesh::opaqueLight` / `translucentLight` (`VoxelQuadLight`), and faces only merge where their light
   matches. The application computes the light (a flood fill, say).
-- **Directional light (optional):** a flood fill's block light has no direction, so the far side of a block is lit almost
-  as brightly as the side facing the light. Meshing with a `WidePaddedLight` (two voxels round the chunk) and a
-  `DirectionalLight` reads the direction from the levels, which rise towards the light: at each voxel in front of a face
-  it compares the light one further out and to either side. A face turned towards the light keeps its block light, one
-  turned away keeps `away` of its brightness, one side on keeps between; each corner averages this over the voxels its
-  light comes from, so faces meet smoothly. Sky light is untouched. It costs nothing per frame, but is approximate where
-  lights overlap and right by a light.
+- **Traced light (optional):** a flood fill's block light has no direction or shadows, so the far side of a block is
+  lit almost as brightly as the side facing a light. Meshing with a `PaddedLight` and a `TracedLight` (light-emitting
+  voxels and an occluder grid extending `margin` voxels round the chunk) traces 3D DDA rays from each open voxel in
+  front of a face towards up to `maxLights` strongest nearby lights, weighting each by Euclidean falloff and facing
+  angle, while keeping `ambient` of the flood-filled block light's brightness for bounced light in shadowed and
+  away-facing areas. Corners average the linear RGB of the open voxels round them before quantising, so faces meet
+  smoothly and sky light is untouched. Chunks with no nearby sources skip tracing entirely.
 - **Shapes:** `BlockAppearance::shape` is `Cube` or `Cross`. A cross block emits four unmerged quads (two diagonal
   planes, `Face::CrossA` / `CrossB`, each drawn from both sides, the back side marked by the quad's `flipped` bit). It
   is never culled against its neighbours and hides nothing.
@@ -86,5 +86,6 @@ Pure and deterministic.
 - neighbour borders
 - determinism
 - light averaged round corners, and merging only where light matches
-- directional light: faces turned away from a light keep `away` of it, faces towards it all of it
+- traced light: faces turned away dim to the ambient bounce, pillars cast shadows on the floor behind them, and
+  opposite coloured lights stay separate
 - downsampling: commonest counted block, thresholds, uniform chunks and thin columns

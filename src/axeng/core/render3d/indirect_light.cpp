@@ -407,7 +407,7 @@ namespace ax
 	{
 		ZoneScopedN("IndirectLight::update");
 		if (!active()) return;
-		// The volume's least chunk: the camera stays at least a chunk and a half from each side across, half a chunk up and down.
+		// The volume's least chunk: the camera stays at least a chunk and a half from every side.
 		const glm::ivec3 centre{ static_cast<int>(std::floor(camera.x / voxel::chunk_size + 0.5)) - chunks.x / 2,
 			static_cast<int>(std::floor(camera.y / voxel::chunk_size + 0.5)) - chunks.y / 2,
 			static_cast<int>(std::floor(camera.z / voxel::chunk_size + 0.5)) - chunks.z / 2 };
