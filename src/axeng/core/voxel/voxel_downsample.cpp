@@ -37,9 +37,10 @@ namespace ax::voxel
 								const auto id{ (*blocks)[static_cast<std::size_t>(voxel_index(x, y, z))] };
 								if (!counted(id)) continue;
 								++total;
+								const int weight{ counts[id] };
 								const auto found{ std::find_if(tally.begin(), tally.end(), [id](const auto& entry) { return entry.first == id; }) };
-								if (found != tally.end()) ++found->second;
-								else tally.emplace_back(id, 1);
+								if (found != tally.end()) found->second += weight;
+								else tally.emplace_back(id, weight);
 							}
 					if (total == 0 || total < threshold) continue;
 					std::pair<BlockId, int> best{ tally.front() };

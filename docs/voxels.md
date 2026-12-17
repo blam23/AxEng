@@ -59,9 +59,10 @@ looks like is the application's choice.
 ## Downsampling (`voxel_downsample.h`)
 
 `downsample(chunk, factor, counts, threshold)` sums a chunk up in cubes of `factor` voxels a side (2 to 32), for drawing
-real voxels far away (distant levels of detail built from what is really there, not from a heightfield). Each cube holds
-the commonest block it contains that counts (`counts[id]` non-zero; the caller decides, for example only solid visible
-blocks), the lowest id winning a tie, once at least `threshold` of its voxels count. A low threshold keeps thin
+real voxels far away (distant levels of detail built from what is really there, not from a heightfield). `counts[id]` is
+each block's weight (0: it does not count; the caller decides, for example only solid visible blocks). Once at least
+`threshold` of a cube's voxels count, it holds the block of the greatest total weight (the lowest id winning a tie), so a
+heavier weight lets a few voxels of something small but important, such as a light, win their cube. A low threshold keeps thin
 features: with a factor of 2 and a threshold of 2, a column one voxel thick survives; a threshold of `factor * factor`
 (one layer's worth) keeps walls and towers but drops single posts at coarse factors. Uniform chunks take a fast path.
 Pure and deterministic.

@@ -603,6 +603,20 @@ TEST(VoxelDownsample, CubesTakeTheirCommonestCountedBlock)
 	for (const int factor : { 2, 4, 8, 16, 32 }) EXPECT_EQ(downsample(chunk, factor, s_counted, 1), downsample(chunk, factor, s_counted, 1));
 }
 
+TEST(VoxelDownsample, WeightsLetSmallBlocksWin)
+{
+	VoxelChunk chunk{};
+	// A 4x4x4 cube of stone (1) with two voxels of a light (2) in it: plain, stone wins; with the light weighing 40, it does.
+	for (int y{}; y < 4; ++y)
+		for (int z{}; z < 4; ++z)
+			for (int x{}; x < 4; ++x) chunk.set(x, y, z, 1);
+	chunk.set(1, 3, 1, 2);
+	chunk.set(2, 3, 1, 2);
+	EXPECT_EQ(downsample(chunk, 4, s_counted, 8)[0], 1);
+	constexpr std::array<std::uint8_t, 4> weighted{ 0, 1, 40, 0 };
+	EXPECT_EQ(downsample(chunk, 4, weighted, 8)[0], 2);
+}
+
 TEST(VoxelDownsample, UniformChunksAndThinColumns)
 {
 	const VoxelChunk full{ 2 };

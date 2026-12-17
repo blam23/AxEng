@@ -15,8 +15,9 @@ namespace ax::voxel
 	constexpr int coarse_index(int x, int y, int z, int side) noexcept { return (y * side + z) * side + x; }
 
 	// A chunk summed up in cubes of `factor` voxels a side (a power of two from 2 to chunk_size): (chunk_size / factor)^3
-	// blocks in coarse_index order. A cube holds the commonest of its blocks that count (`counts[block]` non-zero; blocks
-	// past the end of `counts` do not count), the lowest id winning a tie, once at least `threshold` of its voxels count;
-	// otherwise it is empty. Pure and deterministic.
+	// blocks in coarse_index order. `counts[block]` is how much each voxel of a block weighs (0, or past the end of
+	// `counts`: it does not count). Once at least `threshold` of a cube's voxels count, the cube holds the block of the
+	// greatest total weight in it (the lowest id winning a tie); otherwise it is empty. Weighting lets a few voxels of
+	// something small but important (a light) win their cube. Pure and deterministic.
 	std::vector<BlockId> downsample(const VoxelChunk& chunk, int factor, std::span<const std::uint8_t> counts, int threshold);
 }
