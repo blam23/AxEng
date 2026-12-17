@@ -36,7 +36,7 @@ struct Frame
 	twilight: vec4f,	// xyz: towards the sun, even below the horizon; w: the sunrise or sunset glow's strength (0 none)
 	shadowTint: vec4f,	// x: 1 when the shadow tint maps are drawn (translucent casters colour the sun's light); yzw: unused
 	indirectOffset: vec4f,	// xyz: camera position relative to the indirect volume's origin; w: 1 when active (0 off)
-	indirectOrigin: vec4i,	// xyz: the indirect volume's least corner in world voxels; w: unused
+	indirectOrigin: vec4i,	// xyz: the indirect volume's least corner in world voxels; w: 1 with radiance cascades
 	cloudWeather: vec4f,	// xy: the cloud weather map's corner relative to the camera (clouds' space); z: 1 / its span; w: 1 when set
 	precipitationCover: vec4f,	// xy: the precipitation cover's corner relative to the camera (world XZ); z: the camera's world Y; w: 1 when set
 	precipitationSnow: vec4f,	// xy: the snow map's corner relative to the camera (world XZ); z: 1 / its span; w: 1 when set
@@ -773,6 +773,17 @@ fn indirect_eval(irradiance: vec3f, dir: vec3f, n: vec3f) -> vec3f
 {
 	let directional = clamp(1.0 + dot(n, dir) * 0.65, 0.25, 1.65);
 	return irradiance * directional;
+}
+
+// How much of the block light baked into a mesh whose voxels the indirect volume gathers from its radiance cascades stand
+// in for, at camera-relative `relative`: 0 outside the volume or without cascades, rising to 1 between 8 and 24 voxels
+// inside its edge (just past where indirect_light has faded in), so the two cross over smoothly.
+fn indirect_glow_weight(relative: vec3f) -> f32
+{
+	if (frame.indirectOffset.w < 0.5 || frame.indirectOrigin.w == 0) { return 0.0; }
+	let local = relative + frame.indirectOffset.xyz;
+	let margin = min(local, vec3f(indirect_size) - local);
+	return clamp((min(min(margin.x, margin.y), margin.z) - 8.0) / 16.0, 0.0, 1.0);
 }
 
 // Samples indirect light for a surface at camera-relative `relative` with geometric normal `geomNormal` and shading

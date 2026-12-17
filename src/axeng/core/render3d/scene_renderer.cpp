@@ -1463,7 +1463,7 @@ namespace ax
 			.twilight = { glm::normalize(env.twilightDirection), std::clamp(env.twilight, 0.0f, 1.0f) },
 			.shadowTint = {},
 			.indirectOffset = { glm::vec3{ camera.position - glm::dvec3{ indirectOrigin } }, indirectActive ? 1.0f : 0.0f },
-			.indirectOrigin = { indirectOrigin, 0 },
+			.indirectOrigin = { indirectOrigin, indirectActive && m_indirect.cascades ? 1 : 0 },
 			.cloudWeather = {},
 			.precipitationCover = {},
 			.precipitationSnow = {},

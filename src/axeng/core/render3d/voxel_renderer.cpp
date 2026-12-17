@@ -594,7 +594,7 @@ namespace ax
 		}
 	}
 
-	VoxelMeshId VoxelRenderer::upload(const voxel::VoxelMesh& mesh)
+	VoxelMeshId VoxelRenderer::upload(const voxel::VoxelMesh& mesh, bool glowFromIndirect)
 	{
 		ZoneScopedN("VoxelRenderer::upload");
 		if (mesh.empty()) return invalid_voxel_mesh;
@@ -647,7 +647,7 @@ namespace ax
 		const std::uint32_t gen{ (m_nextGeneration++ % 4095u) + 1u };
 		const auto id{ static_cast<VoxelMeshId>((gen << 20) | (slot & 0xFFFFFu)) };
 		m_meshes[slot] = Mesh{ .id = id, .offset = offset, .opaque = static_cast<std::uint32_t>(mesh.opaque.size()),
-			.translucent = static_cast<std::uint32_t>(mesh.translucent.size()), .lit = lit, .faceStart = faceStart };
+			.translucent = static_cast<std::uint32_t>(mesh.translucent.size()), .lit = lit, .glowFromIndirect = glowFromIndirect, .faceStart = faceStart };
 		// Which texture layers its translucent faces use (to tell panes, which tint the light, from bodies of water).
 		auto& translucentLayers{ m_meshes[slot].translucentLayers };
 		translucentLayers.clear();
@@ -1138,7 +1138,7 @@ namespace ax
 				dst.quadOffset = static_cast<std::uint32_t>(mesh.offset);
 				dst.opaque = mesh.opaque;
 				dst.translucent = mesh.translucent;
-				dst.flags = (mesh.lit ? 1u : 0u) | (draw.sway ? 0u : 2u) | (draw.moving ? 4u : 0u)
+				dst.flags = (mesh.lit ? 1u : 0u) | (draw.sway ? 0u : 2u) | (draw.moving ? 4u : 0u) | (mesh.glowFromIndirect ? 8u : 0u)
 					| static_cast<std::uint32_t>(draw.textureShift) << 8;
 				std::memcpy(dst.faceStart, mesh.faceStart.data(), sizeof(dst.faceStart));
 				{

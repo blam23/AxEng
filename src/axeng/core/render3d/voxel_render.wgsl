@@ -401,6 +401,13 @@ fn expand(vertex: u32, instance: u32) -> VoxelOut
 		let word = select(packed.y, packed.x, cornerIndex < 2u);
 		light = unpack_light(select(word >> 16u, word & 0xFFFFu, cornerIndex % 2u == 0u));
 	}
+	// Inside the indirect volume its radiance cascades carry this mesh's light from glowing blocks (flag 8: its voxels are
+	// the volume's); the baked block light gives way to them.
+	if ((section.flags & 8u) != 0u)
+	{
+		let inVolume = section.model * vec4f(local, 1.0);
+		light = vec4f(light.rgb * (1.0 - indirect_glow_weight(inVolume.xyz)), light.w);
+	}
 
 	var relative = section.model * vec4f(local, 1.0);
 	var previous = section.previousModel * vec4f(local, 1.0);
