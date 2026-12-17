@@ -9,6 +9,8 @@ struct PrecipOut
 	@location(0) uv: vec2f,
 	@location(1) colour: vec4f,
 	@location(2) @interpolate(flat) isSnow: f32,
+	// Snowflakes: x the flake's radius in pixels, y its shape seed (0..1).
+	@location(3) @interpolate(flat) flake: vec2f,
 };
 
 fn hash_u32(n: u32) -> u32
@@ -151,6 +153,19 @@ fn vs_precip(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instan
 	}
 	let worldVert = rel + right * (corner.x * halfWidth) + up * (corner.y * halfHeight);
 	out.position = frame.viewProjection * vec4f(worldVert, 1.0);
+	var glint = 1.0;
+	if (isSnow > 0.5)
+	{
+		// Each flake spins in the view and tumbles (foreshortened along one of its axes as it turns edge-on), and the
+		// odd one catches the light as it turns.
+		let spin = h0 * 6.2831853 + t * (0.4 + h1 * 0.9) * select(-1.0, 1.0, h2 < 0.5);
+		let tumble = mix(0.45, 1.0, abs(cos(t * (0.6 + h2 * 0.9) + h1 * 6.2831853)));
+		let c = cos(spin);
+		let s = sin(spin);
+		out.uv = vec2f(c * corner.x + s * corner.y, (c * corner.y - s * corner.x) / tumble);
+		out.flake = vec2f(halfWidth / max(pixel, 1e-5), rand01(instance * 11u + 5u));
+		glint = 1.0 + 0.6 * pow(max(cos(spin * 3.0 + h2 * 6.2831853), 0.0), 24.0);
+	}
 
 	// Lit by sky, sun and lightning flash.
 	let skyLight = frame.ambient.rgb * 1.4 + frame.skyHorizon.rgb * 0.35 + frame.sunColour.rgb * 0.18;
@@ -163,8 +178,48 @@ fn vs_precip(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instan
 	// Distant streaks catch more of the sky's light than their size says (rain a little way off reads as a pale curtain
 	// against the grey of the cloud and fog behind it, not as the same grey).
 	let catchLight = select(1.0, 1.8, isDistant && isSnow < 0.5);
-	out.colour = vec4f(baseRgb * (skyLight * catchLight + flash), alpha);
+	out.colour = vec4f(baseRgb * (skyLight * catchLight + flash) * glint, alpha);
 	return out;
+}
+
+// Distance from p to the segment a..b.
+fn segment_distance(p: vec2f, a: vec2f, b: vec2f) -> f32
+{
+	let ab = b - a;
+	let h = clamp(dot(p - a, ab) / dot(ab, ab), 0.0, 1.0);
+	return length(p - a - ab * h);
+}
+
+// Coverage of a six-armed snow crystal in the unit disc: a small hexagonal centre, six tapering arms and two pairs of
+// branches on each, which vary from flake to flake by seed. aa is the edge's softness in the same units (about a pixel).
+fn snow_crystal(uv: vec2f, seed: f32, aa: f32) -> f32
+{
+	let r = length(uv);
+	// Fold into one twelfth of the flake: p runs along an arm (+x) and to one side of it (+y, up to 30 degrees).
+	let sector = 1.0471976;
+	let angle = atan2(uv.y, uv.x);
+	let folded = abs(angle - sector * round(angle / sector));
+	let p = vec2f(cos(folded), sin(folded)) * r;
+
+	let armLength = mix(0.78, 0.97, fract(seed * 7.13));
+	let armWidth = mix(0.05, 0.075, fract(seed * 2.71)) * (1.0 - 0.45 * clamp(p.x / armLength, 0.0, 1.0));
+	var d = segment_distance(p, vec2f(0.0), vec2f(armLength, 0.0)) - armWidth;
+
+	// Branches leave the arm at 60 degrees, outwards; each is shorter than its distance from the centre so it stays in
+	// this twelfth.
+	let outwards = vec2f(0.5, 0.8660254);
+	let inner = mix(0.3, 0.45, fract(seed * 3.77));
+	let innerLength = inner * mix(0.55, 0.95, fract(seed * 5.31));
+	d = min(d, segment_distance(p, vec2f(inner, 0.0), vec2f(inner, 0.0) + outwards * innerLength) - 0.04);
+	let outer = mix(0.58, 0.72, fract(seed * 9.17));
+	let outerLength = innerLength * mix(0.4, 0.7, fract(seed * 4.43));
+	d = min(d, segment_distance(p, vec2f(outer, 0.0), vec2f(outer, 0.0) + outwards * outerLength) - 0.032);
+
+	// A hexagonal centre (its edge's distance along the fold's 30 degree normal).
+	let core = mix(0.1, 0.18, fract(seed * 6.07));
+	d = min(d, dot(p, vec2f(0.8660254, 0.5)) - core);
+
+	return 1.0 - smoothstep(-aa, aa, d);
 }
 
 @fragment
@@ -174,10 +229,16 @@ fn fs_precip(in: PrecipOut) -> @location(0) vec4f
 	var mask: f32;
 	if (in.isSnow > 0.5)
 	{
-		// Soft fluffy snowflake disc.
+		// A six-armed crystal where the flake is large enough on screen to show one, and a small soft dot where it is
+		// only a few pixels across (where arms would shimmer).
 		let r2 = dot(in.uv, in.uv);
 		if (r2 >= 1.0) { discard; }
-		mask = (1.0 - r2) * (1.0 - r2);
+		let pixels = in.flake.x;
+		let detail = smoothstep(3.0, 7.0, pixels);
+		let dot_ = (1.0 - r2) * (1.0 - r2);
+		var crystal = 0.0;
+		if (detail > 0.0) { crystal = snow_crystal(in.uv, in.flake.y, 1.1 / max(pixels, 1.0)); }
+		mask = mix(dot_, min(crystal + dot_ * 0.08, 1.0), detail);
 	}
 	else
 	{
