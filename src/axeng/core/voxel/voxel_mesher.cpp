@@ -3,6 +3,7 @@
 #include <tracy/Tracy.hpp>
 
 #include <algorithm>
+#include <cmath>
 
 namespace
 {
@@ -89,7 +90,7 @@ namespace
 	// A corner's light: the average, channel by channel, of the open voxels touching it in the face's layer (the voxel
 	// in front of the face always counts; the corner voxel only when a side next to it is open, as light cannot squeeze
 	// through two solid edges).
-	ax::voxel::VoxelLight corner_light(const ax::voxel::PaddedLight& light, int front, int side1, int side2, int corner, bool open1,
+	ax::voxel::VoxelLight corner_light(const ax::voxel::VoxelLight* light, int front, int side1, int side2, int corner, bool open1,
 		bool open2, bool openCorner) noexcept
 	{
 		std::array<int, 4> sum{};
@@ -107,6 +108,66 @@ namespace
 		const auto average{ [&](std::size_t channel) { return (sum[channel] * 2 + count) / (count * 2); } };
 		return ax::voxel::voxel_light(average(0), average(1), average(2), average(3));
 	}
+
+	// Light to mesh with: a one-voxel border (PaddedLight), or two (WidePaddedLight, which directional light needs).
+	struct LightView
+	{
+		const ax::voxel::VoxelLight* data{};
+		bool wide{};
+		int index(int x, int y, int z) const noexcept { return wide ? ax::voxel::wide_padded_index(x, y, z) : ax::voxel::padded_index(x, y, z); }
+		// Block light's brightest channel.
+		int bright(int x, int y, int z) const noexcept
+		{
+			const auto value{ data[static_cast<std::size_t>(index(x, y, z))] };
+			return std::max({ value & 15, (value >> 4) & 15, (value >> 8) & 15 });
+		}
+	};
+
+	// How much of its block light a face keeps (of its levels, 0..1), judged at one voxel in the layer it looks into
+	// (along `normal`: axis d, sign). The light's levels rise towards where it comes from, so their slope there, against
+	// the face's normal, says how much the face looks at it: along the normal, from this voxel to the next one out;
+	// across the face (axes u and v), between the voxels to either side. Only the light is read, so every face judges
+	// alike, wherever it is in the chunk: light falls by at most a level a block through open space, so a voxel with
+	// none next to one with 2 or more is solid, and says nothing.
+	float facing_share(const LightView& light, int x, int y, int z, int d, int sign, int u, int v, float away) noexcept
+	{
+		const int here{ light.bright(x, y, z) };
+		if (here == 0) return 1.0f;
+		const auto at{ [&](int axis, int step)
+		{
+			int q[3]{ x, y, z };
+			q[axis] += step;
+			const int value{ light.bright(q[0], q[1], q[2]) };
+			return value == 0 && here >= 2 ? -1 : value;
+		} };
+		const int next{ at(d, sign) };
+		// Solid two out: which way the light runs along the normal is unknown.
+		if (next < 0) return 1.0f;
+		const auto across{ [&](int axis)
+		{
+			const int below{ at(axis, -1) }, above{ at(axis, 1) };
+			if (below >= 0 && above >= 0) return static_cast<float>(above - below) * 0.5f;
+			if (above >= 0) return static_cast<float>(above - here);
+			if (below >= 0) return static_cast<float>(here - below);
+			return 0.0f;
+		} };
+		const auto along{ static_cast<float>(next - here) };
+		const auto total{ std::abs(along) + std::abs(across(u)) + std::abs(across(v)) };
+		// 1 facing the light, 0 facing away, a half side on (or where the light is flat).
+		const auto towards{ total > 0.0f ? 0.5f + 0.5f * along / total : 0.5f };
+		// Brightness is the level squared.
+		return std::sqrt(away + (1.0f - away) * towards);
+	}
+
+	// A light's block light channels scaled (rounded to nearest; sky light kept).
+	ax::voxel::VoxelLight scaled_block(ax::voxel::VoxelLight value, float share) noexcept
+	{
+		const auto scale{ [&](int channel) { return static_cast<int>(static_cast<float>((value >> (channel * 4)) & 15) * share + 0.5f); } };
+		return ax::voxel::voxel_light(scale(0), scale(1), scale(2), value >> 12);
+	}
+
+	void mesh(const ax::voxel::PaddedBlocks& blocks, std::span<const BlockAppearance> appearance, ax::voxel::VoxelMesh& out,
+		LightView lightView, const ax::voxel::DirectionalLight* directional);
 }
 
 namespace ax::voxel
@@ -136,8 +197,28 @@ namespace ax::voxel
 
 	void mesh_chunk(const PaddedBlocks& blocks, std::span<const BlockAppearance> appearance, VoxelMesh& out, const PaddedLight* light)
 	{
+		mesh(blocks, appearance, out, { light ? light->data() : nullptr, false }, nullptr);
+	}
+
+	void mesh_chunk(const PaddedBlocks& blocks, std::span<const BlockAppearance> appearance, VoxelMesh& out,
+		const WidePaddedLight& light, DirectionalLight directional)
+	{
+		mesh(blocks, appearance, out, { light.data(), true }, &directional);
+	}
+}
+
+namespace
+{
+	using ax::voxel::Face;
+	using ax::voxel::face_count;
+	using ax::voxel::VoxelQuad;
+
+	void mesh(const ax::voxel::PaddedBlocks& blocks, std::span<const BlockAppearance> appearance, ax::voxel::VoxelMesh& out,
+		LightView lightView, const ax::voxel::DirectionalLight* directional)
+	{
 		ZoneScopedN("Voxel::mesh_chunk");
 		out.clear();
+		const auto* light{ lightView.data };
 		const Lookup lookup{ blocks, appearance };
 
 		// One slice of faces at a time: a key per cell (0 = no face), merged greedily into rectangles. With light, a
@@ -223,12 +304,29 @@ namespace ax::voxel
 								int q[3]{ n[0], n[1], n[2] };
 								q[u] += du;
 								q[v] += dv;
-								return padded_index(q[0], q[1], q[2]);
+								return lightView.index(q[0], q[1], q[2]);
+							} };
+							// With direction, each corner keeps the average share of the voxels its light is averaged from, so
+							// neighbouring faces meet smoothly.
+							const auto away{ directional ? std::clamp(directional->away, 0.0f, 1.0f) : 1.0f };
+							const auto shareAt{ [&](int du, int dv)
+							{
+								int q[3]{ n[0], n[1], n[2] };
+								q[u] += du;
+								q[v] += dv;
+								return facing_share(lightView, q[0], q[1], q[2], d, sign, u, v, away);
 							} };
 							const auto lightAt{ [&](int du, int dv, bool sideU, bool sideV)
 							{
-								return static_cast<std::uint64_t>(corner_light(*light, at(0, 0), at(du, 0), at(0, dv), at(du, dv), !sideU, !sideV,
-									!solid(du, dv)));
+								const auto value{ corner_light(light, at(0, 0), at(du, 0), at(0, dv), at(du, dv), !sideU, !sideV, !solid(du, dv)) };
+								if (away >= 1.0f) return static_cast<std::uint64_t>(value);
+								float share{ shareAt(0, 0) };
+								int count{ 1 };
+								if (!sideU) { share += shareAt(du, 0); ++count; }
+								if (!sideV) { share += shareAt(0, dv); ++count; }
+								if (!solid(du, dv) && (!sideU || !sideV)) { share += shareAt(du, dv); ++count; }
+								share /= static_cast<float>(count);
+								return static_cast<std::uint64_t>(share < 1.0f ? scaled_block(value, share) : value);
 							} };
 							lights[static_cast<std::size_t>(b * chunk_size + a)] = lightAt(-1, -1, su0, sv0) | lightAt(1, -1, su1, sv0) << 16
 								| lightAt(1, 1, su1, sv1) << 32 | lightAt(-1, 1, su0, sv1) << 48;
@@ -301,7 +399,7 @@ namespace ax::voxel
 					std::uint64_t lightKey{};
 					if (light)
 					{
-						const auto value{ static_cast<std::uint64_t>((*light)[static_cast<std::size_t>(padded_index(x, y, z))]) };
+						const auto value{ static_cast<std::uint64_t>(light[static_cast<std::size_t>(lightView.index(x, y, z))]) };
 						lightKey = value | value << 16 | value << 32 | value << 48;
 					}
 					for (int plane{}; plane < 2; ++plane)

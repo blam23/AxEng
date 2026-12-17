@@ -576,6 +576,52 @@ TEST(VoxelMesher, FacesOnlyMergeWhereTheirLightMatches)
 	EXPECT_EQ(split.opaque.size(), split.opaqueLight.size());
 }
 
+TEST(VoxelMesher, DirectionalLightDimsFacesTurnedAway)
+{
+	VoxelChunk chunk{};
+	chunk.set(10, 10, 10, 1);
+	std::array<const VoxelChunk*, 27> chunks{};
+	chunks[13] = &chunk;
+	auto padded{ std::make_unique<PaddedBlocks>() };
+	gather_padded(chunks, *padded);
+	const auto look{ appearances() };
+	// A red light four blocks along -x from the block, falling a level a block (straight through it, for simplicity).
+	auto wide{ std::make_unique<WidePaddedLight>() };
+	auto narrow{ std::make_unique<PaddedLight>() };
+	for (int y{ -2 }; y < chunk_size + 2; ++y)
+		for (int z{ -2 }; z < chunk_size + 2; ++z)
+			for (int x{ -2 }; x < chunk_size + 2; ++x)
+			{
+				const int level{ std::max(14 - (std::abs(x - 6) + std::abs(y - 10) + std::abs(z - 10)), 0) };
+				const auto value{ voxel_light(level, 0, 0, 15) };
+				(*wide)[static_cast<std::size_t>(wide_padded_index(x, y, z))] = value;
+				if (x >= -1 && y >= -1 && z >= -1 && x <= chunk_size && y <= chunk_size && z <= chunk_size)
+					(*narrow)[static_cast<std::size_t>(padded_index(x, y, z))] = value;
+			}
+	VoxelMesh plain{}, directed{}, undirected{};
+	mesh_chunk(*padded, look, plain, narrow.get());
+	mesh_chunk(*padded, look, directed, *wide, { .away = 0.3f });
+	mesh_chunk(*padded, look, undirected, *wide, { .away = 1.0f });
+	ASSERT_EQ(directed.opaque, plain.opaque);
+	// Keeping all its light, it is the light without direction.
+	EXPECT_EQ(undirected.opaqueLight, plain.opaqueLight);
+	const auto red{ [&](const VoxelMesh& mesh, Face face)
+	{
+		for (std::size_t index{}; index < mesh.opaque.size(); ++index)
+			if (mesh.opaque[index].face() == face) return mesh.opaqueLight[index].corner(0) & 15;
+		return -1;
+	} };
+	// Facing the light: (nearly) all of it. Turned away: well under. Side on (the top): between. (Each corner averages
+	// its share with the voxels beside it, as its light, so neither is exactly sqrt(0.3) or 1.)
+	EXPECT_GE(red(directed, Face::NegX), red(plain, Face::NegX) - 1);
+	EXPECT_LE(red(directed, Face::PosX) * 10, red(plain, Face::PosX) * 8);
+	EXPECT_GT(red(directed, Face::PosX), 0);
+	EXPECT_LT(red(directed, Face::PosY), red(plain, Face::PosY));
+	EXPECT_GT(red(directed, Face::PosY), red(directed, Face::PosX));
+	// Sky light is untouched.
+	for (const auto& quadLight : directed.opaqueLight) EXPECT_EQ(quadLight.corner(0) >> 12, 15);
+}
+
 namespace
 {
 	// Blocks 1 and 2 count, 3 does not.
