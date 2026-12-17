@@ -1044,7 +1044,8 @@ TEST_F(SceneRendererTest, PrecipitationAndLightningRender)
 	EXPECT_GT(total_luma(rain), total_luma(dry) + 500) << "rain streaks should render";
 
 	// Under cover (a roof over every column round the camera) nothing falls.
-	m_scene.set_precipitation_cover({ .origin = { -64, -64 },
+	constexpr int half{ static_cast<int>(ax::PrecipitationCover::texels / 2) };
+	m_scene.set_precipitation_cover({ .origin = { -half, -half },
 		.tops = std::vector<float>(std::size_t{ ax::PrecipitationCover::texels } * ax::PrecipitationCover::texels, 1.0e6f) });
 	const auto covered{ render(1.0) };
 	EXPECT_LT(std::abs(total_luma(covered) - total_luma(dry)), 100) << "no rain should fall under cover";
@@ -1053,6 +1054,34 @@ TEST_F(SceneRendererTest, PrecipitationAndLightningRender)
 	env.precipitationSnow = 1.0f;
 	const auto snow{ render(1.0) };
 	EXPECT_GT(total_luma(snow), total_luma(dry) + 500) << "snowflakes should render";
+
+	// A snow map decides rain or snow from place to place instead of the environment's mix.
+	env.precipitationSnow = 0.0f;
+	constexpr std::size_t snowTexels{ std::size_t{ ax::PrecipitationSnowMap::texels } * ax::PrecipitationSnowMap::texels };
+	m_scene.set_precipitation_snow({ .origin = glm::dvec2{ -1024.0 }, .cell = 16.0, .snow = std::vector<float>(snowTexels, 1.0f) });
+	ASSERT_TRUE(m_scene.has_precipitation_snow());
+	EXPECT_LT(std::abs(total_luma(render(1.0)) - total_luma(snow)), 100) << "snow where the map says, though the environment says rain";
+	m_scene.set_precipitation_snow({});
+	EXPECT_FALSE(m_scene.has_precipitation_snow());
+	EXPECT_LT(std::abs(total_luma(render(1.0)) - total_luma(rain)), 100) << "an empty map hands it back to the environment";
+
+	// A cloud weather map decides how heavy it is from place to place: none falls where the map has none, though the
+	// environment's (the heaviest near the camera) says it does.
+	env.clouds = false;
+	const auto weather_map{ [](float precipitation)
+	{
+		ax::CloudWeatherMap map{};
+		map.origin = glm::dvec2{ -map.cell * ax::CloudWeatherMap::texels / 2.0 };
+		map.weather.assign(std::size_t{ ax::CloudWeatherMap::texels } * ax::CloudWeatherMap::texels, { 1.0f, 1.0f, 0.5f, precipitation });
+		return map;
+	} };
+	m_scene.set_cloud_weather(weather_map(0.0f));
+	const auto noneHere{ render(1.0) };
+	m_scene.set_cloud_weather(weather_map(1.0f));
+	const auto rainHere{ render(1.0) };
+	EXPECT_GT(total_luma(rainHere), total_luma(noneHere) + 500) << "rain falls only where the map has it";
+	m_scene.set_cloud_weather({});
+	env.clouds = true;
 
 	// A lightning bolt directly in front of the camera produces bright pixels.
 	env.precipitation = 0.0f;

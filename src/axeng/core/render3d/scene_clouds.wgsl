@@ -117,8 +117,9 @@ fn rain_veils(rayDir: vec3f, sceneDist: f32, baseY: f32, maxDist: f32, dither: f
 	{
 		tEnd = min(tEnd, baseY / rayDir.y);
 	}
-	// The camera's own precipitation is drawn as streaks nearby; the veils take over beyond it.
-	let near = 90.0;
+	// The precipitation round the camera is drawn as streaks and flakes nearby; the veils join in from a little way off
+	// (so rain ahead looks like a curtain of rain, not only the streaks in it) and take over beyond them.
+	let near = 40.0;
 	tStart = max(tStart, near * 0.5);
 	if (tEnd <= tStart) { return vec4f(0.0); }
 

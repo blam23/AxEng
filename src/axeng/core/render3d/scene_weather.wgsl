@@ -28,8 +28,6 @@ fn rand01(seed: u32) -> f32
 fn vs_precip(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> PrecipOut
 {
 	var out: PrecipOut;
-	let intensity = frame.weather.x;
-	let snowMix = frame.weather.y;
 	let innerRadius = frame.weather.z;
 	let lightning = frame.weather.w;
 
@@ -41,30 +39,36 @@ fn vs_precip(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instan
 	let corner = quadPos[vertex % 6u];
 	out.uv = corner;
 
-	// Split instances between a dense near volume (32^3), a wider far volume (64^3) and a distant one (128^3) whose
-	// larger streaks and flakes thicken the weather into the distance. Every size divides 1024 (and so the 65536 wrap)
-	// evenly so wrapping with frame.wrapped.xyz is completely seamless.
-	let tier = instance & 7u;
-	let isDistant = tier == 0u;
-	let isFar = tier <= 3u;
-	let boxSize = select(select(32.0, 64.0, isFar), 128.0, isDistant);
-	let tierScale = select(select(1.0, 1.35, isFar), 2.2, isDistant);
+	// Split instances between a dense near volume (32^3, six in sixteen of them), a wider far volume (64^3, five) and a
+	// distant one (256^3, out to about 120 blocks, five) whose larger streaks and flakes thicken the weather into the
+	// distance, and show rain or snow a little way off before the camera is in it. Every size divides 1024 (and so the
+	// 65536 wrap) evenly so wrapping with frame.wrapped.xyz is completely seamless.
+	let tier = instance & 15u;
+	let isDistant = tier <= 4u;
+	let isFar = tier <= 9u;
+	let boxSize = select(select(32.0, 64.0, isFar), 256.0, isDistant);
+	let tierScale = select(select(1.0, 1.35, isFar), 3.0, isDistant);
 
 	let h0 = rand01(instance * 3u + 11u);
 	let h1 = rand01(instance * 3u + 29u);
 	let h2 = rand01(instance * 3u + 47u);
 	let hType = rand01(instance * 5u + 71u);
-	let isSnow = select(0.0, 1.0, hType < snowMix);
-	out.isSnow = isSnow;
+	let hKeep = rand01(instance * 7u + 83u);
 
 	let t = frame.time.x;
 	let wind = frame.wind.xy;
 
+	// Where a particle is, from rain to snow: each flake or drop is one or the other by the weather where it would be
+	// with the slower snow's drift (so it does not change as it falls), and then falls as that.
+	let snowDrift = vec3f(wind.x * 2.0 * t, -3.2 * t, wind.y * 2.0 * t);
+	let seedPos = vec3f(h0, h1, h2) * boxSize;
+	let snowRel = (fract((seedPos + snowDrift - frame.wrapped.xyz) / boxSize) - 0.5) * boxSize;
+	let isSnow = select(0.0, 1.0, hType < precipitation_at(snowRel.xz).y);
+	out.isSnow = isSnow;
+
 	// Fall speed and wind drift (chosen so 3600s wraps cleanly on every box; fixed, as a speed that changed with the
-	// weather would move every drop by its change times the time). Storms (the heaviest precipitation) draw the rain
-	// longer and thicker.
-	let heavy = smoothstep(0.75, 1.0, intensity);
-	let fallSpeed = select(24.0, 3.2, isSnow > 0.5);
+	// weather would move every drop by its change times the time).
+	let fallSpeed = select(25.6, 3.2, isSnow > 0.5);
 	let windScale = select(3.5, 2.0, isSnow > 0.5);
 	var drift = vec3f(wind.x * windScale * t, -fallSpeed * t, wind.y * windScale * t);
 	if (isSnow > 0.5)
@@ -75,10 +79,15 @@ fn vs_precip(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instan
 		drift.z += cos(phase * 0.83 + h2 * 6.2831853) * 0.85;
 	}
 
-	let seedPos = vec3f(h0, h1, h2) * boxSize;
 	// World-anchored position wrapped into [-boxSize/2, +boxSize/2] around the camera.
 	let rel = (fract((seedPos + drift - frame.wrapped.xyz) / boxSize) - 0.5) * boxSize;
 	let dist = length(rel);
+	// How heavy it is where the particle is: as many are drawn as the heaviest round the camera needs, and where it is
+	// lighter (or none falls, at the edge of a front) the share of them that the weather there would have are kept. So
+	// rain or snow a little way off shows ahead of walking into it. Storms (the heaviest) draw the rain longer and thicker.
+	let intensity = precipitation_at(rel.xz).x;
+	let heavy = smoothstep(0.75, 1.0, intensity);
+	let kept = select(0.0, 1.0, hKeep * max(frame.weather.x, 1e-3) < intensity);
 
 	// Fade near camera (and when sheltered under cover via innerRadius) and near the outer box edge.
 	let nearStart = select(innerRadius, max(innerRadius, 14.0), isDistant);
@@ -88,7 +97,7 @@ fn vs_precip(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instan
 	let cloudFade = 1.0 - smoothstep(frame.cloudParams.z - 8.0, frame.cloudParams.z + 8.0, rel.y);
 	// Nothing falls under a roof (or a glass one, which the sky's light passes).
 	let open = precipitation_open(rel).x;
-	var fade = nearFade * farFade * cloudFade * open * min(intensity * 1.4, 1.0);
+	var fade = nearFade * farFade * cloudFade * open * kept * min(intensity * 1.4, 1.0);
 	// Only under cloud: none falls from a clear gap in the deck.
 	if (fade > 0.005) { fade *= cloud_overhead(rel.xz); }
 
@@ -127,6 +136,19 @@ fn vs_precip(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instan
 		halfHeight = mix(0.42, 0.75, h2) * tierScale * (1.0 + heavy * 0.5);
 	}
 
+	// At least most of a pixel across, so distant streaks and flakes still show (fainter, for the same light): the
+	// projection's vertical scale is the length of its y row (the view's rotation keeps lengths).
+	let vp = frame.viewProjection;
+	let yScale = length(vec3f(vp[0][1], vp[1][1], vp[2][1]));
+	let pixel = 2.0 * dist / max(yScale * frame.screen.y, 1e-4);
+	let thinnest = pixel * 0.7;
+	var thinned = 1.0;
+	if (halfWidth < thinnest)
+	{
+		thinned = halfWidth / thinnest;
+		halfHeight *= select(1.0, thinnest / halfWidth, isSnow > 0.5);
+		halfWidth = thinnest;
+	}
 	let worldVert = rel + right * (corner.x * halfWidth) + up * (corner.y * halfHeight);
 	out.position = frame.viewProjection * vec4f(worldVert, 1.0);
 
@@ -134,8 +156,14 @@ fn vs_precip(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instan
 	let skyLight = frame.ambient.rgb * 1.4 + frame.skyHorizon.rgb * 0.35 + frame.sunColour.rgb * 0.18;
 	let flash = vec3f(0.65, 0.78, 1.0) * lightning * 1.8;
 	let baseRgb = select(vec3f(0.75, 0.82, 0.92), vec3f(0.95, 0.97, 1.0), isSnow > 0.5);
-	let alpha = select(0.45 + heavy * 0.15, 0.85, isSnow > 0.5) * fade * select(select(1.0, 0.8, isFar), 0.6, isDistant);
-	out.colour = vec4f(baseRgb * (skyLight + flash), alpha);
+	// (Widened streaks keep a little more than their share of light: a curtain of fine streaks reads brighter than the sum
+	// of its pixels.)
+	let alpha = select(0.45 + heavy * 0.15, 0.85, isSnow > 0.5) * fade * select(select(1.0, 0.8, isFar), 0.9, isDistant)
+		* select(sqrt(thinned), thinned, isSnow > 0.5);
+	// Distant streaks catch more of the sky's light than their size says (rain a little way off reads as a pale curtain
+	// against the grey of the cloud and fog behind it, not as the same grey).
+	let catchLight = select(1.0, 1.8, isDistant && isSnow < 0.5);
+	out.colour = vec4f(baseRgb * (skyLight * catchLight + flash), alpha);
 	return out;
 }
 
@@ -183,10 +211,7 @@ fn vs_rain_splash(@builtin(vertex_index) vertex: u32, @builtin(instance_index) i
 	out.kind = 0.0;
 	out.age = 0.0;
 
-	let intensity = frame.weather.x;
-	let snowMix = frame.weather.y;
-	let rain = intensity * (1.0 - snowMix);
-	if (rain <= 0.005 || frame.precipitationCover.w < 0.5) { return out; }
+	if (frame.weather.x <= 0.005 || frame.precipitationCover.w < 0.5) { return out; }
 
 	const quadPos = array<vec2f, 6>(
 		vec2f(-1.0, -1.0), vec2f(1.0, -1.0), vec2f(1.0, 1.0),
@@ -211,6 +236,11 @@ fn vs_rain_splash(@builtin(vertex_index) vertex: u32, @builtin(instance_index) i
 	let cycleSeed = instance * 17u + cycle * 911u;
 	let seedXZ = vec2f(rand01(cycleSeed + 1u), rand01(cycleSeed + 2u)) * boxSize;
 	let relXZ = (fract((seedXZ - frame.wrapped.xz) / boxSize) - 0.5) * boxSize;
+	// Only where it rains (not snows) there; as many are kept of those drawn as the rain there would have.
+	let weather = precipitation_at(relXZ);
+	let rain = weather.x * (1.0 - weather.y);
+	let drawn = frame.weather.x * select(1.0 - frame.weather.y, 1.0, frame.precipitationSnow.w > 0.5);
+	if (rand01(cycleSeed + 5u) * drawn >= rain) { return out; }
 
 	// Snap splash onto the highest rain-exposed surface in this column.
 	let texel = vec2i(floor(relXZ - frame.precipitationCover.xy));

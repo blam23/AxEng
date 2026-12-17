@@ -39,6 +39,7 @@ struct Frame
 	indirectOrigin: vec4i,	// xyz: the indirect volume's least corner in world voxels; w: unused
 	cloudWeather: vec4f,	// xy: the cloud weather map's corner relative to the camera (clouds' space); z: 1 / its span; w: 1 when set
 	precipitationCover: vec4f,	// xy: the precipitation cover's corner relative to the camera (world XZ); z: the camera's world Y; w: 1 when set
+	precipitationSnow: vec4f,	// xy: the snow map's corner relative to the camera (world XZ); z: 1 / its span; w: 1 when set
 };
 
 struct PointLight
@@ -68,6 +69,8 @@ struct PointLight
 @group(0) @binding(12) var cloudWeatherSampler: sampler;
 // What stops precipitation round the camera (PrecipitationCover): the world Y of the top of the highest cover per column.
 @group(0) @binding(13) var precipitationCoverMap: texture_2d<f32>;
+// How much of the precipitation is snow from place to place (PrecipitationSnowMap), in world XZ.
+@group(0) @binding(14) var precipitationSnowMap: texture_2d<f32>;
 
 const pi = 3.14159265;
 
@@ -212,6 +215,28 @@ fn precipitation_open(relative: vec3f) -> vec2f
 	return vec2f(select(0.0, 1.0, relative.y + frame.precipitationCover.z >= top - 0.02), 1.0);
 }
 
+// Whether any precipitation may fall anywhere in view (so surfaces need to look for it): round the camera, or anywhere
+// the cloud weather map says (not from inside a body of liquid).
+fn precipitation_anywhere() -> bool
+{
+	return frame.weather.x > 0.001 || (frame.cloudWeather.w > 0.5 && frame.wrapped.w < 0.5);
+}
+
+// The precipitation at a camera-relative XZ: x how heavy (0 none .. 1 heavy), y how much of it is snow (0 rain .. 1
+// snow). From the cloud weather and snow maps where they are set, otherwise the environment's everywhere.
+fn precipitation_at(relativeXZ: vec2f) -> vec2f
+{
+	var amount = frame.weather.x;
+	if (frame.cloudWeather.w > 0.5) { amount = select(cloud_weather(relativeXZ).w, 0.0, frame.wrapped.w > 0.5); }
+	var snow = frame.weather.y;
+	if (frame.precipitationSnow.w > 0.5)
+	{
+		let uv = (relativeXZ - frame.precipitationSnow.xy) * frame.precipitationSnow.z;
+		snow = textureSampleLevel(precipitationSnowMap, cloudWeatherSampler, uv, 0.0).r;
+	}
+	return vec2f(clamp(amount, 0.0, 1.0), clamp(snow, 0.0, 1.0));
+}
+
 // How far up the deck the clouds reach for this weather (1 the whole deck): with a weather map the deck spans every
 // kind of cloud, and fair-weather clouds keep to its lower part while overcast and storm clouds tower through it.
 fn cloud_top_scale(weather: vec4f) -> f32
@@ -237,12 +262,14 @@ fn cloud_base_density(cloudXZ: vec2f, coverage: f32) -> f32
 }
 
 // How much cloud is overhead at a camera-relative XZ (0 a clear gap .. 1 solid cloud), from the deck's footprint, so
-// rain and snow fall only from cloud. 1 everywhere with the clouds off.
+// rain and snow fall only from cloud. 1 everywhere with the clouds off. With a cloud weather map, its precipitation
+// already says where it falls, and gaps in the deck only thin it (rain drifts in under them).
 fn cloud_overhead(relativeXZ: vec2f) -> f32
 {
 	if (frame.cloudParams.x <= 0.0) { return 1.0; }
 	let weather = cloud_weather(relativeXZ);
-	return smoothstep(0.03, 0.25, cloud_base_density(relativeXZ + frame.cloudStyle.zw, weather.x));
+	let under = smoothstep(0.03, 0.25, cloud_base_density(relativeXZ + frame.cloudStyle.zw, weather.x));
+	return select(under, mix(0.6, 1.0, under), frame.cloudWeather.w > 0.5);
 }
 
 // Fast C0-continuous 2x2x2 tileable 3D Worley billow noise (1 at puff centres, 0 at ridges), periodic in `periodXZ` (power of two).
