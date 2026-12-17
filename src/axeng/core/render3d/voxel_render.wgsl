@@ -37,7 +37,15 @@ struct VoxelOut
 	@location(7) previous: vec4f,
 	@location(8) @interpolate(flat) faceId: u32,	// the quad's face and section, for the texture's u and v directions (tangent_basis)
 	@location(9) @interpolate(flat) section: u32,
+	@location(10) sway: vec3f,	// how far the wind has moved the surface here (in relative), so patterns can stay on it
 };
+
+// Where this point of the surface is in the world before the wind moved it: patterns placed by world position (snow,
+// for one) stay on a swaying surface's texels instead of sliding over them.
+fn anchored_world(in: VoxelOut) -> vec3f
+{
+	return in.relative - in.sway + frame.wrapped.xyz;
+}
 
 // Corner (u, v) for each of the four corners, in counter-clockwise order seen from the face's normal.
 const corners = array<vec2f, 4>(vec2f(0.0, 0.0), vec2f(1.0, 0.0), vec2f(1.0, 1.0), vec2f(0.0, 1.0));
@@ -396,6 +404,7 @@ fn expand(vertex: u32, instance: u32) -> VoxelOut
 
 	var relative = section.model * vec4f(local, 1.0);
 	var previous = section.previousModel * vec4f(local, 1.0);
+	var sway = vec3f(0.0);
 	if (swayClass != 0u && frame.wind.w > 0.5 && (section.flags & 2u) == 0u)
 	{
 		// Blown by the wind, fading out with distance; last frame's offset is taken at last frame's time, for motion vectors.
@@ -404,12 +413,14 @@ fn expand(vertex: u32, instance: u32) -> VoxelOut
 		{
 			let world = relative.xyz + frame.wrapped.xyz;
 			let height = clamp(local.y - base.y, 0.0, 1.0);
-			relative = vec4f(relative.xyz + sway_offset(world, frame.time.x, height, swayClass) * fade, relative.w);
+			sway = sway_offset(world, frame.time.x, height, swayClass) * fade;
+			relative = vec4f(relative.xyz + sway, relative.w);
 			previous = vec4f(previous.xyz + sway_offset(world, frame.time.x - frame.time.y, height, swayClass) * fade, previous.w);
 		}
 	}
 	var out: VoxelOut;
 	out.relative = relative.xyz;
+	out.sway = sway;
 	out.normal = normalize((section.model * vec4f(normal, 0.0)).xyz);
 	out.faceId = face;
 	out.section = instance;
@@ -1009,7 +1020,7 @@ fn wave_swell(p: vec2f, dx: vec2f, dy: vec2f, t: f32, scale: f32) -> vec3f
 // World coordinates across a surface facing `n`: x and z on floors and ceilings, round the sides on walls.
 fn surface_plane(in: VoxelOut, n: vec3f) -> vec2f
 {
-	let world = in.relative + frame.wrapped.xyz;
+	let world = anchored_world(in);
 	return select(vec2f(world.x + world.z, -world.y), world.xz, abs(n.y) >= 0.5);
 }
 
@@ -1048,7 +1059,7 @@ fn surface_opaque(in: VoxelOut, n: vec3f, dist: f32, grad: vec4f, planeGrad: vec
 	}
 	else if (precipitation_anywhere())
 	{
-		tilt *= 1.0 - weather_on_ground(&out, in, n, p, dist, true);
+		weather_on_ground(&out, in, n, p, dist, true);
 	}
 	out.tilt = tilt;
 	out.normal = n;
@@ -1071,13 +1082,12 @@ fn weather_reach(in: VoxelOut, n: vec3f) -> f32
 // Rain and snow on open ground, by the weather where the surface is (precipitation_at): in rain a surface darkens and
 // turns glossy as it gets wet (tops most), and up close drops splash on its top; in snow its top turns crisp white a
 // sixteenth of a block (one texel of a block's texture) at a time, patchily in light snow, and up close the snow hangs a
-// texel or few over the top edges of its sides. Returns how much of the surface the snow covers (it hides the surface's
-// relief).
-fn weather_on_ground(s: ptr<function, Surface>, in: VoxelOut, n: vec3f, p: vec2f, dist: f32, detail: bool) -> f32
+// texel or few over the top edges of its sides.
+fn weather_on_ground(s: ptr<function, Surface>, in: VoxelOut, n: vec3f, p: vec2f, dist: f32, detail: bool)
 {
 	let weather = precipitation_at(in.relative.xz);
-	if (weather.x <= 0.001) { return 0.0; }
-	let world = in.relative + frame.wrapped.xyz;
+	if (weather.x <= 0.001) { return; }
+	let world = anchored_world(in);
 	// The lip of snow over a side's top edge, where the block's top is open to the sky.
 	var lip = 0.0;
 	if (detail && abs(n.y) < 0.5 && weather.y > 0.001 && dist < 48.0)
@@ -1094,7 +1104,7 @@ fn weather_on_ground(s: ptr<function, Surface>, in: VoxelOut, n: vec3f, p: vec2f
 		}
 	}
 	let reach = weather_reach(in, n) * weather.x;
-	if (reach <= 0.001 && lip <= 0.0) { return 0.0; }
+	if (reach <= 0.001 && lip <= 0.0) { return; }
 	let up = smoothstep(0.5, 0.9, n.y);
 	let rain = reach * (1.0 - weather.y);
 	let snow = reach * weather.y;
@@ -1131,7 +1141,6 @@ fn weather_on_ground(s: ptr<function, Surface>, in: VoxelOut, n: vec3f, p: vec2f
 	}
 	(*s).albedo = vec4f(albedo, (*s).albedo.a);
 	(*s).roughness = roughness;
-	return cover;
 }
 
 // How much of a surface facing `n` this much falling snow (how heavy, times how much reaches it) covers: tops only. Each
@@ -1145,15 +1154,6 @@ fn snow_cover(snow: f32, n: vec3f, p: vec2f, dist: f32, detail: bool) -> f32
 	let hard = select(0.0, 1.0, h < snow * 1.35);
 	let soft = clamp(snow * 1.35, 0.0, 1.0);
 	return mix(hard, soft, select(1.0, smoothstep(40.0, 90.0, dist), detail)) * up;
-}
-
-// Whether snow lies on this texel of a top face, filling its relief (so the relief is neither carved nor marched there).
-fn snow_fills_relief(in: VoxelOut, dist: f32) -> bool
-{
-	if (in.normal.y < 0.5 || !precipitation_anywhere()) { return false; }
-	let weather = precipitation_at(in.relative.xz);
-	let snow = weather_reach(in, in.normal) * weather.x * weather.y;
-	return snow_cover(snow, in.normal, surface_plane(in, in.normal), dist, true) >= 0.5;
 }
 
 // A stable random value in 0..1 for a lattice cell (PCG-style integer hash).
@@ -1218,7 +1218,7 @@ fn surface_scaled(in: VoxelOut, n: vec3f, cellScale: f32) -> Surface
 	}
 	else if (precipitation_anywhere())
 	{
-		_ = weather_on_ground(&out, in, n, p, 1e9, false);
+		weather_on_ground(&out, in, n, p, 1e9, false);
 	}
 	out.tilt = tilt;
 	out.normal = n;
@@ -1615,7 +1615,7 @@ fn fs_voxel_relief_depth(in: VoxelOut) -> SceneSurface
 	let dist = length(in.relative);
 	let material = materials[in.layer];
 	if (material_has_relief(material) && dist < relief_far(material) && frame.indirectOffset.w > 0.5
-		&& relief_section(in.section) && !snow_fills_relief(in, dist))
+		&& relief_section(in.section))
 	{
 		if (!relief_hit(in, material)) { discard; }
 	}
@@ -1637,7 +1637,7 @@ fn fs_voxel_opaque(in: VoxelOut) -> SceneSurface
 	let material = materials[in.layer];
 	let hasRelief = material_has_relief(material) && frame.indirectOffset.w > 0.5
 		&& relief_section(in.section);
-	if (!hasRelief || dist >= 125.0 || snow_fills_relief(in, dist))
+	if (!hasRelief || dist >= 125.0)
 	{
 		return shade_voxel_opaque(in, in.normal, surface_opaque(in, in.normal, dist, grad, planeGrad), dist, viewDir);
 	}
