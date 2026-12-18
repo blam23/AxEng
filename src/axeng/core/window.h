@@ -116,6 +116,10 @@ namespace ax
 		// Zero retains the legacy variable-update loop. Normally configured before run_loop(); an update callback can
 		// change the rate of a running loop, which restarts the loop's timing.
 		void set_fixed_update_rate(double rate);
+		// With fixed updates enabled, true renders every loop iteration (paced by VSync) instead of waiting for the
+		// next fixed update, allowing smooth rendering at native display refresh rates.
+		void set_uncapped_render(bool enabled) noexcept { m_uncappedRender = enabled; }
+		bool uncapped_render() const noexcept { return m_uncappedRender; }
 		const WindowLoopStatistics& loop_statistics() const noexcept { return m_loopStatistics; }
 		// Called on the window thread: `acquire` before the loop runs fixed updates (and the input events handled
 		// between catch-up updates) or deferred functions, and `release` after them. The lock is free while the
@@ -407,6 +411,7 @@ namespace ax
 		void render_gui(wgpu::RenderPassEncoder& pass, double delta);
 		bool run_wgpu_render_pass(double delta, std::future<wgpu::SurfaceTexture> surfaceFuture);
 		double m_fixedUpdateRate{};
+		bool m_uncappedRender{};
 		std::function<void()> m_acquireApplication{};
 		std::function<void(bool)> m_releaseApplication{};
 		std::atomic<bool> m_suspended{};

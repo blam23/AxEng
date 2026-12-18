@@ -2620,7 +2620,10 @@ void ax::Window::run_loop()
 		m_loopStatistics.activeSeconds += elapsed;
 		const auto steps{ m_fixedUpdateRate > 0.0 ? scheduler.advance(elapsed) : 1u };
 		m_loopStatistics.discardedSeconds = scheduler.discarded_seconds();
-		if (steps > 0) application.acquire();
+		const bool uncapped{ m_uncappedRender && m_fixedUpdateRate > 0.0 };
+		const bool activeWindow{ !glfwWindowShouldClose(m_window)
+			&& !(m_fixedUpdateRate > 0.0 && window_is_iconified(m_window)) };
+		if (steps > 0 || (uncapped && activeWindow)) application.acquire();
 		for (std::uint32_t step{}; step < steps; ++step)
 		{
 			if (step != 0) glfwPollEvents();
@@ -2634,8 +2637,13 @@ void ax::Window::run_loop()
 			if (step > 0) ++m_loopStatistics.catchUpTicks;
 			m_loopStatistics.updateMilliseconds = std::chrono::duration<double, std::milli>(Clock::now() - updateStarted).count();
 		}
-		const bool rendering{ scheduler.render_due() && !glfwWindowShouldClose(m_window)
+		const bool rendering{ (scheduler.render_due() || uncapped) && !glfwWindowShouldClose(m_window)
 			&& !(m_fixedUpdateRate > 0.0 && window_is_iconified(m_window)) };
+		if (rendering && steps == 0)
+		{
+			ZoneScopedN("Window::frame-prepare");
+			m_prepareFrameEventHandler.fire({ .delta = std::chrono::duration<double>(now - previousRender).count() });
+		}
 		application.release(rendering);
 		if (rendering)
 		{
@@ -2690,7 +2698,7 @@ void ax::Window::run_loop()
 				func();
 			application.release();
 		}
-		if (m_fixedUpdateRate > 0.0)
+		if (m_fixedUpdateRate > 0.0 && !uncapped)
 		{
 			const auto workSeconds{ std::chrono::duration<double>(Clock::now() - now).count() };
 			const auto wait{ scheduler.wait_seconds() - workSeconds };
@@ -2878,7 +2886,9 @@ bool ax::Window::run_wgpu_render_pass(double delta, std::future<wgpu::SurfaceTex
 		m_frameTimer.begin_frame();
 		{
 			ZoneScopedN("Window::particle-compute-encode");
-			m_particleSystem.encode_compute(m_device, m_queue, encoder, m_particleDeltaPending,
+			const auto particleDelta{ m_uncappedRender && m_fixedUpdateRate > 0.0
+				? std::clamp(delta, 0.0, 0.1) : m_particleDeltaPending };
+			m_particleSystem.encode_compute(m_device, m_queue, encoder, particleDelta,
 				{ cameraPosition.x - halfWidth, cameraPosition.y - halfHeight,
 					cameraPosition.x + halfWidth, cameraPosition.y + halfHeight },
 				{ static_cast<float>(m_width), static_cast<float>(m_height) }, zoom,
