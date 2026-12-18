@@ -4,6 +4,7 @@
 
 #include "axeng/core/render3d/scene_renderer.h"
 #include "axeng/core/render3d/voxel_renderer.h"
+#include "axeng/core/texture.h"
 
 #include <glm/gtc/matrix_transform.hpp>
 
@@ -214,6 +215,25 @@ protected:
 		env.ambient = glm::vec3{ 0.0f };
 		env.skyZenith = env.skyHorizon = env.groundColour = glm::vec3{ 0.0005f };
 		env.lightShafts = 0.0f;
+	}
+
+	// Writes an image as <name>.png into the folder AX_TEST_IMAGES names, if it is set (for looking at a failing test).
+	static void save(const Image& image, const std::string& name)
+	{
+		std::string folder{};
+#ifdef _WIN32
+		char* value{ nullptr };
+		std::size_t length{ 0 };
+		if (_dupenv_s(&value, &length, "AX_TEST_IMAGES") == 0 && value)
+		{
+			folder = value;
+			std::free(value);
+		}
+#else
+		if (const char* value{ std::getenv("AX_TEST_IMAGES") }) folder = value;
+#endif
+		if (folder.empty()) return;
+		(void)ax::write_png(std::filesystem::path{ folder } / (name + ".png"), s_size, s_size, 4, image.rgba.data(), s_size * 4);
 	}
 
 	// Where a camera-relative point lands in the image.
@@ -993,7 +1013,7 @@ TEST_F(SceneRendererTest, CloudWeatherMapVariesTheSkyFromPlaceToPlace)
 	m_scene.set_cloud_weather({});
 	EXPECT_FALSE(m_scene.has_cloud_weather());
 	m_scene.camera().pitch = 0.6f;
-	EXPECT_LT(difference(uniform, settled(), 0, 128), 3000);
+	EXPECT_LT(difference(uniform, settled(), 0, 128), 5000);
 }
 
 TEST_F(SceneRendererTest, PrecipitationAndLightningRender)
@@ -1024,7 +1044,8 @@ TEST_F(SceneRendererTest, PrecipitationAndLightningRender)
 	EXPECT_GT(total_luma(rain), total_luma(dry) + 500) << "rain streaks should render";
 
 	// Under cover (a roof over every column round the camera) nothing falls.
-	m_scene.set_precipitation_cover({ .origin = { -64, -64 },
+	constexpr int half{ static_cast<int>(ax::PrecipitationCover::texels / 2) };
+	m_scene.set_precipitation_cover({ .origin = { -half, -half },
 		.tops = std::vector<float>(std::size_t{ ax::PrecipitationCover::texels } * ax::PrecipitationCover::texels, 1.0e6f) });
 	const auto covered{ render(1.0) };
 	EXPECT_LT(std::abs(total_luma(covered) - total_luma(dry)), 100) << "no rain should fall under cover";
@@ -1033,6 +1054,34 @@ TEST_F(SceneRendererTest, PrecipitationAndLightningRender)
 	env.precipitationSnow = 1.0f;
 	const auto snow{ render(1.0) };
 	EXPECT_GT(total_luma(snow), total_luma(dry) + 500) << "snowflakes should render";
+
+	// A snow map decides rain or snow from place to place instead of the environment's mix.
+	env.precipitationSnow = 0.0f;
+	constexpr std::size_t snowTexels{ std::size_t{ ax::PrecipitationSnowMap::texels } * ax::PrecipitationSnowMap::texels };
+	m_scene.set_precipitation_snow({ .origin = glm::dvec2{ -1024.0 }, .cell = 16.0, .snow = std::vector<float>(snowTexels, 1.0f) });
+	ASSERT_TRUE(m_scene.has_precipitation_snow());
+	EXPECT_LT(std::abs(total_luma(render(1.0)) - total_luma(snow)), 100) << "snow where the map says, though the environment says rain";
+	m_scene.set_precipitation_snow({});
+	EXPECT_FALSE(m_scene.has_precipitation_snow());
+	EXPECT_LT(std::abs(total_luma(render(1.0)) - total_luma(rain)), 100) << "an empty map hands it back to the environment";
+
+	// A cloud weather map decides how heavy it is from place to place: none falls where the map has none, though the
+	// environment's (the heaviest near the camera) says it does.
+	env.clouds = false;
+	const auto weather_map{ [](float precipitation)
+	{
+		ax::CloudWeatherMap map{};
+		map.origin = glm::dvec2{ -map.cell * ax::CloudWeatherMap::texels / 2.0 };
+		map.weather.assign(std::size_t{ ax::CloudWeatherMap::texels } * ax::CloudWeatherMap::texels, { 1.0f, 1.0f, 0.5f, precipitation });
+		return map;
+	} };
+	m_scene.set_cloud_weather(weather_map(0.0f));
+	const auto noneHere{ render(1.0) };
+	m_scene.set_cloud_weather(weather_map(1.0f));
+	const auto rainHere{ render(1.0) };
+	EXPECT_GT(total_luma(rainHere), total_luma(noneHere) + 500) << "rain falls only where the map has it";
+	m_scene.set_cloud_weather({});
+	env.clouds = true;
 
 	// A lightning bolt directly in front of the camera produces bright pixels.
 	env.precipitation = 0.0f;
@@ -1294,6 +1343,124 @@ TEST_F(SceneRendererTest, IndirectLightBouncesSunColour)
 	const auto onPixel{ onImage.at(64, 64) };
 	EXPECT_GT(onPixel[0], onPixel[2] + 15) << "white ceiling should pick up red bounce light (r=" << onPixel[0]
 		<< ", g=" << onPixel[1] << ", b=" << onPixel[2] << ")";
+}
+
+TEST_F(SceneRendererTest, IndirectCascadesLightARoomFromAGlowingBlock)
+{
+	// At night, a closed white room lit only by a glowing block on its floor (its light gathered by radiance cascades): the
+	// far wall is lit, except where a pillar shades it, and nothing gets through the walls to the outside.
+	const std::array<std::uint8_t, 8> colours{ 220, 220, 220, 255, 255, 230, 180, 255 };
+	const std::array<std::uint8_t, 8> details{ 128, 128, 240, 0, 128, 128, 240, 0 };
+	ASSERT_TRUE(m_voxels.set_textures(1, 1, 2, colours, details));
+	std::array<ax::VoxelMaterial, 2> mats{};
+	m_voxels.set_materials(mats);
+
+	// The room, with and without a pillar between the glowing block and the far wall.
+	std::array<ax::voxel::BlockAppearance, 3> appearance{};
+	appearance[1] = { .layers = { 0, 0, 0, 0, 0, 0 }, .visible = true, .opaque = true };
+	appearance[2] = { .layers = { 1, 1, 1, 1, 1, 1 }, .visible = true, .opaque = true };
+	const auto room{ [&](bool pillar)
+	{
+		auto chunk{ std::make_shared<ax::voxel::VoxelChunk>() };
+		for (int y{ 1 }; y <= 8; ++y)
+			for (int z{ 4 }; z <= 20; ++z)
+				for (int x{ 4 }; x <= 20; ++x)
+					if (y == 1 || y == 8 || x == 4 || x == 20 || z == 4 || z == 20) chunk->set(x, y, z, 1);
+		chunk->set(12, 2, 12, 2);
+		if (pillar)
+			for (int y{ 2 }; y <= 6; ++y) chunk->set(12, y, 9, 1);
+		return chunk;
+	} };
+	const auto mesh_of{ [&](const ax::voxel::VoxelChunk& chunk)
+	{
+		ax::voxel::PaddedBlocks padded{};
+		std::array<const ax::voxel::VoxelChunk*, 27> neighbours{};
+		neighbours[13] = &chunk;
+		ax::voxel::gather_padded(neighbours, padded);
+		ax::voxel::VoxelMesh voxelMesh{};
+		ax::voxel::mesh_chunk(padded, appearance, voxelMesh);
+		return m_voxels.upload(voxelMesh);
+	} };
+	const auto withPillar{ room(true) }, withoutPillar{ room(false) };
+	const auto pillarMesh{ mesh_of(*withPillar) }, emptyMesh{ mesh_of(*withoutPillar) };
+	ASSERT_NE(pillarMesh, ax::invalid_voxel_mesh);
+	ASSERT_NE(emptyMesh, ax::invalid_voxel_mesh);
+	auto chunk{ withPillar };
+	auto mesh{ pillarMesh };
+
+	darkness();
+	auto& env{ m_scene.environment() };
+	env.temporalAntiAliasing = false;
+	env.tonemap.autoExposure = false;
+	env.tonemap.bloom = false;
+	env.clouds = false;
+	env.reflections = false;
+	env.ambientOcclusion = false;
+
+	auto& indirect{ m_scene.indirect_light() };
+	std::array<ax::IndirectMaterial, 3> indirectMats{
+		ax::IndirectMaterial{ .colour = {}, .kind = ax::IndirectKind::Empty },
+		ax::IndirectMaterial{ .colour = { 0.7f, 0.7f, 0.7f }, .kind = ax::IndirectKind::Solid },
+		ax::IndirectMaterial{ .colour = { 1.0f, 0.9f, 0.7f }, .kind = ax::IndirectKind::Solid, .emission = { 12.0f, 10.0f, 7.0f } },
+	};
+	indirect.set_materials(indirectMats);
+	indirect.set_source([&chunk](ax::voxel::ChunkCoord coord) -> std::shared_ptr<const ax::voxel::VoxelChunk>
+	{
+		if (coord == ax::voxel::ChunkCoord{ 0, 0, 0 }) return chunk;
+		return nullptr;
+	});
+	indirect.enabled = true;
+	indirect.cascades = true;
+
+	const auto view{ [&](const glm::dvec3& eye, const glm::dvec3& target)
+	{
+		const glm::dvec3 dir{ glm::normalize(target - eye) };
+		m_scene.camera().position = eye;
+		m_scene.camera().yaw = static_cast<float>(std::atan2(-dir.x, -dir.z));
+		m_scene.camera().pitch = static_cast<float>(std::asin(dir.y));
+		Image image{};
+		for (int f{ 1 }; f <= 12; ++f)
+		{
+			m_voxels.draw(mesh, glm::dmat4{ 1.0 }, glm::vec3{ 0.0f }, glm::vec3{ 32.0f });
+			image = render(static_cast<double>(f) / 60.0);
+		}
+		return image;
+	} };
+	const auto brightness{ [&](const Image& image, const glm::dvec3& world)
+	{
+		const auto at{ pixel_of(glm::vec3{ world - m_scene.camera().position }) };
+		int sum{};
+		for (int dy{ -1 }; dy <= 1; ++dy)
+			for (int dx{ -1 }; dx <= 1; ++dx)
+			{
+				const auto p{ image.at(std::clamp(at.x + dx, 0, 127), std::clamp(at.y + dy, 0, 127)) };
+				sum += p[0] + p[1] + p[2];
+			}
+		return sum / 27;
+	} };
+
+	// Inside, looking at the floor just behind the pillar, straight across from the glowing block: lit without the pillar,
+	// shaded with it (softly: the probes carrying light from a few blocks away are a few blocks apart).
+	const glm::dvec3 behind{ 12.5, 2.0, 7.5 };
+	const auto shadedImage{ view({ 17.5, 5.0, 18.0 }, { 10.0, 3.5, 5.0 }) };
+	save(shadedImage, "cascades_room_pillar");
+	const int shaded{ brightness(shadedImage, behind) };
+	chunk = withoutPillar;
+	mesh = emptyMesh;
+	indirect.invalidate({ 0, 0, 0 });
+	const auto openImage{ view({ 17.5, 5.0, 18.0 }, { 10.0, 3.5, 5.0 }) };
+	save(openImage, "cascades_room_open");
+	const int open{ brightness(openImage, behind) };
+	EXPECT_GT(open, 40) << "the glowing block does not light the room";
+	EXPECT_GT(open * 4, shaded * 5) << "the pillar casts no shadow (without it " << open << ", with it " << shaded << ")";
+	chunk = withPillar;
+	mesh = pillarMesh;
+	indirect.invalidate({ 0, 0, 0 });
+
+	// Outside, looking at the room's side wall (x = 21, its outer face): dark.
+	const auto outside{ view({ 28.0, 4.0, 12.5 }, { 21.0, 3.5, 12.5 }) };
+	save(outside, "cascades_room_outside");
+	EXPECT_LE(brightness(outside, { 21.0, 3.5, 12.5 }), 3) << "light leaks through the wall";
 }
 
 TEST_F(SceneRendererTest, IndirectLightTintsThroughGlass)

@@ -186,7 +186,8 @@ fn fs_volume(in: VolumeOut) -> @location(0) vec4f
 					let beam = rayVis * rayVis * (3.0 - 2.0 * rayVis);
 					let fgAtten = select(mix(0.45, 1.0, smoothstep(4.0, 32.0, endDist)), 0.55, depth <= 1e-6);
 					let cShadow = cloud_shadow(direction * (span * 0.5));
-					let rayColour = max(frame.sunColour.rgb, vec3f(1.0, 0.48, 0.18) * (0.35 + frame.twilight.w * 1.3));
+					let warmTint = max(frame.sunColour.rgb, vec3f(1.0, 0.48, 0.18) * (0.35 + frame.twilight.w * 1.3));
+					let rayColour = mix(frame.sunColour.rgb, warmTint, smoothstep(0.0, 0.15, frame.twilight.w));
 					let ssStrength = viewAlign * pow(cosRay, 2.4) * frame.fog.w * cShadow * sunUp
 						* (0.18 + 0.24 * frame.twilight.w);
 					shafts += rayColour * (beam * ssStrength * fgAtten);

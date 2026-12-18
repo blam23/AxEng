@@ -94,8 +94,12 @@ namespace ax
 		void shutdown();
 
 		// Uploads a mesh (its opaque and translucent quads, and their light if it has any; without, it is drawn in open
-		// sky light). Returns invalid_voxel_mesh for an empty mesh.
-		VoxelMeshId upload(const voxel::VoxelMesh&);
+		// sky light). Returns invalid_voxel_mesh for an empty mesh. `glowFromIndirect`: the mesh's voxels are the ones the
+		// indirect light volume gathers from (IndirectLight), so inside the volume, with radiance cascades on, the
+		// cascades' light from glowing blocks stands in for the block light baked into it (crossfading smoothly with
+		// distance from the camera). Further out, its baked block light lights it as before, so glowing blocks light their
+		// surroundings at any distance.
+		VoxelMeshId upload(const voxel::VoxelMesh&, bool glowFromIndirect = false);
 		void release(VoxelMeshId);
 
 		// Draws a mesh this frame. `localToWorld` maps the mesh's voxel coordinates (0..32 for a chunk) into the world;
@@ -167,6 +171,7 @@ namespace ax
 			std::uint64_t offset{};	// in quads
 			std::uint32_t opaque{}, translucent{};
 			bool lit{};
+			bool glowFromIndirect{};
 			// Where each group of opaque quads starts (the faces in order, then the crossed plants; [7] is the count).
 			std::array<std::uint32_t, 8> faceStart{};
 			// The texture layers of its translucent faces (sorted, once each).

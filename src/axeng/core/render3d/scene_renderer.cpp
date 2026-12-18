@@ -110,8 +110,10 @@ namespace
 		glm::ivec4 indirectOrigin;
 		glm::vec4 cloudWeather;
 		glm::vec4 precipitationCover;
+		glm::vec4 precipitationSnow;
+		glm::vec4 blockLightShape;
 	};
-	static_assert(sizeof(FrameGpu) == 10 * 64 + 32 * 16);
+	static_assert(sizeof(FrameGpu) == 10 * 64 + 34 * 16);
 
 	// struct PointLight in scene_common.wgsl.
 	struct PointLightGpu
@@ -211,7 +213,7 @@ namespace
 	constexpr std::uint32_t s_bloom_smallest{ 8 };
 	constexpr std::uint32_t s_bloom_levels{ 6 };
 	// Rain streaks and snowflakes drawn round the camera at full precipitation (scene_weather.wgsl).
-	constexpr std::uint32_t s_precipitation_particles{ 32768 };
+	constexpr std::uint32_t s_precipitation_particles{ 49152 };
 	// 3D surface rain splashes (expanding ring + 4 parabolic droplets each) drawn at full rain.
 	constexpr std::uint32_t s_rain_splashes{ 1536 };
 	// The share of this frame blended into a still pixel's history.
@@ -448,7 +450,7 @@ namespace ax
 		{
 			// Lighting is read where surfaces are shaded, and by compute passes lighting the world.
 			constexpr auto lit{ wgpu::ShaderStage::Fragment | wgpu::ShaderStage::Compute };
-			std::array<wgpu::BindGroupLayoutEntry, 14> entries{};
+			std::array<wgpu::BindGroupLayoutEntry, 15> entries{};
 			entries[0] = buffer_entry(0, wgpu::ShaderStage::Vertex | wgpu::ShaderStage::Fragment | wgpu::ShaderStage::Compute,
 				wgpu::BufferBindingType::Uniform);
 			entries[0].buffer.minBindingSize = sizeof(FrameGpu);
@@ -477,6 +479,7 @@ namespace ax
 			entries[11] = texture_entry(11, anywhere);
 			entries[12] = sampler_entry(12, anywhere);
 			entries[13] = texture_entry(13, anywhere, wgpu::TextureSampleType::UnfilterableFloat);
+			entries[14] = texture_entry(14, anywhere);
 			m_frameLayout = create_layout(device, "SceneFrame", entries);
 			const std::array shadowEntries{ entries[0], entries[11], entries[12] };
 			m_shadowFrameLayout = create_layout(device, "SceneShadowFrame", shadowEntries);
@@ -500,6 +503,9 @@ namespace ax
 			m_precipCover = create_target(device, "ScenePrecipitationCover", PrecipitationCover::texels, PrecipitationCover::texels,
 				wgpu::TextureFormat::R32Float, wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::CopyDst);
 			m_precipCoverView = m_precipCover.CreateView();
+			m_precipSnow = create_target(device, "ScenePrecipitationSnow", PrecipitationSnowMap::texels, PrecipitationSnowMap::texels,
+				wgpu::TextureFormat::R16Float, wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::CopyDst);
+			m_precipSnowView = m_precipSnow.CreateView();
 		}
 		const bool indirectReady{ m_indirect.init(device, queue, m_shadowFrameLayout, common_shader_source()) };
 		{
@@ -755,6 +761,25 @@ namespace ax
 		m_queue.WriteTexture(&destination, cover.tops.data(), cover.tops.size() * sizeof(float), &layout, &size);
 	}
 
+	void SceneRenderer::set_precipitation_snow(const PrecipitationSnowMap& map)
+	{
+		constexpr std::size_t count{ std::size_t{ PrecipitationSnowMap::texels } * PrecipitationSnowMap::texels };
+		m_precipSnowActive = ready() && map.snow.size() == count && map.cell > 0.0;
+		if (!m_precipSnowActive) return;
+		m_precipSnowOrigin = map.origin;
+		m_precipSnowCell = map.cell;
+		std::vector<std::uint16_t> halves(count);
+		for (std::size_t index{}; index < count; ++index)
+			halves[index] = static_cast<std::uint16_t>(glm::packHalf1x16(std::clamp(map.snow[index], 0.0f, 1.0f)));
+		wgpu::TexelCopyTextureInfo destination{};
+		destination.texture = m_precipSnow;
+		wgpu::TexelCopyBufferLayout layout{};
+		layout.bytesPerRow = PrecipitationSnowMap::texels * sizeof(std::uint16_t);
+		layout.rowsPerImage = PrecipitationSnowMap::texels;
+		const wgpu::Extent3D size{ PrecipitationSnowMap::texels, PrecipitationSnowMap::texels, 1 };
+		m_queue.WriteTexture(&destination, halves.data(), halves.size() * sizeof(std::uint16_t), &layout, &size);
+	}
+
 	void SceneRenderer::shutdown()
 	{
 		m_indirect.shutdown();
@@ -873,7 +898,7 @@ namespace ax
 			bind(3, view.pointLightBuffer, sizeof(PointLightGpu) * max_point_lights), bind(4, view.cloudShadowView), bind(5, m_linearSampler),
 			bind(6, view.shadowTintView), bind(7, view.pointShadowView), bind(8, view.pointShadowMatrices, sizeof(glm::mat4) * pointLayers),
 			bind(9, m_indirect.state(), m_indirect.state_bytes()), bind(10, m_indirect.voxels_view()), bind(11, m_cloudWeatherView),
-			bind(12, m_linearSampler), bind(13, m_precipCoverView) };
+			bind(12, m_linearSampler), bind(13, m_precipCoverView), bind(14, m_precipSnowView) };
 		view.frameGroup = create_group(m_device, m_frameLayout, entries);
 		const std::array shadowEntries{ entries[0], entries[11], entries[12] };
 		view.shadowFrameGroup = create_group(m_device, m_shadowFrameLayout, shadowEntries);
@@ -1439,10 +1464,16 @@ namespace ax
 			.twilight = { glm::normalize(env.twilightDirection), std::clamp(env.twilight, 0.0f, 1.0f) },
 			.shadowTint = {},
 			.indirectOffset = { glm::vec3{ camera.position - glm::dvec3{ indirectOrigin } }, indirectActive ? 1.0f : 0.0f },
-			.indirectOrigin = { indirectOrigin, 0 },
+			.indirectOrigin = { indirectOrigin, indirectActive && m_indirect.cascades ? 1 : 0 },
 			.cloudWeather = {},
 			.precipitationCover = {},
+			.precipitationSnow = {},
+			.blockLightShape = { std::max(env.blockLightHotspot, 0.0f), std::clamp(env.blockLightHotspotFrom, 0.0f, 1.0f),
+				std::clamp(env.blockLightInCascades, 0.0f, 1.0f), 0.0f },
 		};
+		if (m_precipSnowActive)
+			frameData.precipitationSnow = { glm::vec2{ m_precipSnowOrigin - glm::dvec2{ camera.position.x, camera.position.z } },
+				static_cast<float>(1.0 / (m_precipSnowCell * PrecipitationSnowMap::texels)), 1.0f };
 		if (m_precipCoverActive)
 			frameData.precipitationCover = { glm::vec2{ glm::dvec2{ m_precipCoverOrigin } - glm::dvec2{ camera.position.x, camera.position.z } },
 				static_cast<float>(camera.position.y), 1.0f };
@@ -1854,7 +1885,8 @@ namespace ax
 				pass.SetPipeline(m_precipPipeline);
 				pass.SetBindGroup(0, view.frameGroup);
 				pass.Draw(6, instances);
-				const float rain{ precip * (1.0f - std::clamp(env.precipitationSnow, 0.0f, 1.0f)) };
+				// (With a snow map, rain may fall near the camera while snow falls on it: the splashes go by the map.)
+				const float rain{ precip * (m_precipSnowActive ? 1.0f : 1.0f - std::clamp(env.precipitationSnow, 0.0f, 1.0f)) };
 				if (rain > 0.005f && m_precipCoverActive)
 				{
 					const auto splashCount{ std::max<std::uint32_t>(1, static_cast<std::uint32_t>(static_cast<float>(s_rain_splashes) * rain)) };

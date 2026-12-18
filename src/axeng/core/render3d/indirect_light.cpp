@@ -12,6 +12,66 @@ namespace
 	constexpr unsigned char s_indirect_shader[] = {
 #embed "indirect_light.wgsl"
 	};
+	constexpr unsigned char s_cascades_shader[] = {
+#embed "indirect_cascades.wgsl"
+	};
+
+	// struct CascadeParams in indirect_cascades.wgsl, one per dispatch at its own aligned offset: the sun cache, the
+	// cascades 1.. (slot = cascade) and the gather (the last slot).
+	struct CascadeParamsGpu
+	{
+		glm::ivec4 origin;
+		glm::uvec4 frame;	// x: frame number, y: which eighth of the sun cache, z: the cascade
+	};
+	constexpr std::uint64_t s_param_stride{ 256 };
+	constexpr std::uint32_t s_gather_slot{ ax::IndirectLight::cascade_count };
+	constexpr std::uint32_t s_param_slots{ ax::IndirectLight::cascade_count + 1 };
+
+	// Probes in cascade i, and the directions of cascade i (as in indirect_cascades.wgsl).
+	std::uint64_t cascade_probes(std::uint32_t i) noexcept
+	{
+		const auto size{ ax::IndirectLight::size };
+		return static_cast<std::uint64_t>(size.x >> i) * static_cast<std::uint64_t>(size.y >> i) * static_cast<std::uint64_t>(size.z >> i);
+	}
+
+	std::uint64_t cascade_dirs(std::uint32_t i) noexcept
+	{
+		return std::uint64_t{ 6 } << (2 * i);
+	}
+
+	// The cascades' kept light: cascade i (1..) keeps probes(i) * dirs(i - 1) entries of 4 bytes (rgb9e5).
+	std::uint64_t cascade_light_bytes() noexcept
+	{
+		std::uint64_t entries{};
+		for (std::uint32_t i{ 1 }; i < ax::IndirectLight::cascade_count; ++i) entries += cascade_probes(i) * cascade_dirs(i - 1);
+		return entries * 4;
+	}
+
+	// Which coarser probes each probe of cascades 1..count-2 sees: a u32 each.
+	std::uint64_t probe_visibility_bytes() noexcept
+	{
+		std::uint64_t probes{};
+		for (std::uint32_t i{ 1 }; i + 1 < ax::IndirectLight::cascade_count; ++i) probes += cascade_probes(i);
+		return probes * 4;
+	}
+
+	// Shared-exponent RGB (as rgb9e5_unpack in indirect_cascades.wgsl).
+	std::uint32_t pack_rgb9e5(glm::vec3 colour) noexcept
+	{
+		constexpr float s_max{ 65408.0f };
+		const glm::vec3 c{ glm::clamp(colour, glm::vec3{ 0.0f }, glm::vec3{ s_max }) };
+		const float largest{ std::max({ c.r, c.g, c.b }) };
+		if (largest <= 0.0f) return 0;
+		int exponent{ std::max(-16, static_cast<int>(std::floor(std::log2(largest)))) + 1 + 15 };
+		float scale{ std::exp2(static_cast<float>(exponent - 15 - 9)) };
+		if (static_cast<int>(std::floor(largest / scale + 0.5f)) == 512)
+		{
+			scale *= 2.0f;
+			++exponent;
+		}
+		const auto channel{ [&](float v) { return static_cast<std::uint32_t>(std::clamp(std::floor(v / scale + 0.5f), 0.0f, 511.0f)); } };
+		return channel(c.r) | channel(c.g) << 9 | channel(c.b) << 18 | static_cast<std::uint32_t>(std::clamp(exponent, 0, 31)) << 27;
+	}
 
 	// struct IndirectParams in indirect_light.wgsl.
 	struct ParamsGpu
@@ -114,8 +174,107 @@ namespace ax
 		pipelineDesc.compute.module = shader;
 		pipelineDesc.compute.entryPoint = "cs_indirect";
 		m_pipeline = m_device.CreateComputePipeline(&pipelineDesc);
+		const bool cascadesReady{ init_cascades(shadowFrameLayout, commonShader) };
 		clear();
-		return m_pipeline != nullptr && m_state != nullptr && m_voxels != nullptr;
+		return m_pipeline != nullptr && m_state != nullptr && m_voxels != nullptr && cascadesReady;
+	}
+
+	bool IndirectLight::init_cascades(const wgpu::BindGroupLayout& shadowFrameLayout, std::string_view commonShader)
+	{
+		wgpu::TextureDescriptor emissionDesc{};
+		emissionDesc.label = "IndirectLightEmission";
+		emissionDesc.dimension = wgpu::TextureDimension::e3D;
+		emissionDesc.size = { static_cast<std::uint32_t>(size.x), static_cast<std::uint32_t>(size.y), static_cast<std::uint32_t>(size.z) };
+		emissionDesc.format = wgpu::TextureFormat::R32Uint;
+		emissionDesc.usage = wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::CopyDst;
+		m_emission = gpu::create_texture(m_device, emissionDesc, "Scene3D");
+		m_emissionView = m_emission.CreateView();
+
+		const auto buffer{ [&](const char* label, std::uint64_t bytes, wgpu::BufferUsage usage)
+		{
+			wgpu::BufferDescriptor desc{};
+			desc.label = label;
+			desc.size = bytes;
+			desc.usage = usage;
+			return gpu::create_buffer(m_device, desc, "Scene3D");
+		} };
+		m_sunCache = buffer("IndirectLightSun", std::uint64_t{ voxel_count } * 8, wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopyDst);
+		m_cascadeLight = buffer("IndirectLightCascades", cascade_light_bytes(), wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopyDst);
+		m_cascadeParams = buffer("IndirectLightCascadeParams", s_param_stride * s_param_slots, wgpu::BufferUsage::Uniform | wgpu::BufferUsage::CopyDst);
+		m_probeVisibility = buffer("IndirectLightProbeVisibility", probe_visibility_bytes(), wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopyDst);
+
+		std::array<wgpu::BindGroupLayoutEntry, 7> entries{};
+		for (std::uint32_t i{}; i < entries.size(); ++i)
+		{
+			entries[i].binding = i;
+			entries[i].visibility = wgpu::ShaderStage::Compute;
+		}
+		entries[0].buffer.type = wgpu::BufferBindingType::Storage;
+		entries[1].texture.sampleType = wgpu::TextureSampleType::Float;
+		entries[1].texture.viewDimension = wgpu::TextureViewDimension::e3D;
+		entries[2].texture.sampleType = wgpu::TextureSampleType::Uint;
+		entries[2].texture.viewDimension = wgpu::TextureViewDimension::e3D;
+		entries[3].buffer.type = wgpu::BufferBindingType::Storage;
+		entries[4].buffer.type = wgpu::BufferBindingType::Storage;
+		entries[5].buffer.type = wgpu::BufferBindingType::Uniform;
+		entries[5].buffer.hasDynamicOffset = true;
+		entries[5].buffer.minBindingSize = sizeof(CascadeParamsGpu);
+		entries[6].buffer.type = wgpu::BufferBindingType::Storage;
+		wgpu::BindGroupLayoutDescriptor layoutDesc{};
+		layoutDesc.label = "IndirectLightCascades";
+		layoutDesc.entryCount = entries.size();
+		layoutDesc.entries = entries.data();
+		m_cascadeLayout = m_device.CreateBindGroupLayout(&layoutDesc);
+
+		std::array<wgpu::BindGroupEntry, 7> groupEntries{};
+		for (std::uint32_t i{}; i < groupEntries.size(); ++i) groupEntries[i].binding = i;
+		groupEntries[0].buffer = m_state;
+		groupEntries[0].size = state_bytes();
+		groupEntries[1].textureView = m_voxelsView;
+		groupEntries[2].textureView = m_emissionView;
+		groupEntries[3].buffer = m_sunCache;
+		groupEntries[3].size = std::uint64_t{ voxel_count } * 8;
+		groupEntries[4].buffer = m_cascadeLight;
+		groupEntries[4].size = cascade_light_bytes();
+		groupEntries[5].buffer = m_cascadeParams;
+		groupEntries[5].size = sizeof(CascadeParamsGpu);
+		groupEntries[6].buffer = m_probeVisibility;
+		groupEntries[6].size = probe_visibility_bytes();
+		wgpu::BindGroupDescriptor groupDesc{};
+		groupDesc.label = "IndirectLightCascades";
+		groupDesc.layout = m_cascadeLayout;
+		groupDesc.entryCount = groupEntries.size();
+		groupDesc.entries = groupEntries.data();
+		m_cascadeGroup = m_device.CreateBindGroup(&groupDesc);
+
+		std::string source{ commonShader };
+		source.append(reinterpret_cast<const char*>(s_cascades_shader), sizeof(s_cascades_shader));
+		wgpu::ShaderSourceWGSL wgsl{};
+		wgsl.code = { source.data(), source.size() };
+		wgpu::ShaderModuleDescriptor shaderDesc{};
+		shaderDesc.nextInChain = &wgsl;
+		shaderDesc.label = "IndirectLightCascades";
+		const auto shader{ m_device.CreateShaderModule(&shaderDesc) };
+		const std::array<wgpu::BindGroupLayout, 2> layouts{ shadowFrameLayout, m_cascadeLayout };
+		wgpu::PipelineLayoutDescriptor pipelineLayoutDesc{};
+		pipelineLayoutDesc.bindGroupLayoutCount = layouts.size();
+		pipelineLayoutDesc.bindGroupLayouts = layouts.data();
+		const auto pipelineLayout{ m_device.CreatePipelineLayout(&pipelineLayoutDesc) };
+		const auto pipeline{ [&](const char* entry)
+		{
+			wgpu::ComputePipelineDescriptor desc{};
+			desc.label = entry;
+			desc.layout = pipelineLayout;
+			desc.compute.module = shader;
+			desc.compute.entryPoint = entry;
+			return m_device.CreateComputePipeline(&desc);
+		} };
+		m_sunPipeline = pipeline("cs_sun");
+		m_visibilityPipeline = pipeline("cs_visibility");
+		m_cascadePipeline = pipeline("cs_cascade");
+		m_gatherPipeline = pipeline("cs_gather");
+		return m_sunPipeline != nullptr && m_visibilityPipeline != nullptr && m_cascadePipeline != nullptr && m_gatherPipeline != nullptr
+			&& m_emission != nullptr && m_sunCache != nullptr && m_cascadeLight != nullptr && m_probeVisibility != nullptr;
 	}
 
 	void IndirectLight::shutdown()
@@ -123,6 +282,22 @@ namespace ax
 		m_pipeline = nullptr;
 		m_group = nullptr;
 		m_layout = nullptr;
+		m_sunPipeline = nullptr;
+		m_visibilityPipeline = nullptr;
+		m_cascadePipeline = nullptr;
+		m_gatherPipeline = nullptr;
+		m_cascadeGroup = nullptr;
+		m_cascadeLayout = nullptr;
+		m_emissionView = nullptr;
+		m_emission = {};
+		m_sunCache = {};
+		m_cascadeLight = {};
+		m_cascadeParams = {};
+		m_probeVisibility = {};
+		m_materialEmission.clear();
+		m_emissionScratch.clear();
+		m_emissionOrdered.clear();
+		m_cascadesValid = false;
 		m_voxelsView = nullptr;
 		m_voxels = {};
 		m_state = {};
@@ -150,8 +325,12 @@ namespace ax
 	{
 		m_materials.assign(materials.begin(), materials.end());
 		m_materialColours.resize(m_materials.size());
+		m_materialEmission.resize(m_materials.size());
 		for (std::size_t index{}; index < m_materials.size(); ++index)
+		{
 			m_materialColours[index] = pack_material(m_materials[index]);
+			m_materialEmission[index] = m_materials[index].kind != IndirectKind::Empty ? pack_rgb9e5(m_materials[index].emission) : 0u;
+		}
 		for (auto& slot : m_slots) slot.loaded = false;
 	}
 
@@ -165,6 +344,7 @@ namespace ax
 	{
 		for (auto& slot : m_slots) slot.loaded = false;
 		m_cleared = false;
+		m_cascadesValid = false;
 	}
 
 	void IndirectLight::upload(const voxel::ChunkCoord& coord)
@@ -172,28 +352,39 @@ namespace ax
 		// The chunk's voxels as colours (rgb) and kinds (alpha: 0 empty, 1/2 tinted, 1 solid); a missing chunk is empty.
 		constexpr std::size_t bytes{ voxel::chunk_volume * 4 };
 		const std::uint8_t* data{};
+		const std::uint8_t* emission{};
+		// The texture's rows run along y within a z layer, so the chunk's x-z-y order is rearranged to x-y-z first.
+		const auto reorder{ [](const std::vector<std::uint8_t>& from, std::vector<std::uint8_t>& to)
+		{
+			to.resize(bytes);
+			for (int y{}; y < voxel::chunk_size; ++y)
+				for (int z{}; z < voxel::chunk_size; ++z)
+					std::memcpy(to.data() + (static_cast<std::size_t>(z) * voxel::chunk_size + static_cast<std::size_t>(y)) * voxel::chunk_size * 4,
+						from.data() + static_cast<std::size_t>(voxel::voxel_index(0, y, z)) * 4, voxel::chunk_size * 4);
+		} };
 		if (const auto chunk{ m_source(coord) }; chunk && !chunk->empty())
 		{
 			m_scratch.resize(bytes);
+			m_emissionScratch.resize(bytes);
 			const auto colourCount{ m_materialColours.size() };
 			for (int index{}; index < voxel::chunk_volume; ++index)
 			{
 				const auto id{ chunk->get_index(index) };
 				const std::uint32_t value{ id < colourCount ? m_materialColours[id] : 0u };
+				const std::uint32_t glow{ id < colourCount ? m_materialEmission[id] : 0u };
 				std::memcpy(m_scratch.data() + static_cast<std::size_t>(index) * 4, &value, 4);
+				std::memcpy(m_emissionScratch.data() + static_cast<std::size_t>(index) * 4, &glow, 4);
 			}
-			// The texture's rows run along y within a z layer, so the chunk's x-z-y order is rearranged to x-y-z first.
-			m_ordered.resize(bytes);
-			for (int y{}; y < voxel::chunk_size; ++y)
-				for (int z{}; z < voxel::chunk_size; ++z)
-					std::memcpy(m_ordered.data() + (static_cast<std::size_t>(z) * voxel::chunk_size + static_cast<std::size_t>(y)) * voxel::chunk_size * 4,
-						m_scratch.data() + static_cast<std::size_t>(voxel::voxel_index(0, y, z)) * 4, voxel::chunk_size * 4);
+			reorder(m_scratch, m_ordered);
+			reorder(m_emissionScratch, m_emissionOrdered);
 			data = m_ordered.data();
+			emission = m_emissionOrdered.data();
 		}
 		else
 		{
 			m_scratch.assign(bytes, 0);
 			data = m_scratch.data();
+			emission = m_scratch.data();
 		}
 		// Chunks sit whole in the wrapped volume (its sizes are whole chunks).
 		wgpu::TexelCopyTextureInfo destination{};
@@ -205,13 +396,18 @@ namespace ax
 		layout.rowsPerImage = voxel::chunk_size;
 		const wgpu::Extent3D extent{ voxel::chunk_size, voxel::chunk_size, voxel::chunk_size };
 		m_queue.WriteTexture(&destination, data, bytes, &layout, &extent);
+		if (m_emission)
+		{
+			destination.texture = m_emission;
+			m_queue.WriteTexture(&destination, emission, bytes, &layout, &extent);
+		}
 	}
 
 	void IndirectLight::update(const glm::dvec3& camera)
 	{
 		ZoneScopedN("IndirectLight::update");
 		if (!active()) return;
-		// The volume's least chunk: the camera stays at least a chunk and a half from each side across, half a chunk up and down.
+		// The volume's least chunk: the camera stays at least a chunk and a half from every side.
 		const glm::ivec3 centre{ static_cast<int>(std::floor(camera.x / voxel::chunk_size + 0.5)) - chunks.x / 2,
 			static_cast<int>(std::floor(camera.y / voxel::chunk_size + 0.5)) - chunks.y / 2,
 			static_cast<int>(std::floor(camera.z / voxel::chunk_size + 0.5)) - chunks.z / 2 };
@@ -252,18 +448,78 @@ namespace ax
 			m_cleared = true;
 		}
 		++m_frame;
-		const ParamsGpu params{ .origin = { m_origin, static_cast<int>(std::clamp(rays, 1u, 16u)) }, .frame = { m_frame, m_frame % 8u, 0u, 0u } };
-		m_queue.WriteBuffer(m_params, 0, &params, sizeof(params));
 		wgpu::ComputePassDescriptor passDesc{};
 		passDesc.label = "IndirectLight";
 		passDesc.timestampWrites = timestamps;
 		auto pass{ encoder.BeginComputePass(&passDesc) };
-		pass.SetPipeline(m_pipeline);
 		pass.SetBindGroup(0, shadowFrameGroup);
+		if (cascades && m_cascadePipeline)
+		{
+			encode_cascades(pass);
+			pass.End();
+			return;
+		}
+		m_cascadesValid = false;
+		const ParamsGpu params{ .origin = { m_origin, static_cast<int>(std::clamp(rays, 1u, 16u)) }, .frame = { m_frame, m_frame % 8u, 0u, 0u } };
+		m_queue.WriteBuffer(m_params, 0, &params, sizeof(params));
+		pass.SetPipeline(m_pipeline);
 		pass.SetBindGroup(1, m_group);
 		// One invocation for every eighth voxel (one corner of each 2x2x2 block, a different one each frame).
 		pass.DispatchWorkgroups(static_cast<std::uint32_t>(size.x / 2 / 4), static_cast<std::uint32_t>(size.y / 2 / 4),
 			static_cast<std::uint32_t>(size.z / 2 / 4));
 		pass.End();
+	}
+
+	void IndirectLight::encode_cascades(wgpu::ComputePassEncoder& pass)
+	{
+		// Half the cascades' probes each frame (a checkerboard, alternating), all of them when the volume has moved (its
+		// probes then stand somewhere else) or nothing was gathered before.
+		const bool all{ !m_cascadesValid || m_origin != m_cascadeOrigin };
+		const std::uint32_t half{ all ? 0u : 1u + (m_frame & 1u) };
+		m_cascadesValid = true;
+		m_cascadeOrigin = m_origin;
+		std::array<std::uint8_t, s_param_stride * s_param_slots> slots{};
+		for (std::uint32_t slot{}; slot < s_param_slots; ++slot)
+		{
+			const CascadeParamsGpu params{ .origin = { m_origin, 0 }, .frame = { m_frame, m_frame % 8u, slot, half } };
+			std::memcpy(slots.data() + slot * s_param_stride, &params, sizeof(params));
+		}
+		m_queue.WriteBuffer(m_cascadeParams, 0, slots.data(), slots.size());
+		const auto bind{ [&](std::uint32_t slot)
+		{
+			const std::uint32_t offset{ static_cast<std::uint32_t>(slot * s_param_stride) };
+			pass.SetBindGroup(1, m_cascadeGroup, 1, &offset);
+		} };
+		// Whether the sun reaches the voxels, an eighth of them (one corner of each 2x2x2 block, a different one each frame).
+		pass.SetPipeline(m_sunPipeline);
+		bind(0);
+		pass.DispatchWorkgroups(static_cast<std::uint32_t>(size.x / 2 / 4), static_cast<std::uint32_t>(size.y / 2 / 4),
+			static_cast<std::uint32_t>(size.z / 2 / 4));
+		const auto dispatch{ [&](std::uint64_t invocations)
+		{
+			const auto groups{ (invocations + 63) / 64 };
+			const auto x{ static_cast<std::uint32_t>(std::min<std::uint64_t>(groups, 65535)) };
+			pass.DispatchWorkgroups(x, static_cast<std::uint32_t>((groups + x - 1) / x));
+		} };
+		// Which coarser probes each probe sees (once a probe, not for each of its directions).
+		pass.SetPipeline(m_visibilityPipeline);
+		const std::uint64_t share{ half != 0 ? 2u : 1u };
+		for (std::uint32_t i{ 1 }; i + 1 < cascade_count; ++i)
+		{
+			bind(i);
+			dispatch(cascade_probes(i) / share);
+		}
+		// The cascades, coarsest first: one invocation for each of a cascade's probes and the finer cascade's directions.
+		pass.SetPipeline(m_cascadePipeline);
+		for (std::uint32_t i{ cascade_count - 1 }; i >= 1; --i)
+		{
+			bind(i);
+			dispatch(cascade_probes(i) / share * cascade_dirs(i - 1));
+		}
+		// Every voxel (or half of them) gathers from cascade 1.
+		pass.SetPipeline(m_gatherPipeline);
+		bind(s_gather_slot);
+		pass.DispatchWorkgroups(static_cast<std::uint32_t>(size.x / 4 / share), static_cast<std::uint32_t>(size.y / 4),
+			static_cast<std::uint32_t>(size.z / 4));
 	}
 }

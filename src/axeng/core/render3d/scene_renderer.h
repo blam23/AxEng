@@ -89,6 +89,16 @@ namespace ax
 		// places the sky cannot see (so caves are dark but not black).
 		float blockLight{ 2.2f };
 		float darkestSkyLight{ 0.015f };
+		// A hotspot round glowing blocks in the block light: where the brightest channel `b` (0..1) is above
+		// `blockLightHotspotFrom`, the light counts 1 + blockLightHotspot * (b - from)^2 times. Block light falls off a level a
+		// block, flat by a light's side; real light (and the indirect light's radiance cascades) falls off as the inverse
+		// square, bright close by. Zero for none.
+		float blockLightHotspot{ 0.0f };
+		float blockLightHotspotFrom{ 0.6f };
+		// Share of baked block light's radiance kept inside the indirect light volume while radiance cascades are
+		// active (0..1): 0 replaces baked block light completely inside the volume; a positive value blends the two so
+		// lighting transitions smoothly across the volume's edge.
+		float blockLightInCascades{ 0.0f };
 		// Screen-space ambient occlusion: up close in the creases of small detail and between blocks, and on coarse scaled
 		// voxel sections (distant terrain), whose baked occlusion is mostly off.
 		bool ambientOcclusion{ true };
@@ -125,7 +135,10 @@ namespace ax
 		glm::dvec2 cloudOffset{ 0.0 };
 		// 3D precipitation around the camera: intensity (0 none .. 1 heavy), snowMix (0 rain .. 1 snow),
 		// and innerRadius (distance from camera where particles fade in). Open ground (by the precipitation cover, see
-		// PrecipitationCover, else by its sky light) looks wet with splashes in rain, and whitens on top in snow.
+		// PrecipitationCover, else by its sky light) looks wet with splashes in rain, and whitens on top in snow. With a
+		// cloud weather map (CloudWeatherMap), how heavy it is from place to place comes from the map, and `precipitation`
+		// is only the heaviest anywhere near the camera (how much to draw round it); likewise with a snow map
+		// (PrecipitationSnowMap), whether it is rain or snow comes from that map instead of `precipitationSnow`.
 		float precipitation{ 0.0f };
 		float precipitationSnow{ 0.0f };
 		float precipitationInnerRadius{ 1.5f };
@@ -167,10 +180,12 @@ namespace ax
 	// below them where it rains (beyond the precipitation drawn round the camera). Outside the grid, its edge carries on.
 	struct CloudWeatherMap
 	{
-		static constexpr std::uint32_t texels{ 128 };
+		// Fine enough that the edge of rain near the camera (whose particles and wet ground take how heavy it is from here)
+		// is where it should be, not smeared over a hundred blocks or more.
+		static constexpr std::uint32_t texels{ 512 };
 		// Texel (0, 0)'s least corner, and how many blocks each texel spans.
 		glm::dvec2 origin{};
-		double cell{ 96.0 };
+		double cell{ 24.0 };
 		// texels * texels values, row by row along x then z: x coverage (0..1), y density (as SceneEnvironment::cloudDensity),
 		// z darkness (0..1), w precipitation (0 none .. 1 heavy).
 		std::vector<glm::vec4> weather{};
@@ -182,11 +197,26 @@ namespace ax
 	// light and particles fall everywhere.
 	struct PrecipitationCover
 	{
-		static constexpr std::uint32_t texels{ 128 };
+		// As far as precipitation is drawn round the camera (about 128 blocks), with room to centre it on whole chunks.
+		static constexpr std::uint32_t texels{ 288 };
 		// Texel (0, 0)'s world column.
 		glm::ivec2 origin{};
 		// texels * texels heights, row by row along x then z; open sky is any height below the world (such as -1e9).
 		std::vector<float> tops{};
+	};
+
+	// How much of the precipitation falls as snow from place to place (SceneRenderer::set_precipitation_snow): a grid of
+	// texels in world XZ, so a cold place is snowy and a warm one wet however the camera moves between them. Where it is
+	// set, particles and surfaces take their snow mix from it instead of SceneEnvironment::precipitationSnow. Outside the
+	// grid, its edge carries on.
+	struct PrecipitationSnowMap
+	{
+		static constexpr std::uint32_t texels{ 128 };
+		// Texel (0, 0)'s least corner, and how many blocks each texel spans.
+		glm::dvec2 origin{};
+		double cell{ 16.0 };
+		// texels * texels values, row by row along x then z: 0 rain .. 1 snow.
+		std::vector<float> snow{};
 	};
 
 	// A light at a point, set per frame with SceneRenderer::point_lights().
@@ -390,6 +420,10 @@ namespace ax
 		// What stops precipitation round the camera (see PrecipitationCover); a cover without PrecipitationCover::texels
 		// squared heights clears it.
 		void set_precipitation_cover(const PrecipitationCover&);
+		// Rain or snow from place to place (see PrecipitationSnowMap); a map without PrecipitationSnowMap::texels squared
+		// values clears it.
+		void set_precipitation_snow(const PrecipitationSnowMap&);
+		bool has_precipitation_snow() const noexcept { return m_precipSnowActive; }
 		// This frame's point lights (the nearest max_point_lights to each view are used); the caller refills them.
 		std::vector<ScenePointLight>& point_lights() noexcept { return m_pointLights; }
 		// How many of the nearest shadow-casting point lights get shadow cubemaps (0..max_shadowed_point_lights).
@@ -630,6 +664,12 @@ namespace ax
 		wgpu::TextureView m_precipCoverView{};
 		glm::ivec2 m_precipCoverOrigin{};
 		bool m_precipCoverActive{ false };
+		// The snow map (PrecipitationSnowMap), in every view's frame group.
+		gpu::TrackedTexture m_precipSnow{};
+		wgpu::TextureView m_precipSnowView{};
+		glm::dvec2 m_precipSnowOrigin{};
+		double m_precipSnowCell{ 1.0 };
+		bool m_precipSnowActive{ false };
 		// `boxes`, when given, gets each cascade's box in the world: its snapped centre and radius (equal boxes cover the
 		// same ground, wherever the camera is within them).
 		std::array<glm::mat4, shadow_cascades> cascade_matrices(const Camera3D&, float aspect, const glm::vec3& sun, std::uint32_t resolution,

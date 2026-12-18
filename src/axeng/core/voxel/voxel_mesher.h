@@ -160,4 +160,34 @@ namespace ax::voxel
 	// merge where their light matches. Deterministic: the same input always gives the same quads in the same order.
 	void mesh_chunk(const PaddedBlocks& blocks, std::span<const BlockAppearance> appearance, VoxelMesh& out,
 		const PaddedLight* light = nullptr);
+
+	// A light-emitting voxel in chunk-local coordinates (may lie in a neighbouring chunk, within `margin` of
+	// [0, chunk_size)).
+	struct LightSource
+	{
+		std::int16_t x{}, y{}, z{};
+		// Emitted light levels (0..15 per channel), on the same scale as VoxelLight.
+		std::uint8_t red{}, green{}, blue{};
+	};
+
+	// Mesh-time traced block light: each face traces rays towards the nearest lights, giving accurate facing falloff
+	// and voxel shadows, while keeping `ambient` of the flood-filled `PaddedLight` (of its brightness, which AxEng's
+	// shaders take as the level squared) for bounced light in shadowed and away-facing areas. Sky light is untouched.
+	struct TracedLight
+	{
+		// Light-emitting voxels within `margin` of the chunk (chunk-local coordinates).
+		std::span<const LightSource> sources{};
+		// Occluder grid of (chunk_size + 2 * margin)^3 bytes, x fastest, then z, then y, with (0, 0, 0) at
+		// (-margin, -margin, -margin): non-zero blocks direct light.
+		std::span<const std::uint8_t> occluders{};
+		// Voxel border around the chunk in `occluders` (bounds the reach of traced lights).
+		int margin{ 0 };
+		// Share of the flood-filled block light's brightness kept as bounced light (0..1).
+		float ambient{ 0.12f };
+		// Maximum number of nearest lights traced per sample point (clamped to 1..16).
+		int maxLights{ 8 };
+	};
+	// As above, with flood-filled `light` (for sky light and bounced light) and direct block light traced to `traced`.
+	void mesh_chunk(const PaddedBlocks& blocks, std::span<const BlockAppearance> appearance, VoxelMesh& out,
+		const PaddedLight& light, const TracedLight& traced);
 }

@@ -170,32 +170,105 @@ fn shooting_star(direction: vec3f) -> f32
 	return streak * u * u * sin(progress * 3.14159) * 14.0;
 }
 
-// The moon: a lit sphere seen as a disc, with dark seas and craters, lit from moonLight so it shows its phase, and a
-// little earthshine on its dark side. Returns radiance, and how much of the sky behind it is covered.
+// Cellular impact craters on a 3D unit sphere: returns (heightDelta, rimBright) where depressed bowls are negative
+// and raised crater rims are positive.
+fn moon_crater_layer(p: vec3f) -> vec2f
+{
+	let base = vec3i(floor(p));
+	var minD = 4.0;
+	var secondD = 4.0;
+	for (var dz = -1; dz <= 1; dz++)
+	{
+		for (var dy = -1; dy <= 1; dy++)
+		{
+			for (var dx = -1; dx <= 1; dx++)
+			{
+				let cell = base + vec3i(dx, dy, dz);
+				let h = vec3f(pcg3(bitcast<vec3u>(cell))) / 4294967295.0;
+				let pt = vec3f(cell) + 0.18 + 0.64 * h;
+				let d = length(pt - p);
+				if (d < minD)
+				{
+					secondD = minD;
+					minD = d;
+				}
+				else if (d < secondD)
+				{
+					secondD = d;
+				}
+			}
+		}
+	}
+	// Smooth bowl inside r < 0.36, crisp raised rim around r ~ 0.38..0.46, flat terrain outside.
+	let bowl = smoothstep(0.0, 0.36, minD);
+	let rim = exp(-pow((minD - 0.39) * 11.0, 2.0));
+	let height = (bowl - 1.0) * 0.55 + rim * 0.22;
+	return vec2f(height, rim);
+}
+
+// The moon: a tidally-locked lit sphere with dark basaltic maria, multi-scale relief-shaded impact craters, crisp
+// anti-aliased limb, realistic Lommel-Seeliger regolith shading (bright right to the edge at full moon, rugged crater
+// shadows along the terminator), and cool earthshine on its night side.
 fn moon(direction: vec3f) -> vec4f
 {
 	let m = frame.moonDirection.xyz;
 	let cosRadius = frame.moonDirection.w;
 	let towards = dot(direction, m);
-	if (towards < cosRadius - 0.002 || frame.moonColour.r + frame.moonColour.g + frame.moonColour.b <= 0.0) { return vec4f(0.0); }
+	let mOn = frame.moonColour.r + frame.moonColour.g + frame.moonColour.b > 0.0;
+	// Keep derivatives in uniform control flow for crisp disc anti-aliasing.
 	let right = normalize(cross(m, vec3f(0.0, 1.0, 0.0)));
 	let up = cross(right, m);
 	let radius = sqrt(max(1.0 - cosRadius * cosRadius, 1e-12));
 	let x = dot(direction, right) / radius;
 	let y = dot(direction, up) / radius;
 	let r2 = x * x + y * y;
-	let cover = 1.0 - smoothstep(0.92, 1.0, r2);
+	let aa = clamp(fwidth(r2) * 1.25, 0.004, 0.08);
+	if (!mOn || towards < cosRadius - 0.004 || r2 >= 1.0) { return vec4f(0.0); }
+
+	let cover = 1.0 - smoothstep(1.0 - aa, 1.0, r2);
 	let z = sqrt(max(1.0 - r2, 0.0));
-	// The surface faces the viewer, so its middle's normal points back along the view.
+	// Local tidally-locked sphere point (so maria and craters never swim as the moon crosses the sky).
+	let local = vec3f(x, y, z);
 	let normal = right * x + up * y - m * z;
-	let lit = smoothstep(-0.04, 0.1, dot(normal, frame.moonLight.xyz));
-	// Surface: broad dark seas and fine craters, fixed to the moon.
-	let surface = normal * 3.2;
-	let seas = smoothstep(0.45, 0.62, fbm(surface));
-	let craters = fbm(normal * 14.0 + vec3f(9.0));
-	let albedo = mix(1.0, 0.45, seas) * (0.82 + 0.3 * craters);
-	let limb = 0.6 + 0.4 * z;
-	let radiance = frame.moonColour.rgb * albedo * limb * (lit + 0.025);
+
+	// Broad lunar maria (dark basaltic plains) warped organically, concentrated slightly toward the upper-left/center.
+	let warp = vec3f(fbm(local * 2.1 + vec3f(3.7, 1.2, 5.4)), fbm(local * 2.1 + vec3f(8.1, 4.9, 2.3)), 0.0) - 0.5;
+	let mariaNoise = fbm((local + warp * 0.45) * 2.4 + vec3f(1.4, -0.8, 2.1));
+	let bias = smoothstep(-0.6, 0.55, local.y * 0.45 - local.x * 0.35);
+	let maria = smoothstep(0.46, 0.64, mariaNoise + bias * 0.14);
+
+	// Multi-scale impact craters with finite-difference normal perturbation for real relief along the terminator.
+	let cLarge = moon_crater_layer(local * 3.8 + vec3f(2.1, 4.7, 1.3));
+	let cMed = moon_crater_layer(local * 9.5 + vec3f(6.4, 1.9, 8.2));
+	let h0 = cLarge.x * 0.65 + cMed.x * 0.35;
+	let eps = 0.015;
+	let cLx = moon_crater_layer((local + vec3f(eps, 0.0, 0.0)) * 3.8 + vec3f(2.1, 4.7, 1.3)).x;
+	let cMx = moon_crater_layer((local + vec3f(eps, 0.0, 0.0)) * 9.5 + vec3f(6.4, 1.9, 8.2)).x;
+	let cLy = moon_crater_layer((local + vec3f(0.0, eps, 0.0)) * 3.8 + vec3f(2.1, 4.7, 1.3)).x;
+	let cMy = moon_crater_layer((local + vec3f(0.0, eps, 0.0)) * 9.5 + vec3f(6.4, 1.9, 8.2)).x;
+	let dhx = ((cLx * 0.65 + cMx * 0.35) - h0) / eps;
+	let dhy = ((cLy * 0.65 + cMy * 0.35) - h0) / eps;
+	// Maria are flooded lava plains (smoother); highlands are heavily cratered.
+	let relief = mix(0.14, 0.04, maria);
+	let bumpN = normalize(normal - right * (dhx * relief) - up * (dhy * relief));
+
+	// Regolith micro-texture & subtle highland/maria colour contrast.
+	let dust = fbm(local * 18.0 + vec3f(11.3, 5.7, 3.1));
+	let highlandCol = vec3f(1.00, 0.98, 0.94) * (0.86 + 0.24 * dust + cLarge.y * 0.14 + cMed.y * 0.10);
+	let mariaCol = vec3f(0.42, 0.45, 0.50) * (0.85 + 0.25 * dust + cMed.y * 0.06);
+	let albedo = mix(highlandCol, mariaCol, maria);
+
+	// Dusty regolith shading: Lommel-Seeliger-like response (bright nearly all the way to the limb at full moon,
+	// crisp crater-shadowed terminator on crescent/gibbous phases).
+	let sunDir = frame.moonLight.xyz;
+	let nlMacro = dot(normal, sunDir);
+	let nlBump = dot(bumpN, sunDir);
+	let macroShadow = smoothstep(-0.04, 0.08, nlMacro);
+	let diffuse = max(nlBump, 0.0) / (max(nlBump, 0.0) + max(z, 0.15) * 0.45 + 0.12);
+	let lit = diffuse * macroShadow * 1.25;
+	let limb = 0.88 + 0.12 * sqrt(z);
+	let earthshine = vec3f(0.55, 0.72, 1.0) * 0.018 * (1.0 - macroShadow);
+	let radiance = frame.moonColour.rgb * albedo * limb * (vec3f(lit) + earthshine);
 	return vec4f(radiance, cover);
 }
 

@@ -37,7 +37,15 @@ struct VoxelOut
 	@location(7) previous: vec4f,
 	@location(8) @interpolate(flat) faceId: u32,	// the quad's face and section, for the texture's u and v directions (tangent_basis)
 	@location(9) @interpolate(flat) section: u32,
+	@location(10) sway: vec3f,	// how far the wind has moved the surface here (in relative), so patterns can stay on it
 };
+
+// Where this point of the surface is in the world before the wind moved it: patterns placed by world position (snow,
+// for one) stay on a swaying surface's texels instead of sliding over them.
+fn anchored_world(in: VoxelOut) -> vec3f
+{
+	return in.relative - in.sway + frame.wrapped.xyz;
+}
 
 // Corner (u, v) for each of the four corners, in counter-clockwise order seen from the face's normal.
 const corners = array<vec2f, 4>(vec2f(0.0, 0.0), vec2f(1.0, 0.0), vec2f(1.0, 1.0), vec2f(0.0, 1.0));
@@ -393,9 +401,17 @@ fn expand(vertex: u32, instance: u32) -> VoxelOut
 		let word = select(packed.y, packed.x, cornerIndex < 2u);
 		light = unpack_light(select(word >> 16u, word & 0xFFFFu, cornerIndex % 2u == 0u));
 	}
+	// Inside the indirect volume its radiance cascades carry this mesh's light from glowing blocks (flag 8: its voxels are
+	// the volume's); the baked block light gives way to them.
+	if ((section.flags & 8u) != 0u)
+	{
+		let inVolume = section.model * vec4f(local, 1.0);
+		light = vec4f(light.rgb * sqrt(max(1.0 - indirect_glow_weight(inVolume.xyz), 0.0)), light.w);
+	}
 
 	var relative = section.model * vec4f(local, 1.0);
 	var previous = section.previousModel * vec4f(local, 1.0);
+	var sway = vec3f(0.0);
 	if (swayClass != 0u && frame.wind.w > 0.5 && (section.flags & 2u) == 0u)
 	{
 		// Blown by the wind, fading out with distance; last frame's offset is taken at last frame's time, for motion vectors.
@@ -404,12 +420,14 @@ fn expand(vertex: u32, instance: u32) -> VoxelOut
 		{
 			let world = relative.xyz + frame.wrapped.xyz;
 			let height = clamp(local.y - base.y, 0.0, 1.0);
-			relative = vec4f(relative.xyz + sway_offset(world, frame.time.x, height, swayClass) * fade, relative.w);
+			sway = sway_offset(world, frame.time.x, height, swayClass) * fade;
+			relative = vec4f(relative.xyz + sway, relative.w);
 			previous = vec4f(previous.xyz + sway_offset(world, frame.time.x - frame.time.y, height, swayClass) * fade, previous.w);
 		}
 	}
 	var out: VoxelOut;
 	out.relative = relative.xyz;
+	out.sway = sway;
 	out.normal = normalize((section.model * vec4f(normal, 0.0)).xyz);
 	out.faceId = face;
 	out.section = instance;
@@ -1009,7 +1027,7 @@ fn wave_swell(p: vec2f, dx: vec2f, dy: vec2f, t: f32, scale: f32) -> vec3f
 // World coordinates across a surface facing `n`: x and z on floors and ceilings, round the sides on walls.
 fn surface_plane(in: VoxelOut, n: vec3f) -> vec2f
 {
-	let world = in.relative + frame.wrapped.xyz;
+	let world = anchored_world(in);
 	return select(vec2f(world.x + world.z, -world.y), world.xz, abs(n.y) >= 0.5);
 }
 
@@ -1046,7 +1064,7 @@ fn surface_opaque(in: VoxelOut, n: vec3f, dist: f32, grad: vec4f, planeGrad: vec
 		tilt *= mix(0.25, 1.0, smoothstep(0.02, 0.35, abs(dot(viewDir, n))));
 		out.height = swell.z;
 	}
-	else if (frame.weather.x > 0.001)
+	else if (precipitation_anywhere())
 	{
 		weather_on_ground(&out, in, n, p, dist, true);
 	}
@@ -1068,15 +1086,35 @@ fn weather_reach(in: VoxelOut, n: vec3f) -> f32
 	return select(smoothstep(0.55, 0.85, in.light.w), open.x, open.y > 0.5);
 }
 
-// Rain and snow on open ground: in rain a surface darkens and turns glossy as it gets wet (tops most), and up close drops
-// splash on its top; in snow its top whitens, patchily in light snow.
+// Rain and snow on open ground, by the weather where the surface is (precipitation_at): in rain a surface darkens and
+// turns glossy as it gets wet (tops most), and up close drops splash on its top; in snow its top turns crisp white a
+// sixteenth of a block (one texel of a block's texture) at a time, patchily in light snow, and up close the snow hangs a
+// texel or few over the top edges of its sides.
 fn weather_on_ground(s: ptr<function, Surface>, in: VoxelOut, n: vec3f, p: vec2f, dist: f32, detail: bool)
 {
-	let reach = weather_reach(in, n) * frame.weather.x;
-	if (reach <= 0.001) { return; }
+	let weather = precipitation_at(in.relative.xz);
+	if (weather.x <= 0.001) { return; }
+	let world = anchored_world(in);
+	// The lip of snow over a side's top edge, where the block's top is open to the sky.
+	var lip = 0.0;
+	if (detail && abs(n.y) < 0.5 && weather.y > 0.001 && dist < 48.0)
+	{
+		let fromTop = 1.0 - fract(world.y);
+		let column = i32(floor(p.x * 16.0));
+		let row = i32(floor(world.y));
+		let depth = (1.0 + floor(lattice_hash(vec3i(column, row, 11)) * 3.0)) / 16.0;
+		if (fromTop < depth)
+		{
+			let above = precipitation_open(in.relative - n * 0.5 + vec3f(0.0, fromTop + 0.5, 0.0));
+			let topSnow = weather.x * weather.y * above.x * above.y;
+			lip = select(0.0, 1.0, lattice_hash(vec3i(column, row, 13)) < topSnow * 1.35) * (1.0 - smoothstep(32.0, 48.0, dist));
+		}
+	}
+	let reach = weather_reach(in, n) * weather.x;
+	if (reach <= 0.001 && lip <= 0.0) { return; }
 	let up = smoothstep(0.5, 0.9, n.y);
-	let rain = reach * (1.0 - frame.weather.y);
-	let snow = reach * frame.weather.y;
+	let rain = reach * (1.0 - weather.y);
+	let snow = reach * weather.y;
 	var albedo = (*s).albedo.rgb;
 	var roughness = (*s).roughness;
 	if (rain > 0.001)
@@ -1099,16 +1137,30 @@ fn weather_on_ground(s: ptr<function, Surface>, in: VoxelOut, n: vec3f, p: vec2f
 			}
 		}
 	}
-	if (snow > 0.001)
+	let cover = max(lip, snow_cover(snow, n, p, dist, detail));
+	if (cover > 0.0)
 	{
-		// Patchy cover in sixteenths of a block (one texel of a block's texture), filling in as the snow thickens.
-		let h = lattice_hash(vec3i(vec2i(floor(p * 16.0)), 7));
-		let cover = smoothstep(h - 0.08, h + 0.08, snow * 1.35) * up;
-		albedo = mix(albedo, vec3f(0.88, 0.91, 0.95), cover);
-		roughness = mix(roughness, 0.85, cover);
+		// Bright, near-white snow, a little bluer in some texels; a few glint (smooth ice crystals) in the light.
+		let shade = lattice_hash(vec3i(vec2i(floor(p * 16.0)), 19));
+		let white = mix(vec3f(0.84, 0.89, 0.97), vec3f(0.97, 0.98, 1.0), smoothstep(0.15, 0.6, shade));
+		albedo = mix(albedo, white, cover);
+		roughness = mix(roughness, select(0.7, 0.28, shade > 0.94), cover);
 	}
 	(*s).albedo = vec4f(albedo, (*s).albedo.a);
 	(*s).roughness = roughness;
+}
+
+// How much of a surface facing `n` this much falling snow (how heavy, times how much reaches it) covers: tops only. Each
+// texel is snow or not (filling in as the snow thickens), with hard edges like the block's own pixels; far off, where a
+// texel is under a pixel, it is the share of them instead, so it does not shimmer.
+fn snow_cover(snow: f32, n: vec3f, p: vec2f, dist: f32, detail: bool) -> f32
+{
+	let up = smoothstep(0.5, 0.9, n.y);
+	if (snow <= 0.001 || up <= 0.0) { return 0.0; }
+	let h = lattice_hash(vec3i(vec2i(floor(p * 16.0)), 7));
+	let hard = select(0.0, 1.0, h < snow * 1.35);
+	let soft = clamp(snow * 1.35, 0.0, 1.0);
+	return mix(hard, soft, select(1.0, smoothstep(40.0, 90.0, dist), detail)) * up;
 }
 
 // A stable random value in 0..1 for a lattice cell (PCG-style integer hash).
@@ -1171,7 +1223,7 @@ fn surface_scaled(in: VoxelOut, n: vec3f, cellScale: f32) -> Surface
 		tilt *= mix(0.25, 1.0, smoothstep(0.02, 0.35, abs(dot(viewDir, n))));
 		out.height = swell.z;
 	}
-	else if (frame.weather.x > 0.001)
+	else if (precipitation_anywhere())
 	{
 		weather_on_ground(&out, in, n, p, 1e9, false);
 	}
@@ -1302,7 +1354,8 @@ fn surface_translucent(in: VoxelOut, n: vec3f) -> Surface
 		tilt *= mix(0.25, 1.0, smoothstep(0.02, 0.35, abs(dot(viewDir, n))));
 		out.height = swell.z;
 		// Expanding raindrop ripples and impact splashes on open-sky water during rain (none during snow or under cover).
-		let rain = frame.weather.x * (1.0 - frame.weather.y) * weather_reach(in, n)
+		let here = precipitation_at(in.relative.xz);
+		let rain = here.x * (1.0 - here.y) * weather_reach(in, n)
 			* (1.0 - smoothstep(22.0, 56.0, dist));
 		if (isWaterVolume && rain > 0.005 && abs(n.y) > 0.5)
 		{
@@ -1338,7 +1391,7 @@ fn diffuse_light(in: VoxelOut, quadNormal: vec3f, n: vec3f, occlusion: f32) -> v
 	let block = in.light.rgb;
 	let voxelGate = smoothstep(0.0, 0.06, max(block.r, max(block.g, block.b)));
 	let points = point_lighting_shaded_geom(in.relative, quadNormal, n, voxelGate);
-	let blockLight = block * block * frame.lighting.x * mix(0.5, 1.0, in.ambient) * points.w;
+	let blockLight = block_light_radiance(block) * mix(0.5, 1.0, in.ambient) * points.w;
 	return ambient + blockLight + points.rgb;
 }
 
@@ -1549,7 +1602,7 @@ fn relief_distant(in: VoxelOut, material: Material, dist: f32, uvGrad: vec4f) ->
 		let sunRatio = clamp(seen / max(topNl, 0.05), 0.0, 2.5) * pits * (1.0 - dipVar * 0.45);
 
 		// Diffuse sky/ambient loss from vertical walls and micro-pits.
-		let meanAmb = mix(1.0 - 0.12 * depthFactor, 0.72, wall);
+		let meanAmb = mix(1.0 - 0.12 * depthFactor, 0.4, wall);
 
 		amb *= mix(1.0, clamp(meanAmb - dipVar * 0.22 * depthFactor, 0.58, 1.0), gf);
 		gain = mix(1.0, sunRatio, gf);
@@ -1677,16 +1730,19 @@ fn shade_voxel_scaled(in: VoxelOut, s: Surface, lodFactor: f32) -> SceneSurface
 		let reach = sun_light(in.relative, in.normal) * smoothstep(0.05, 0.45, in.light.w);
 		if (any(reach > vec3f(0.0)))
 		{
-			var spec = vec3f(0.0);
-			if (isWater) { spec = ggx_specular(n, v, sun, roughness, f0); }
-			colour += frame.sunColour.rgb * reach * (diffuseColour * nl * mix(0.55, 1.0, ambient) + spec);
+			colour += frame.sunColour.rgb * reach * (diffuseColour * nl * mix(0.55, 1.0, ambient));
+			if (isWater)
+			{
+				let rawSpec = ggx_specular(n, v, sun, roughness, f0) * frame.sunColour.rgb * reach;
+				colour += rawSpec / (1.0 + rawSpec * 0.85);
+			}
 		}
 	}
 	let skyLight = sky_light_factor(in.light.w);
 	let hemisphere = mix(0.45, 1.0, shadeN.y * 0.5 + 0.5);
 	let sky = frame.ambient.rgb * hemisphere * occlusion * skyLight;
 	let block = in.light.rgb;
-	let blockLight = block * block * frame.lighting.x * mix(0.5, 1.0, in.ambient);
+	let blockLight = block_light_radiance(block) * mix(0.5, 1.0, in.ambient);
 	colour += diffuseColour * (sky + blockLight);
 
 	let envFresnel = fresnel_schlick_rough(nv, f0, roughness);
@@ -1842,7 +1898,7 @@ fn fs_voxel_translucent(in: VoxelOut) -> @location(0) vec4f
 	let reach = select(0.0, sun_visibility(in.relative, geometric) * smoothstep(0.05, 0.45, in.light.w), dot(n, sun) > 0.0);
 	let ambient = indirect_light(in.relative, geometric, n, frame.ambient.rgb * skyLight, 1.0);
 	let lightOnSurface = ambient + frame.sunColour.rgb * reach * max(dot(geometric, sun), 0.0)
-		+ in.light.rgb * in.light.rgb * frame.lighting.x;
+		+ block_light_radiance(in.light.rgb);
 
 	let t = frame.time.x;
 	let worldPos = in.relative + frame.wrapped.xyz;
