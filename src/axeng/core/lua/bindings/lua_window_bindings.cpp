@@ -559,6 +559,11 @@ void ax::lua::bindings::setup_window_bindings(Application& app, sol::state& stat
 		{
 			app.window()->set_fixed_update_rate(std::clamp(rate, 1.0, 1000.0));
 		};
+	window_table["set_uncapped_render"] =
+		[&app](bool enabled)
+		{
+			app.window()->set_uncapped_render(enabled);
+		};
 	window_table["set_position"] =
 		[&app](int x, int y)
 		{

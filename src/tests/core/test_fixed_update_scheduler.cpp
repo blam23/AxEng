@@ -69,3 +69,15 @@ TEST(FixedUpdateScheduler, LongRunRetainsFractionalDeadlinesWithoutExtraTicks)
 	EXPECT_NEAR(scheduler.wait_seconds(), 1.0 / 60.0, 1e-9);
 	EXPECT_DOUBLE_EQ(scheduler.discarded_seconds(), 0.0);
 }
+
+TEST(FixedUpdateScheduler, AlphaTracksFractionalProgressBetweenTicks)
+{
+	ax::FixedUpdateScheduler scheduler{ 60.0 };
+	EXPECT_DOUBLE_EQ(scheduler.alpha(), 0.0);
+	EXPECT_EQ(scheduler.advance(0.25 / 60.0), 0u);
+	EXPECT_NEAR(scheduler.alpha(), 0.25, 1e-12);
+	EXPECT_EQ(scheduler.advance(0.50 / 60.0), 0u);
+	EXPECT_NEAR(scheduler.alpha(), 0.75, 1e-12);
+	EXPECT_EQ(scheduler.advance(0.50 / 60.0), 1u);
+	EXPECT_NEAR(scheduler.alpha(), 0.25, 1e-12);
+}
