@@ -120,6 +120,8 @@ namespace ax
 		// next fixed update, allowing smooth rendering at native display refresh rates.
 		void set_uncapped_render(bool enabled) noexcept { m_uncappedRender = enabled; }
 		bool uncapped_render() const noexcept { return m_uncappedRender; }
+		// Fraction [0, 1] between the previous and next fixed update for presentation interpolation (1.0 when capped).
+		double fixed_update_alpha() const noexcept { return m_fixedUpdateAlpha; }
 		const WindowLoopStatistics& loop_statistics() const noexcept { return m_loopStatistics; }
 		// Called on the window thread: `acquire` before the loop runs fixed updates (and the input events handled
 		// between catch-up updates) or deferred functions, and `release` after them. The lock is free while the
@@ -412,6 +414,7 @@ namespace ax
 		bool run_wgpu_render_pass(double delta, std::future<wgpu::SurfaceTexture> surfaceFuture);
 		double m_fixedUpdateRate{};
 		bool m_uncappedRender{};
+		double m_fixedUpdateAlpha{ 1.0 };
 		std::function<void()> m_acquireApplication{};
 		std::function<void(bool)> m_releaseApplication{};
 		std::atomic<bool> m_suspended{};

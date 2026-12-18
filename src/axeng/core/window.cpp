@@ -2621,6 +2621,7 @@ void ax::Window::run_loop()
 		const auto steps{ m_fixedUpdateRate > 0.0 ? scheduler.advance(elapsed) : 1u };
 		m_loopStatistics.discardedSeconds = scheduler.discarded_seconds();
 		const bool uncapped{ m_uncappedRender && m_fixedUpdateRate > 0.0 };
+		m_fixedUpdateAlpha = uncapped ? scheduler.alpha() : 1.0;
 		const bool activeWindow{ !glfwWindowShouldClose(m_window)
 			&& !(m_fixedUpdateRate > 0.0 && window_is_iconified(m_window)) };
 		if (steps > 0 || (uncapped && activeWindow)) application.acquire();
