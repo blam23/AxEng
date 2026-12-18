@@ -32,19 +32,19 @@ fn depth_similarity(a: f32, b: f32) -> f32
 	return fourth * fourth;
 }
 
-// Non-negative C2-continuous cubic B-spline weights for offsets (-1, 0, +1, +2) at fractional position f in [0, 1).
-// Eliminates bilinear grid/diamond blockiness when upscaling quarter-resolution clouds without ringing.
-fn bspline_weights(f: f32) -> vec4f
+// Interpolating Catmull-Rom cubic weights for offsets (-1, 0, +1, +2) at fractional position f in [0, 1).
+// Preserves crisp cloud silhouettes without the low-pass blur of cubic B-spline; clamped to the 2x2 neighbourhood
+// below so negative lobes never ring or overshoot.
+fn catmull_rom_weights(f: f32) -> vec4f
 {
 	let f2 = f * f;
 	let f3 = f2 * f;
-	let omt = 1.0 - f;
 	return vec4f(
-		omt * omt * omt,
-		3.0 * f3 - 6.0 * f2 + 4.0,
-		-3.0 * f3 + 3.0 * f2 + 3.0 * f + 1.0,
-		f3
-	) * (1.0 / 6.0);
+		-0.5 * f + f2 - 0.5 * f3,
+		1.0 - 2.5 * f2 + 1.5 * f3,
+		0.5 * f + 2.0 * f2 - 1.5 * f3,
+		-0.5 * f2 + 0.5 * f3
+	);
 }
 
 @fragment
@@ -76,41 +76,16 @@ fn fs_cloud_upsample(in: CloudUpsampleOut) -> @location(0) vec4f
 	let position = in.position.xy / scale - 0.5;
 	let base = vec2i(floor(position));
 	let f = position - floor(position);
-	let wx = bspline_weights(f.x);
-	let wy = bspline_weights(f.y);
-
-	// Fast 4-tap hardware bilinear cubic B-spline for open sky pixels (away from geometry depth edges): mathematically
-	// identical to the 16-tap B-spline at a fraction of the texture fetch cost.
-	if (fullDepth <= 1e-6)
-	{
-		let c0 = textureLoad(cloudDepth, clamp(base + vec2i(-1, -1), vec2i(0), halfSize - 1), 0).r;
-		let c1 = textureLoad(cloudDepth, clamp(base + vec2i(2, -1), vec2i(0), halfSize - 1), 0).r;
-		let c2 = textureLoad(cloudDepth, clamp(base + vec2i(-1, 2), vec2i(0), halfSize - 1), 0).r;
-		let c3 = textureLoad(cloudDepth, clamp(base + vec2i(2, 2), vec2i(0), halfSize - 1), 0).r;
-		let cc = textureLoad(cloudDepth, clamp(base, vec2i(0), halfSize - 1), 0).r;
-		if (max(max(max(c0, c1), max(c2, c3)), cc) <= 1e-5)
-		{
-			let invHalf = 1.0 / vec2f(halfSize);
-			let gx0 = wx.x + wx.y;
-			let gx1 = wx.z + wx.w;
-			let gy0 = wy.x + wy.y;
-			let gy1 = wy.z + wy.w;
-			let u0 = (f32(base.x) - 0.5 + wx.y / gx0) * invHalf.x;
-			let u1 = (f32(base.x) + 1.5 + wx.w / gx1) * invHalf.x;
-			let v0 = (f32(base.y) - 0.5 + wy.y / gy0) * invHalf.y;
-			let v1 = (f32(base.y) + 1.5 + wy.w / gy1) * invHalf.y;
-			let fast = (textureSampleLevel(cloudImage, cloudSampler, vec2f(u0, v0), 0.0) * gx0
-				+ textureSampleLevel(cloudImage, cloudSampler, vec2f(u1, v0), 0.0) * gx1) * gy0
-				+ (textureSampleLevel(cloudImage, cloudSampler, vec2f(u0, v1), 0.0) * gx0
-				+ textureSampleLevel(cloudImage, cloudSampler, vec2f(u1, v1), 0.0) * gx1) * gy1;
-			return vec4f(max(fast.rgb, vec3f(0.0)), clamp(fast.a, 0.0, 1.0));
-		}
-	}
+	let wx = catmull_rom_weights(f.x);
+	let wy = catmull_rom_weights(f.y);
 
 	var sum = vec4f(0.0);
 	var total = 0.0;
 	var best = vec4f(0.0);
 	var bestSimilarity = 0.0;
+	var lo = vec4f(1e9);
+	var hi = vec4f(-1e9);
+	var anyCenter = false;
 	for (var dy = -1; dy <= 2; dy++)
 	{
 		let wyTap = wy[dy + 1];
@@ -120,6 +95,12 @@ fn fs_cloud_upsample(in: CloudUpsampleOut) -> @location(0) vec4f
 			let tapDepth = textureLoad(cloudDepth, tap, 0).r;
 			let similarity = depth_similarity(tapDepth, fullDepth);
 			let sample = textureLoad(cloudImage, tap, 0);
+			if (dx >= 0 && dx <= 1 && dy >= 0 && dy <= 1 && similarity > 0.3)
+			{
+				lo = min(lo, sample);
+				hi = max(hi, sample);
+				anyCenter = true;
+			}
 			let weight = wx[dx + 1] * wyTap * similarity;
 			sum += sample * weight;
 			total += weight;
@@ -133,6 +114,7 @@ fn fs_cloud_upsample(in: CloudUpsampleOut) -> @location(0) vec4f
 	var res = best;
 	if (total > 0.05) { res = sum / total; }
 	else if (bestSimilarity < 0.3 && fullDepth > 1e-6) { res = vec4f(0.0); }
+	if (anyCenter) { res = clamp(res, lo, hi); }
 	let outColour = max(res.rgb, vec3f(0.0));
 	let outAlpha = clamp(res.a, 0.0, 1.0);
 	if (outAlpha <= 0.001) { discard; return vec4f(0.0); }

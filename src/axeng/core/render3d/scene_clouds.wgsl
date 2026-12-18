@@ -45,12 +45,12 @@ fn sample_cloud(p: vec3f, baseY: f32, thickness: f32, detailed: bool) -> f32
 	{
 		let cell = textureSampleLevel(cloudShadowMap, cloudShadowSampler, mapUv, 0.0);
 		if (cell.r <= 0.001) { return 0.0; }
-		let detailWeight = select(0.0, 1.0 - smoothstep(450.0, 1200.0, sqrt(horizDist2)), detailed);
+		let detailWeight = select(0.0, 1.0 - smoothstep(700.0, 1800.0, sqrt(horizDist2)), detailed);
 		let density = max(cell.g, 0.01);
 		let base = clamp(cell.r / density, 0.0, 1.0);
 		return cloud_density_from_base(base, noiseXZ, hNorm, detailWeight, density, cell.a);
 	}
-	let detailWeight = select(0.0, 1.0 - smoothstep(450.0, 1200.0, sqrt(horizDist2)), detailed);
+	let detailWeight = select(0.0, 1.0 - smoothstep(700.0, 1800.0, sqrt(horizDist2)), detailed);
 	return cloud_density_3d_weighted(noiseXZ, hNorm, detailWeight);
 }
 
@@ -160,29 +160,81 @@ fn rain_veils(rayDir: vec3f, sceneDist: f32, baseY: f32, maxDist: f32, dither: f
 	return vec4f(colour, 1.0 - transmittance);
 }
 
-// 4-step exponentially-spaced sun march for local crevice self-shadowing AND deep whole-cloud shadows.
-// Uses a 3-octave multi-scattering Beer-Lambert approximation (Hillaire/Wrenninge) so thick bellies turn deeply
-// shadowed while sunlit ridges stay bright and luminous.
-fn cloud_sun_energy(p: vec3f, sunDir: vec3f, baseY: f32, thickness: f32, extinction: f32, phaseVal: f32) -> f32
+// High-altitude cirrus streaks and dappled altocumulus/cirrocumulus patches on an analytical upper layer above the
+// main cumulus deck. Cheap (single plane intersection, no raymarch) and composited behind the volumetric cumulus.
+fn high_altitude_clouds(rayDir: vec3f, sceneDist: f32, highY: f32, coverage: f32, sunDir: vec3f, phaseVal: f32, sunLift: f32, twilightBase: vec3f) -> vec4f
 {
-	const offsets = array<f32, 4>(0.07, 0.22, 0.52, 1.05);
-	const weights = array<f32, 4>(0.11, 0.21, 0.36, 0.68);
+	if (rayDir.y <= 0.025 || highY <= 0.0 || coverage <= 0.02) { return vec4f(0.0); }
+	let t = highY / rayDir.y;
+	let maxHigh = 7500.0;
+	if (t >= sceneDist || t >= maxHigh) { return vec4f(0.0); }
+	let p = rayDir * t;
+	let localCoverage = cloud_weather(p.xz).x;
+	if (localCoverage <= 0.02) { return vec4f(0.0); }
+	// World-locked modulo 4096 (exact same periodic domain as the main deck so it never jumps or slides with the camera).
+	let xz = p.xz + frame.cloudStyle.zw;
+
+	// 1. Dappled altocumulus / cirrocumulus wavelets: fine rippled puffs masked into distinct sky patches.
+	let patchMask = smoothstep(0.56, 0.82, cloud_noise2(xz * (1.0 / 512.0) + vec2f(4.2, 9.8), 8) * 0.65
+		+ cloud_noise2(xz * (1.0 / 256.0) + vec2f(1.3, 6.1), 16) * 0.35);
+	// Exact integer cycles per 4096 blocks (24 along X and Y -> diagonal wavelets) so the wave wraps seamlessly.
+	let wavePhase = (xz.x + xz.y) * (2.0 * pi * 24.0 / 4096.0) + cloud_noise2(xz * (1.0 / 128.0), 32) * 3.2;
+	let wave = sin(wavePhase) * 0.5 + 0.5;
+	let puffs = cloud_noise2(xz * (1.0 / 32.0) + vec2f(2.7, 5.4), 128) * 0.6
+		+ cloud_noise2(xz * (1.0 / 16.0) + vec2f(8.1, 1.9), 256) * 0.4;
+	let alto = patchMask * smoothstep(0.48, 0.74, puffs * 0.72 + wave * 0.28) * 0.54;
+
+	// 2. Wispy high cirrus streaks: gently curved by a broad 512-block swirl so they flow organically instead of straight lines.
+	let swirlX = (cloud_noise2(xz * (1.0 / 512.0) + vec2f(11.1, 3.7), 8) - 0.5) * 140.0;
+	let swirlY = (cloud_noise2(xz * (1.0 / 512.0) + vec2f(2.9, 14.3), 8) - 0.5) * 140.0;
+	let c0 = cloud_noise2_aniso(vec2f((xz.x + swirlX) * (1.0 / 256.0), (xz.y + swirlY) * (1.0 / 128.0)), 16, 32);
+	let c1 = cloud_noise2_aniso(vec2f((xz.x + swirlX * 0.6) * (1.0 / 128.0) + 5.2, (xz.y + swirlY * 0.6) * (1.0 / 64.0) + 2.3), 32, 64);
+	let cirrusMask = smoothstep(0.54, 0.80, cloud_noise2(xz * (1.0 / 1024.0) + vec2f(7.5, 2.1), 4));
+	let cirrus = cirrusMask * smoothstep(0.60, 0.88, c0 * 0.58 + c1 * 0.42) * 0.36;
+
+	let rawAlpha = clamp((alto + cirrus) * smoothstep(0.02, 0.35, localCoverage), 0.0, 0.72);
+	if (rawAlpha <= 0.002) { return vec4f(0.0); }
+
+	let horizonFade = smoothstep(0.025, 0.16, rayDir.y) * (1.0 - smoothstep(maxHigh * 0.55, maxHigh * 0.98, t));
+	let alpha = rawAlpha * horizonFade;
+	if (alpha <= 0.002) { return vec4f(0.0); }
+
+	// High ice clouds catch bright direct sun, silver lining, and warm sunset glow.
+	let direct = frame.sunColour.rgb * (0.85 + phaseVal * 1.45) * sunLift;
+	let ambient = frame.skyZenith.rgb * 0.42 + frame.skyHorizon.rgb * 0.48 + frame.ambient.rgb * 0.35 + twilightBase * 0.55;
+	let lit = direct + ambient;
+	let fogT = fog_transmittance(p);
+	let colour = mix(sky_colour(rayDir), lit, mix(0.45, 1.0, fogT));
+	return vec4f(colour * alpha, alpha);
+}
+
+// 6-step exponentially-spaced sun march for crisp per-lobe cauliflower self-shadowing AND deep whole-cloud shadows.
+// Uses a 3-octave multi-scattering Beer-Lambert approximation (Hillaire/Wrenninge) with forward-modulated powder so
+// thick bellies turn deeply shadowed while sunlit lobes and backlit rims stay crisp and luminous.
+fn cloud_sun_energy(p: vec3f, sunDir: vec3f, baseY: f32, thickness: f32, extinction: f32, phaseVal: f32, cosTheta: f32) -> f32
+{
+	const offsets = array<f32, 6>(0.025, 0.065, 0.14, 0.28, 0.54, 1.05);
+	const weights = array<f32, 6>(0.035, 0.065, 0.11, 0.19, 0.32, 0.58);
+	// Keep self-shadow optical depth balanced when cloud slabs are tall so sunlit faces stay crisp white while deep
+	// bellies still build rich contrast.
+	let shadowThickness = min(thickness, 125.0);
 	var optical = 0.0;
-	for (var i = 0; i < 4; i++)
+	for (var i = 0; i < 6; i++)
 	{
 		let sp = p + sunDir * (offsets[i] * thickness);
 		var d = 0.0;
-		if (i < 2) { d = sample_cloud(sp, baseY, thickness, i == 0); }
+		if (i < 3) { d = sample_cloud(sp, baseY, thickness, i < 2); }
 		else { d = sample_cloud_coarse(sp, baseY, thickness); }
-		optical += d * (weights[i] * thickness * extinction);
+		optical += d * (weights[i] * shadowThickness * extinction * 0.72);
 	}
-	// Multi-scattering octaves: sharp direct Beer-Lambert + softer deeper bounces.
-	let direct = exp(-optical) * (0.55 + phaseVal * 2.6);
-	let scatter2 = exp(-optical * 0.28) * 0.32 * (0.7 + phaseVal * 0.7);
-	let scatter3 = exp(-optical * 0.07) * 0.10;
-	// Powder term: darkens deep flat interiors slightly relative to puffy sunlit rims.
-	let powder = 1.0 - 0.55 * exp(-optical * 2.2);
-	return (direct + scatter2 + scatter3) * mix(0.65, 1.0, powder);
+	// Multi-scattering octaves: bright direct Beer-Lambert + luminous deeper bounces.
+	let direct = exp(-optical) * (0.60 + phaseVal * 3.1);
+	let scatter2 = exp(-optical * 0.26) * 0.48 * (0.72 + phaseVal * 0.85);
+	let scatter3 = exp(-optical * 0.07) * 0.16;
+	// Powder term: adds depth to shadowed crevices without dulling bright sunlit tops or silver linings.
+	let powder = 1.0 - 0.45 * exp(-optical * 2.0);
+	let powderMix = mix(0.72, 1.0, mix(powder, 1.0, smoothstep(0.35, 0.95, cosTheta)));
+	return (direct + scatter2 + scatter3) * powderMix;
 }
 
 @fragment
@@ -226,7 +278,10 @@ fn fs_clouds(in: CloudOut) -> CloudTargets
 
 	let topY = baseY + thickness;
 	let maxDist = 5200.0;
-	let dither = pixel_noise(in.position.xy);
+	// Low-discrepancy golden-ratio temporal dither: consecutive frames stratify opposite halves of each step so
+	// temporal resolve converges in a couple of frames without flickering on small/edge clouds.
+	let spatialNoise = fract(52.9829189 * fract(dot(in.position.xy, vec2f(0.06711056, 0.00583715))));
+	let dither = fract(spatialNoise + 0.61803399 * (frame.time.z % 64.0));
 	let veils = rain_veils(rayDir, sceneDist, baseY, maxDist, dither);
 	out.colour = veils;
 
@@ -251,43 +306,33 @@ fn fs_clouds(in: CloudOut) -> CloudTargets
 	if (tExit <= tEnter || tEnter >= maxDist) { return out; }
 
 	let span = tExit - tEnter;
-	let steps = clamp(i32(span / 18.0), 12, 20);
-	let stepLen = min(span / f32(steps), 200.0);
-
 	let sunDir = frame.sunDirection.xyz;
 	let cosTheta = dot(rayDir, sunDir);
 	let phaseVal = cloud_phase(cosTheta);
 	// Sunlit right down to the horizon (and a little past it, for high clouds), so they catch a sunset.
 	let sunLift = smoothstep(-0.14, 0.03, sunDir.y);
 
-	// High-contrast cloud lighting: bright sunlit tops, deep cool sky-shadowed undersides, darker where the weather is
-	// heavier.
-	let extinction = 0.14;
+	// High-contrast cloud lighting: crisp sunlit cauliflower tops, deep cool sky-shadowed undersides, darker where the
+	// weather is heavier.
+	let extinction = 0.22;
 	let twilightBase = twilight_glow(rayDir);
 	let lightningGlow = frame.weather.w;
 	let lightningOrigin = frame.lightningPos.xyz;
 
+	// Distance-proportional marching: nearby clouds (even near the edge of the screen where oblique rays have long
+	// slab spans) always get fine ~9..16 block steps so small puffs never flicker between hit and miss, while distant
+	// stretches expand cleanly within a fixed step budget.
 	var transmittance = 1.0;
 	var scattered = vec3f(0.0);
-	var t = tEnter + dither * stepLen;
-	var skipped = false;
+	let initStep = clamp(max(tEnter * 0.018, span / 48.0), 8.0, 22.0);
+	var t = tEnter + dither * initStep;
 
-	for (var i = 0; i < steps; i++)
+	for (var i = 0; i < 48; i++)
 	{
 		if (t >= tExit || transmittance < 0.01) { break; }
-		var p = rayDir * t;
-		var density = sample_cloud(p, baseY, thickness, true);
-		if (density > 0.002)
-		{
-			// If we crossed into a cloud during a 2x empty-space stride, step back once to catch the near edge cleanly.
-			if (skipped)
-			{
-				skipped = false;
-				t -= stepLen;
-				p = rayDir * t;
-				density = sample_cloud(p, baseY, thickness, true);
-			}
-		}
+		let stepLen = min(clamp(t * 0.020, 9.0, 75.0), tExit - t);
+		let p = rayDir * t;
+		let density = sample_cloud(p, baseY, thickness, true);
 		if (density > 0.002)
 		{
 			let horizDist2 = dot(p.xz, p.xz);
@@ -298,19 +343,19 @@ fn fs_clouds(in: CloudOut) -> CloudTargets
 			// Heavier than the weather the scene is lit for (the environment's darkness), a cloud is darker still: the
 			// sun and sky dim under a storm overhead, but a storm afar is seen under a fair sky.
 			let heavier = max(darkness - frame.cloudStyle.y, 0.0);
-			let directLight = frame.sunColour.rgb * (1.55 - darkness * 0.55) * (1.0 - heavier * 0.8);
-			let ambientTop = (frame.skyZenith.rgb * 0.45 + frame.skyHorizon.rgb * 0.42 + frame.ambient.rgb * 0.45) * (1.0 - darkness * 0.58) * (1.0 - heavier * 0.5);
-			let ambientBottom = (frame.skyZenith.rgb * 0.16 + frame.groundColour.rgb * 0.14 + frame.ambient.rgb * 0.28) * (1.0 - darkness * 0.72) * (1.0 - heavier * 0.6);
+			let directLight = frame.sunColour.rgb * (1.85 - darkness * 0.65) * (1.0 - heavier * 0.8);
+			let ambientTop = (frame.skyZenith.rgb * 0.52 + frame.skyHorizon.rgb * 0.48 + frame.ambient.rgb * 0.52) * (1.0 - darkness * 0.58) * (1.0 - heavier * 0.5);
+			let ambientBottom = (frame.skyZenith.rgb * 0.20 + frame.groundColour.rgb * 0.16 + frame.ambient.rgb * 0.32) * (1.0 - darkness * 0.72) * (1.0 - heavier * 0.6);
 			let twilight = twilightBase * (0.5 - darkness * 0.4);
 
 			// 3D sun self-shadowing + multi-scattering.
-			let sunEnergy = cloud_sun_energy(p, sunDir, baseY, thickness, extinction, phaseVal);
+			let sunEnergy = cloud_sun_energy(p, sunDir, baseY, thickness, extinction, phaseVal, cosTheta);
 			let direct = directLight * sunEnergy * sunLift;
 
 			// Sky ambient occlusion: coarse density above shadows deep cloud bellies from overhead sky light.
-			let aboveDensity = sample_cloud_coarse(p + vec3f(0.0, thickness * 0.22, 0.0), baseY, thickness);
-			let skyAo = exp(-aboveDensity * 1.4) * mix(0.45, 1.0, smoothstep(0.0, 0.75, hNorm));
-			let ambient = mix(ambientBottom, ambientTop, smoothstep(0.0, 0.85, hNorm)) * mix(0.45, 1.0, skyAo)
+			let aboveDensity = sample_cloud_coarse(p + vec3f(0.0, thickness * 0.18, 0.0), baseY, thickness);
+			let skyAo = exp(-aboveDensity * 1.65) * mix(0.38, 1.0, smoothstep(0.0, 0.72, hNorm));
+			let ambient = mix(ambientBottom, ambientTop, smoothstep(0.0, 0.85, hNorm)) * mix(0.42, 1.0, skyAo)
 				+ twilight * mix(0.5, 1.0, skyAo);
 
 			var sampleLight = direct + ambient;
@@ -330,28 +375,29 @@ fn fs_clouds(in: CloudOut) -> CloudTargets
 			let integ = 1.0 - stepTrans;
 			scattered += transmittance * sampleLight * integ;
 			transmittance *= stepTrans;
-			t += stepLen;
 		}
-		else if (transmittance > 0.999)
-		{
-			skipped = true;
-			t += stepLen * 2.0;
-		}
-		else
-		{
-			t += stepLen;
-		}
+		t += stepLen;
 	}
 
 	let alpha = 1.0 - transmittance;
-	if (alpha <= 0.001) { return out; }
+	var clouds = vec4f(0.0);
+	if (alpha > 0.001)
+	{
+		// Blend distant clouds smoothly into the horizon sky colour so they vanish cleanly into distance fog.
+		let midDist = min(tEnter + span * 0.35, maxDist);
+		let horizonFade = 1.0 - smoothstep(maxDist * 0.45, maxDist * 0.98, midDist);
+		let fogT = fog_transmittance(rayDir * midDist);
+		let fogged = mix(sky_colour(rayDir) * alpha, scattered, mix(0.35, 1.0, fogT));
+		clouds = vec4f(fogged * horizonFade, alpha * horizonFade);
+	}
 
-	// Blend distant clouds smoothly into the horizon sky colour so they vanish cleanly into distance fog.
-	let midDist = min(tEnter + span * 0.35, maxDist);
-	let horizonFade = 1.0 - smoothstep(maxDist * 0.45, maxDist * 0.98, midDist);
-	let fogT = fog_transmittance(rayDir * midDist);
-	let fogged = mix(sky_colour(rayDir) * alpha, scattered, mix(0.35, 1.0, fogT));
-	let clouds = vec4f(fogged * horizonFade, alpha * horizonFade);
+	// Composite high-altitude cirrus and altocumulus behind the volumetric cumulus deck.
+	if (clouds.a < 0.995)
+	{
+		let high = high_altitude_clouds(rayDir, sceneDist, topY + 260.0, coverage, sunDir, phaseVal, sunLift, twilightBase);
+		clouds = clouds + high * (1.0 - clouds.a);
+	}
+	if (clouds.a <= 0.001) { return out; }
 
 	// The rain veils hang below the base: in front of the clouds from beneath them, behind them from above.
 	if (baseY > 0.0) { out.colour = veils + clouds * (1.0 - veils.a); }

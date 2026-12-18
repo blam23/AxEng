@@ -183,16 +183,32 @@ fn cloud_hash2(cell: vec2i, period: i32) -> f32
 	return f32((h ^ (h >> 16u)) & 0xFFFFu) / 65535.0;
 }
 
-fn cloud_noise2(p: vec2f, period: i32) -> f32
+// Anisotropic tileable 2D value noise, periodic in (periodX, periodY) cells (powers of two) so 4096-block domains wrap
+// seamlessly even when stretched along one axis (e.g. wispy cirrus streaks).
+fn cloud_hash2_aniso(cell: vec2i, periodX: i32, periodY: i32) -> f32
+{
+	let wx = bitcast<u32>(cell.x) & u32(periodX - 1);
+	let wy = bitcast<u32>(cell.y) & u32(periodY - 1);
+	var h = wx * 374761393u + wy * 668265263u + u32(periodX + periodY * 17) * 1442695041u;
+	h = (h ^ (h >> 13u)) * 1274126177u;
+	return f32((h ^ (h >> 16u)) & 0xFFFFu) / 65535.0;
+}
+
+fn cloud_noise2_aniso(p: vec2f, periodX: i32, periodY: i32) -> f32
 {
 	let cell = vec2i(floor(p));
 	let f = fract(p);
 	let u = f * f * (3.0 - 2.0 * f);
-	let a = cloud_hash2(cell, period);
-	let b = cloud_hash2(cell + vec2i(1, 0), period);
-	let c = cloud_hash2(cell + vec2i(0, 1), period);
-	let d = cloud_hash2(cell + vec2i(1, 1), period);
+	let a = cloud_hash2_aniso(cell, periodX, periodY);
+	let b = cloud_hash2_aniso(cell + vec2i(1, 0), periodX, periodY);
+	let c = cloud_hash2_aniso(cell + vec2i(0, 1), periodX, periodY);
+	let d = cloud_hash2_aniso(cell + vec2i(1, 1), periodX, periodY);
 	return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+fn cloud_noise2(p: vec2f, period: i32) -> f32
+{
+	return cloud_noise2_aniso(p, period, period);
 }
 
 // The weather over the clouds at a camera-relative XZ: x coverage, y density, z darkness, w precipitation. From the
@@ -239,11 +255,11 @@ fn precipitation_at(relativeXZ: vec2f) -> vec2f
 }
 
 // How far up the deck the clouds reach for this weather (1 the whole deck): with a weather map the deck spans every
-// kind of cloud, and fair-weather clouds keep to its lower part while overcast and storm clouds tower through it.
+// kind of cloud, and fair-weather clouds still reach well up into towering cumulus while storms tower to the very top.
 fn cloud_top_scale(weather: vec4f) -> f32
 {
 	if (frame.cloudWeather.w < 0.5) { return 1.0; }
-	return mix(0.5, 1.0, smoothstep(0.5, 0.95, weather.x));
+	return mix(0.75, 1.0, smoothstep(0.5, 0.95, weather.x));
 }
 
 // 2D base cloud density at a wrapped cloud-space XZ coordinate (period 4096 blocks), for a coverage (0..1).
@@ -263,14 +279,12 @@ fn cloud_base_density(cloudXZ: vec2f, coverage: f32) -> f32
 }
 
 // How much cloud is overhead at a camera-relative XZ (0 a clear gap .. 1 solid cloud), from the deck's footprint, so
-// rain and snow fall only from cloud. 1 everywhere with the clouds off. With a cloud weather map, its precipitation
-// already says where it falls, and gaps in the deck only thin it (rain drifts in under them).
+// rain and snow fall only from cloud. 1 everywhere with the clouds off.
 fn cloud_overhead(relativeXZ: vec2f) -> f32
 {
 	if (frame.cloudParams.x <= 0.0) { return 1.0; }
 	let weather = cloud_weather(relativeXZ);
-	let under = smoothstep(0.03, 0.25, cloud_base_density(relativeXZ + frame.cloudStyle.zw, weather.x));
-	return select(under, mix(0.6, 1.0, under), frame.cloudWeather.w > 0.5);
+	return smoothstep(0.05, 0.28, cloud_base_density(relativeXZ + frame.cloudStyle.zw, weather.x));
 }
 
 // Fast C0-continuous 2x2x2 tileable 3D Worley billow noise (1 at puff centres, 0 at ridges), periodic in `periodXZ` (power of two).
@@ -297,8 +311,8 @@ fn cloud_worley3(p: vec3f, periodXZ: i32) -> f32
 			for (var dx = 0; dx <= 1; dx++)
 			{
 				let cell = base + vec3i(dx, dy, dz);
-				// Feature point confined to [0.25, 0.75]^3 so the closest point is guaranteed in the 2x2x2 cube.
-				let pt = vec3f(cell) + 0.25 + 0.5 * cloud_hash3(cell, periodXZ);
+				// Feature point in [0.15, 0.85]^3: less grid-aligned while still guaranteeing the closest point is in 2x2x2.
+				let pt = vec3f(cell) + 0.15 + 0.7 * cloud_hash3(cell, periodXZ);
 				let d = pt - p;
 				minD2 = min(minD2, dot(d, d));
 			}
@@ -313,31 +327,76 @@ fn cloud_worley3(p: vec3f, periodXZ: i32) -> f32
 fn cloud_density_from_base(base: f32, cloudXZ: vec2f, hNorm: f32, detailWeight: f32, density: f32, topScale: f32) -> f32
 {
 	if (hNorm <= 0.0 || hNorm >= 1.0 || base <= 0.001) { return 0.0; }
-	// Flat cumulus bottom, towering domed turrets where base density is thicker.
-	let bottomFade = smoothstep(0.0, 0.14, hNorm);
-	let topHeight = mix(0.38, 1.0, sqrt(base)) * topScale;
-	let topFade = 1.0 - smoothstep(topHeight * 0.55, topHeight, hNorm);
-	let shape = base * bottomFade * topFade;
+
+	// Broad cloud-type field (512-block cells) + medium turret peaks (128-block cells) so each cloud has uneven,
+	// multi-peaked domes at varying heights instead of a flat tabletop.
+	let typeField = cloud_noise2(cloudXZ * (1.0 / 512.0) + vec2f(13.7, 29.3), 8);
+	let peakField = cloud_noise2(cloudXZ * (1.0 / 128.0) + vec2f(4.1, 17.9), 32);
+	let turret = smoothstep(0.28, 0.82, typeField * 0.72 + peakField * 0.28);
+
+	// Heavy rain/storm decks (high density) keep a solid continuous overcast base underneath without turning the
+	// storm's outer sides and upper towers into sheer smooth walls: `stratusFill` only fills the low underside where
+	// `base` is established, leaving the outer flanks and tall upper cumulonimbus fully sculpted.
+	let overcast = smoothstep(1.25, 1.70, density);
+	let stratusFill = overcast * (1.0 - smoothstep(0.12, 0.36, hNorm)) * smoothstep(0.12, 0.42, base);
+
+	// Gently undulating base that curves up near a cloud's outer edge (low and solid inside an overcast deck).
+	let baseWarp = cloud_noise2(cloudXZ * (1.0 / 64.0) + vec2f(9.3, 2.7), 64);
+	let baseStart = ((1.0 - base) * 0.08 + baseWarp * 0.04) * (1.0 - overcast * smoothstep(0.15, 0.45, base) * 0.85);
+	let bottomFade = smoothstep(baseStart, baseStart + 0.085, hNorm);
+	if (bottomFade <= 0.001) { return 0.0; }
+
+	// Domed/pyramidal height profile: height always slopes down smoothly to thin edges as `base` drops off (no sheer
+	// vertical cliff walls at storm boundaries), rising to tall multi-peaked domes in dense cores.
+	let core = pow(base, mix(1.05, 0.90, overcast));
+	let lowCap = mix(0.20, 0.62, core) * mix(0.80, 1.15, peakField);
+	let tallCap = mix(0.24, 1.0, core) * mix(0.85, 1.12, peakField);
+	let stormLift = mix(turret, max(turret, 0.65), overcast);
+	let topHeight = min(mix(lowCap, tallCap, stormLift) * topScale, 1.0);
+	if (hNorm >= topHeight) { return 0.0; }
+
+	// Smooth rounded cumulus dome profile with natural tapering on the sides (including storm flanks).
+	let hFrac = clamp((hNorm - baseStart) / max(topHeight - baseStart, 0.05), 0.0, 1.0);
+	let domeFade = 1.0 - smoothstep(0.26, 1.0, hFrac * hFrac);
+	let taper = mix(1.0, 0.58, smoothstep(0.14, 0.90, hFrac));
+	let anvil = smoothstep(0.74, 0.94, hNorm) * max(smoothstep(0.72, 0.92, typeField), overcast * 0.8)
+		* smoothstep(0.48, 0.82, base) * 0.22;
+	let shape = clamp(base * taper + anvil, 0.0, 1.0) * bottomFade * domeFade;
 	if (shape <= 0.001) { return 0.0; }
 
-	// Sculpted 3D Worley cauliflower lobes (period 64 -> 64 blocks/cell, 4096/64 = 64).
-	let yCoord = hNorm * (frame.cloudParams.w / 64.0);
-	let wLarge = cloud_worley3(vec3f(cloudXZ.x * (1.0 / 64.0), yCoord, cloudXZ.y * (1.0 / 64.0)), 64);
-	// Carve crisp billowy puffs out of the base shape (stronger erosion near cloud edges and tops).
-	var eroded = shape - (1.0 - wLarge) * 0.46 * (1.0 - shape * 0.45);
+	// Gentle wind shear leans tall turrets organically with altitude.
+	let shearedXZ = cloudXZ + vec2f(hNorm * 38.0, hNorm * 18.0);
+	let yBlocks = hNorm * frame.cloudParams.w;
+
+	// Giant 128-block 3D Worley spheres (4096/128 = 32) break up any boxy/vertical walls into big round cumulus lobes,
+	// layered with 64-block macro domes and 32-block medium puffs.
+	let wGiant = cloud_worley3(vec3f(shearedXZ.x * (1.0 / 128.0) + 1.3, yBlocks * (1.0 / 128.0) + 0.7, shearedXZ.y * (1.0 / 128.0) + 2.9), 32);
+	let wMacro = cloud_worley3(vec3f(shearedXZ.x * (1.0 / 64.0), yBlocks * (1.0 / 64.0), shearedXZ.y * (1.0 / 64.0)), 64);
+	let wMed = cloud_worley3(vec3f(shearedXZ.x * (1.0 / 32.0) + 3.1, yBlocks * (1.0 / 32.0) + 1.7, shearedXZ.y * (1.0 / 32.0) + 5.9), 128);
+	let billow = wGiant * 0.48 + wMacro * 0.34 + wMed * 0.18;
+	// Full 3D billowing on all cloud sides and upper storm towers; gentler erosion only in the low overcast stratus base.
+	let edgeFactor = 1.0 - shape * mix(0.42, 0.65, stratusFill);
+	let baseGuard = mix(0.72, 1.0, smoothstep(baseStart, baseStart + 0.16, hNorm));
+	var eroded = shape - (1.0 - billow) * mix(0.52, 0.20, stratusFill) * edgeFactor * baseGuard;
 	if (eroded <= 0.0) { return 0.0; }
 
 	if (detailWeight > 0.01)
 	{
-		// Fine 3D cauliflower detail (period 128 -> 32 blocks/cell, 4096/32 = 128).
-		let wFine = cloud_worley3(vec3f(cloudXZ.x * (1.0 / 32.0) + 3.1, yCoord * 2.0 + 1.7, cloudXZ.y * (1.0 / 32.0) + 5.9), 128);
-		let fineErode = mix(0.28, 0.14, smoothstep(0.0, 0.35, hNorm)) * detailWeight;
-		eroded -= (1.0 - wFine) * fineErode;
-		if (eroded <= 0.0) { return 0.0; }
+		// Fine 16-block cauliflower curls sculpted monotonically toward the outer edge of the domes (gentle enough
+		// not to pinch thin fringes into isolated marbles).
+		let skinMask = smoothstep(0.45, 0.02, eroded);
+		if (skinMask > 0.01)
+		{
+			let warp = (wMed - 0.5) * 0.35;
+			let wFine = cloud_worley3(vec3f(shearedXZ.x * (1.0 / 16.0) + 7.3 + warp,
+				yBlocks * (1.0 / 16.0) + 2.9 - warp, shearedXZ.y * (1.0 / 16.0) + 11.1 + warp), 256);
+			eroded -= (1.0 - wFine) * 0.13 * skinMask * detailWeight;
+			if (eroded <= 0.0) { return 0.0; }
+		}
 	}
 
-	// Slightly softer boundary ramp at long range so distant clouds upscale smoothly instead of stepping across texels.
-	let crisp = clamp(eroded * mix(1.75, 2.4, detailWeight), 0.0, 1.0);
+	// Crisp opaque cumulus silhouettes with full solid volume inside.
+	let crisp = clamp(eroded * mix(2.3, 4.0, detailWeight), 0.0, 1.0);
 	return crisp * density;
 }
 
@@ -391,14 +450,17 @@ fn cloud_shadow(relative: vec3f) -> f32
 	return mix(1.0, shadowed, shadowStrength * belowFactor);
 }
 
-// Dual-lobe Henyey-Greenstein phase function: bright forward silver-lining around the sun plus soft back-scatter.
+// Triple-lobe Henyey-Greenstein phase function: razor-bright forward silver lining around the sun, warm mid-angle
+// forward scatter, and gentle back-scatter so sunlit faces stay luminous.
 fn cloud_phase(cosTheta: f32) -> f32
 {
-	let g1 = 0.78;
-	let g2 = -0.25;
+	let g1 = 0.85;
+	let g2 = 0.38;
+	let g3 = -0.22;
 	let p1 = (1.0 - g1 * g1) / (4.0 * pi * pow(max(1.0 + g1 * g1 - 2.0 * g1 * cosTheta, 1e-4), 1.5));
 	let p2 = (1.0 - g2 * g2) / (4.0 * pi * pow(max(1.0 + g2 * g2 - 2.0 * g2 * cosTheta, 1e-4), 1.5));
-	return mix(p2, p1, 0.68);
+	let p3 = (1.0 - g3 * g3) / (4.0 * pi * pow(max(1.0 + g3 * g3 - 2.0 * g3 * cosTheta, 1e-4), 1.5));
+	return p1 * 0.42 + p2 * 0.36 + p3 * 0.22;
 }
 
 // Lightweight cloud reflection along a reflected ray (premultiplied rgb, alpha), sampling the cloud density map at
@@ -662,7 +724,8 @@ fn ggx_specular(n: vec3f, v: vec3f, l: vec3f, roughness: f32, f0: vec3f) -> vec3
 	let d = a2 / (pi * denom * denom);
 	let k = a * 0.5;
 	let visibility = 1.0 / ((nl * (1.0 - k) + k) * (nv * (1.0 - k) + k) * 4.0);
-	return fresnel_schlick(max(dot(h, v), 0.0), f0) * (d * visibility * nl * pi);
+	// Cap extreme grazing peaks so bright sun glints never overflow rgba16float (65504) into Inf/NaN.
+	return fresnel_schlick(max(dot(h, v), 0.0), f0) * min(d * visibility * nl * pi, 128.0);
 }
 
 // How lit a camera-relative point (pushed off its surface along n) is in a shadowed point light's cube (1 lit).

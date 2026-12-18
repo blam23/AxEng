@@ -1730,9 +1730,12 @@ fn shade_voxel_scaled(in: VoxelOut, s: Surface, lodFactor: f32) -> SceneSurface
 		let reach = sun_light(in.relative, in.normal) * smoothstep(0.05, 0.45, in.light.w);
 		if (any(reach > vec3f(0.0)))
 		{
-			var spec = vec3f(0.0);
-			if (isWater) { spec = ggx_specular(n, v, sun, roughness, f0); }
-			colour += frame.sunColour.rgb * reach * (diffuseColour * nl * mix(0.55, 1.0, ambient) + spec);
+			colour += frame.sunColour.rgb * reach * (diffuseColour * nl * mix(0.55, 1.0, ambient));
+			if (isWater)
+			{
+				let rawSpec = ggx_specular(n, v, sun, roughness, f0) * frame.sunColour.rgb * reach;
+				colour += rawSpec / (1.0 + rawSpec * 0.85);
+			}
 		}
 	}
 	let skyLight = sky_light_factor(in.light.w);

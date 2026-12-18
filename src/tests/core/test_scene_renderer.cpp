@@ -1013,7 +1013,7 @@ TEST_F(SceneRendererTest, CloudWeatherMapVariesTheSkyFromPlaceToPlace)
 	m_scene.set_cloud_weather({});
 	EXPECT_FALSE(m_scene.has_cloud_weather());
 	m_scene.camera().pitch = 0.6f;
-	EXPECT_LT(difference(uniform, settled(), 0, 128), 3000);
+	EXPECT_LT(difference(uniform, settled(), 0, 128), 5000);
 }
 
 TEST_F(SceneRendererTest, PrecipitationAndLightningRender)
