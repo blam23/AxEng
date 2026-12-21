@@ -1,10 +1,13 @@
 // What translucent layers (and the reflection pass) can read of the opaque scene beneath them: its colour, copied after
-// the opaque geometry, sky and reflections were drawn, and its depth (SceneRenderer::scene_inputs_shader_source).
+// the opaque geometry, sky, clouds and reflections were drawn, its depth, and the clouds alone
+// (SceneRenderer::scene_inputs_shader_source).
 // Group 2 in translucent pipelines (SceneRenderer::scene_inputs_layout). Follows scene_common.wgsl.
 
 @group(2) @binding(0) var sceneColour: texture_2d<f32>;
 @group(2) @binding(1) var sceneDepth: texture_depth_2d;
 @group(2) @binding(2) var sceneSampler: sampler;
+// The clouds and rain veils as blended over the scene (premultiplied). Only drawn while the clouds are on.
+@group(2) @binding(3) var sceneClouds: texture_2d<f32>;
 
 // A camera-relative point's place on the screen, in texture coordinates (and its clip w).
 fn screen_of(relative: vec3f) -> vec3f
@@ -43,9 +46,52 @@ fn scene_colour(uv: vec2f) -> vec3f
 	return textureSampleLevel(sceneColour, sceneSampler, uv, 0.0).rgb;
 }
 
+// The clouds are blended over the opaque scene before anything translucent or reflected is drawn, so a surface seen
+// through them (from above the deck) has to be put behind them again. This is how much of a pixel's cloud lies in front of
+// a camera-relative point on its ray (0 none .. 1 all of it), where the opaque scene is `sceneRatio` times as far away.
+fn cloud_share_before(relative: vec3f, sceneRatio: f32) -> f32
+{
+	if (frame.cloudParams.x <= 0.001) { return 0.0; }
+	let distance = max(length(relative), 1e-4);
+	let sceneDistance = distance * max(sceneRatio, 1.0);
+	let rise = relative.y / distance;
+	let slope = select(min(rise, -1e-4), max(rise, 1e-4), rise >= 0.0);
+	let t0 = frame.cloudParams.z / slope;
+	let t1 = (frame.cloudParams.z + frame.cloudParams.w) / slope;
+	var enter = max(min(t0, t1), 0.0);
+	var leave = min(max(t0, t1), sceneDistance);
+	if (leave <= enter)
+	{
+		// The ray misses the deck: only rain veils, from near the camera (scene_clouds.wgsl) to the scene.
+		enter = 20.0;
+		leave = max(min(sceneDistance, 5200.0), enter + 1e-3);
+	}
+	// (All of it for a point at the scene itself, whatever the rounding.)
+	return clamp((distance - enter) / max((leave - enter) * 0.9999, 1e-4), 0.0, 1.0);
+}
+
+// The nearest `share` of the clouds over a pixel (premultiplied).
+fn clouds_before(uv: vec2f, share: f32) -> vec4f
+{
+	if (share <= 0.0) { return vec4f(0.0); }
+	let clouds = textureSampleLevel(sceneClouds, sceneSampler, uv, 0.0);
+	if (clouds.a <= 0.001) { return vec4f(0.0); }
+	let alpha = 1.0 - pow(max(1.0 - clouds.a, 0.0), share);
+	return vec4f(clouds.rgb * (alpha / clouds.a), alpha);
+}
+
+// The opaque scene's colour without the nearest `share` of the clouds over it: as seen from a surface behind those. Under
+// thick cloud little of the scene is left to recover, but as little of the result shows through the cloud.
+fn scene_colour_behind(uv: vec2f, share: f32) -> vec3f
+{
+	let clouds = clouds_before(uv, share);
+	return max((scene_colour(uv) - clouds.rgb) / max(1.0 - clouds.a, 0.05), vec3f(0.0));
+}
+
 // Screen-space reflection: marches a camera-relative ray through the opaque scene's depth and returns the colour it hits
-// (rgb) and how much to trust it (a: 0 for a miss, fading at the screen's edges and the ray's end).
-fn trace_reflection_ex(origin: vec3f, direction: vec3f, maxLength: f32, maxSteps: i32) -> vec4f
+// (rgb) and how much to trust it (a: 0 for a miss, fading at the screen's edges and the ray's end). `cloudShare`: how much
+// of the clouds lies between the camera and the reflecting surface (cloud_share_before), which the reflection leaves out.
+fn trace_reflection_ex(origin: vec3f, direction: vec3f, maxLength: f32, maxSteps: i32, cloudShare: f32) -> vec4f
 {
 	let near = frame.camera.w;
 	let startClip = frame.viewProjection * vec4f(origin, 1.0);
@@ -109,19 +155,19 @@ fn trace_reflection_ex(origin: vec3f, direction: vec3f, maxLength: f32, maxSteps
 	let fade = clamp(edge * 12.0, 0.0, 1.0) * (1.0 - smoothstep(0.75, 1.0, hi));
 	// The sky reached through the scene is handled by the caller's fallback.
 	if (textureLoad(sceneDepth, clamp(vec2i(p.xy * depthSize), vec2i(0), depthLimit), 0) <= 1e-6) { return vec4f(0.0); }
-	return vec4f(scene_colour(p.xy), fade);
+	return vec4f(scene_colour_behind(p.xy, cloudShare), fade);
 }
 
 // The usual reach: things within about a hundred blocks.
-fn trace_reflection(origin: vec3f, direction: vec3f) -> vec4f
+fn trace_reflection(origin: vec3f, direction: vec3f, cloudShare: f32) -> vec4f
 {
-	return trace_reflection_ex(origin, direction, 96.0, 48);
+	return trace_reflection_ex(origin, direction, 96.0, 48, cloudShare);
 }
 
 // For smooth surfaces (water, ice), which show far scenery sharply: islands and hills out to the distant rings. The ray
 // is marched in the same screen-space strides, so far things are found where they stand on screen; the thickness a hit may
 // have grows with distance, so thin far silhouettes are found instead of flickering in and out.
-fn trace_reflection_far(origin: vec3f, direction: vec3f) -> vec4f
+fn trace_reflection_far(origin: vec3f, direction: vec3f, cloudShare: f32) -> vec4f
 {
-	return trace_reflection_ex(origin, direction, 2400.0, 36);
+	return trace_reflection_ex(origin, direction, 2400.0, 36, cloudShare);
 }

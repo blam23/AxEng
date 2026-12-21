@@ -1860,8 +1860,11 @@ fn fs_voxel_translucent(in: VoxelOut) -> @location(0) vec4f
 	// Where the surface and the scene behind it are on screen.
 	let uv = in.position.xy * frame.screen.zw;
 	let surfaceW = 1.0 / max(in.position.w, 1e-7);
-	let straight = scene_colour(uv);
 	let behindW = scene_distance(uv);
+	// The clouds in front of the surface are taken off the scene behind it here, and put over the result at the end.
+	let cloudShare = cloud_share_before(in.relative, behindW / surfaceW);
+	let cloudsInFront = clouds_before(uv, cloudShare);
+	let straight = scene_colour_behind(uv, cloudShare);
 	// The depth of the body behind the surface, along the view (bounded where it looks out at the sky).
 	var depth = min(distance * max(behindW / surfaceW - 1.0, 0.0), 64.0);
 	if (behind) { depth = min(distance, 64.0); }
@@ -1889,7 +1892,7 @@ fn fs_voxel_translucent(in: VoxelOut) -> @location(0) vec4f
 	var refracted = straight;
 	if (material.clear.y > 0.0 && any(refractedUv != uv))
 	{
-		refracted = scene_colour(refractedUv);
+		refracted = scene_colour_behind(refractedUv, cloudShare);
 	}
 	var bodyDepth = min(distance * max(refractedW / surfaceW - 1.0, 0.0), 64.0);
 	if (behind) { bodyDepth = depth; }
@@ -1966,8 +1969,8 @@ fn fs_voxel_translucent(in: VoxelOut) -> @location(0) vec4f
 	{
 		// Water mirrors far islands too; other translucent surfaces (glass) only what is near.
 		var hit: vec4f;
-		if (volume) { hit = trace_reflection_far(in.relative + geometric * 0.05, r); }
-		else { hit = trace_reflection(in.relative + geometric * 0.05, r); }
+		if (volume) { hit = trace_reflection_far(in.relative + geometric * 0.05, r, cloudShare); }
+		else { hit = trace_reflection(in.relative + geometric * 0.05, r, cloudShare); }
 		reflection = mix(reflection, max(hit.rgb, vec3f(0.0)), hit.a);
 	}
 	let foamMatte = 1.0 - clamp(foamAmount + s.splash * 0.55, 0.0, 1.0) * 0.85;
@@ -1991,5 +1994,6 @@ fn fs_voxel_translucent(in: VoxelOut) -> @location(0) vec4f
 	// out, so a target holding exactly the copied scene ends up as `colour`.
 	let through = (1.0 - edge) + edge * (1.0 - reflectAmount) * (1.0 - cover) * clamp(luminance(transmittance), 0.0, 1.0)
 		* fogT;
-	return vec4f(colour - straight * through, through);
+	// (The target already holds the clouds in front, of which `through` is kept: the rest of them goes back on.)
+	return vec4f((colour - straight * through) * (1.0 - cloudsInFront.a) + cloudsInFront.rgb * (1.0 - through), through);
 }

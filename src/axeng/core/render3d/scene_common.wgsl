@@ -262,6 +262,27 @@ fn cloud_top_scale(weather: vec4f) -> f32
 	return mix(0.75, 1.0, smoothstep(0.5, 0.95, weather.x));
 }
 
+// How much the deck curves down with distance so it meets the horizon, seen from below or inside it. Seen from above there
+// is none: the march only covers the flat slab, so a curved deck would drop out of it from the distance inwards.
+fn cloud_curve() -> f32
+{
+	return 0.0000045 * smoothstep(-300.0, 0.0, frame.cloudParams.z + frame.cloudParams.w);
+}
+
+// The scene depth past which the clouds on a pixel's ray no longer change: where the ray leaves the deck downwards (0, the
+// sky, where it does not). What lies behind the deck, near or far or nothing at all, has the same clouds in front of it, so
+// depths are held to at least this before they are compared.
+fn cloud_depth_floor(ndc: vec2f) -> f32
+{
+	let baseY = frame.cloudParams.z;
+	if (baseY >= 0.0) { return 0.0; }
+	const reference = 0.01;
+	let point = frame.inverseViewProjection * vec4f(ndc, reference, 1.0);
+	let y = point.y / point.w;
+	if (y >= 0.0) { return 0.0; }
+	return min(reference * y / baseY, 1.0);
+}
+
 // 2D base cloud density at a wrapped cloud-space XZ coordinate (period 4096 blocks), for a coverage (0..1).
 fn cloud_base_density(cloudXZ: vec2f, coverage: f32) -> f32
 {
@@ -348,8 +369,8 @@ fn cloud_density_from_base(base: f32, cloudXZ: vec2f, hNorm: f32, detailWeight: 
 
 	// Domed/pyramidal height profile: height always slopes down smoothly to thin edges as `base` drops off (no sheer
 	// vertical cliff walls at storm boundaries), rising to tall multi-peaked domes in dense cores.
-	let core = pow(base, mix(1.05, 0.90, overcast));
-	let lowCap = mix(0.20, 0.62, core) * mix(0.80, 1.15, peakField);
+	let core = pow(base, mix(0.55, 0.90, overcast));
+	let lowCap = mix(mix(0.28, 0.20, overcast), mix(0.90, 0.62, overcast), core) * mix(0.80, 1.15, peakField);
 	let tallCap = mix(0.24, 1.0, core) * mix(0.85, 1.12, peakField);
 	let stormLift = mix(turret, max(turret, 0.65), overcast);
 	let topHeight = min(mix(lowCap, tallCap, stormLift) * topScale, 1.0);

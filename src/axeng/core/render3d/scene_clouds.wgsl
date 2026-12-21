@@ -36,7 +36,7 @@ fn sample_cloud(p: vec3f, baseY: f32, thickness: f32, detailed: bool) -> f32
 {
 	let horizDist2 = dot(p.xz, p.xz);
 	// Subtle downward curve over long distances (~60 blocks drop at 3.5 km).
-	let curvedY = p.y + horizDist2 * 0.0000045;
+	let curvedY = p.y + horizDist2 * cloud_curve();
 	let hNorm = (curvedY - baseY) / thickness;
 	if (hNorm <= 0.0 || hNorm >= 1.0) { return 0.0; }
 	let noiseXZ = p.xz + frame.cloudStyle.zw;
@@ -58,7 +58,7 @@ fn sample_cloud(p: vec3f, baseY: f32, thickness: f32, detailed: bool) -> f32
 fn sample_cloud_coarse(p: vec3f, baseY: f32, thickness: f32) -> f32
 {
 	let horizDist2 = dot(p.xz, p.xz);
-	let curvedY = p.y + horizDist2 * 0.0000045;
+	let curvedY = p.y + horizDist2 * cloud_curve();
 	let hNorm = (curvedY - baseY) / thickness;
 	if (hNorm <= 0.0 || hNorm >= 1.0) { return 0.0; }
 	let noiseXZ = p.xz + frame.cloudStyle.zw;
@@ -278,6 +278,11 @@ fn fs_clouds(in: CloudOut) -> CloudTargets
 
 	let topY = baseY + thickness;
 	let maxDist = 5200.0;
+	// The deck's reach is across the ground, so climbing above it does not put the clouds below out of range.
+	// It also grows with height above the deck, as more of the ground comes into view.
+	let reach = maxDist + max(-topY, 0.0) * 4.0;
+	let across = max(length(rayDir.xz), 1e-4);
+	let deckDist = reach / across;
 	// Low-discrepancy golden-ratio temporal dither: consecutive frames stratify opposite halves of each step so
 	// temporal resolve converges in a couple of frames without flickering on small/edge clouds.
 	let spatialNoise = fract(52.9829189 * fract(dot(in.position.xy, vec2f(0.06711056, 0.00583715))));
@@ -292,18 +297,18 @@ fn fs_clouds(in: CloudOut) -> CloudTargets
 	{
 		if (baseY > 0.0 || topY < 0.0) { return out; }
 		tEnter = 0.0;
-		tExit = maxDist;
+		tExit = deckDist;
 	}
 	else
 	{
 		let t0 = baseY / rayDir.y;
 		let t1 = topY / rayDir.y;
 		tEnter = max(min(t0, t1), 0.0);
-		tExit = min(max(t0, t1), maxDist);
+		tExit = min(max(t0, t1), deckDist);
 	}
 
 	tExit = min(tExit, sceneDist);
-	if (tExit <= tEnter || tEnter >= maxDist) { return out; }
+	if (tExit <= tEnter || tEnter >= deckDist) { return out; }
 
 	let span = tExit - tEnter;
 	let sunDir = frame.sunDirection.xyz;
@@ -326,17 +331,20 @@ fn fs_clouds(in: CloudOut) -> CloudTargets
 	var scattered = vec3f(0.0);
 	let initStep = clamp(max(tEnter * 0.018, span / 48.0), 8.0, 22.0);
 	var t = tEnter + dither * initStep;
+	// A long run through the deck (near level with it) would use up the steps a short way out and lose everything
+	// beyond, so its steps grow fast enough to reach the far end.
+	let growth = max(0.02, pow(max(tExit / max(tEnter, 200.0), 1.0), 1.0 / 70.0) - 1.0);
 
-	for (var i = 0; i < 48; i++)
+	for (var i = 0; i < 96; i++)
 	{
 		if (t >= tExit || transmittance < 0.01) { break; }
-		let stepLen = min(clamp(t * 0.020, 9.0, 75.0), tExit - t);
+		let stepLen = min(clamp(t * growth, 9.0, max(75.0, tExit * growth)), tExit - t);
 		let p = rayDir * t;
 		let density = sample_cloud(p, baseY, thickness, true);
 		if (density > 0.002)
 		{
 			let horizDist2 = dot(p.xz, p.xz);
-			let curvedY = p.y + horizDist2 * 0.0000045;
+			let curvedY = p.y + horizDist2 * cloud_curve();
 			let hNorm = clamp((curvedY - baseY) / thickness, 0.0, 1.0);
 
 			let darkness = cloud_darkness(p);
@@ -384,8 +392,8 @@ fn fs_clouds(in: CloudOut) -> CloudTargets
 	if (alpha > 0.001)
 	{
 		// Blend distant clouds smoothly into the horizon sky colour so they vanish cleanly into distance fog.
-		let midDist = min(tEnter + span * 0.35, maxDist);
-		let horizonFade = 1.0 - smoothstep(maxDist * 0.45, maxDist * 0.98, midDist);
+		let midDist = min(tEnter + span * 0.35, deckDist);
+		let horizonFade = 1.0 - smoothstep(reach * 0.45, reach * 0.98, midDist * across);
 		let fogT = fog_transmittance(rayDir * midDist);
 		let fogged = mix(sky_colour(rayDir) * alpha, scattered, mix(0.35, 1.0, fogT));
 		clouds = vec4f(fogged * horizonFade, alpha * horizonFade);

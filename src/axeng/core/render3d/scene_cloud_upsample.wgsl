@@ -1,7 +1,8 @@
 // Upsamples the temporally-resolved cloud image onto the full-resolution HDR target. Full-resolution pixels strictly
 // in front of the cloud slab are skipped analytically so solid block edges and cut-out leaves never get cloud halos or
 // flicker; sky pixels and geometry inside or behind the clouds use a depth-weighted bilinear blend against each cloud
-// texel's recorded minimum (farthest) scene depth. Follows scene_common.wgsl.
+// texel's recorded minimum (farthest) scene depth. The same colours are also written unblended to a layer of their own,
+// for the passes after this one to tell the clouds from the scene (scene_inputs.wgsl). Follows scene_common.wgsl.
 
 @group(1) @binding(0) var sceneDepth: texture_depth_2d;
 @group(1) @binding(1) var cloudImage: texture_2d<f32>;
@@ -47,33 +48,51 @@ fn catmull_rom_weights(f: f32) -> vec4f
 	);
 }
 
+struct CloudUpsampleTargets
+{
+	@location(0) scene: vec4f,
+	@location(1) layer: vec4f,
+};
+
 @fragment
-fn fs_cloud_upsample(in: CloudUpsampleOut) -> @location(0) vec4f
+fn fs_cloud_upsample(in: CloudUpsampleOut) -> CloudUpsampleTargets
+{
+	let clouds = upsampled_clouds(in.position.xy);
+	if (clouds.a <= 0.001) { discard; }
+	return CloudUpsampleTargets(clouds, clouds);
+}
+
+// The clouds over a full-resolution pixel (premultiplied).
+fn upsampled_clouds(fragCoord: vec2f) -> vec4f
 {
 	let fullSize = vec2i(textureDimensions(sceneDepth));
 	let halfSize = vec2i(textureDimensions(cloudImage));
 	let scale = vec2f(fullSize) / vec2f(halfSize);
-	let pixel = vec2i(in.position.xy);
+	let pixel = vec2i(fragCoord);
 	let fullDepth = textureLoad(sceneDepth, pixel, 0);
 
 	// Analytical foreground rejection: if this full-res pixel lies strictly in front of the cloud slab, no cloud can
 	// cover it, giving 1-pixel exact silhouettes around solid blocks and cut-out leaves.
 	if (fullDepth > 1e-6)
 	{
-		let uv = in.position.xy / vec2f(fullSize);
+		let uv = fragCoord / vec2f(fullSize);
 		let ndc = vec2f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
 		let worldPos = frame.inverseViewProjection * vec4f(ndc, fullDepth, 1.0);
 		let pos = worldPos.xyz / worldPos.w;
 		let baseY = frame.cloudParams.z;
 		let topY = baseY + frame.cloudParams.w;
-		let curvedY = pos.y + dot(pos.xz, pos.xz) * 0.0000045;
+		let curvedY = pos.y + dot(pos.xz, pos.xz) * cloud_curve();
 		if ((baseY > 0.0 && curvedY <= baseY) || (topY < 0.0 && curvedY >= topY))
 		{
 			return vec4f(0.0);
 		}
 	}
 
-	let position = in.position.xy / scale - 0.5;
+	// Ground seen between gaps to the sky (or to much farther ground) has the clouds of its neighbours, not none.
+	let floorNdc = fragCoord / vec2f(fullSize) * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0);
+	let depthFloor = cloud_depth_floor(floorNdc);
+	let ownDepth = max(fullDepth, depthFloor);
+	let position = fragCoord / scale - 0.5;
 	let base = vec2i(floor(position));
 	let f = position - floor(position);
 	let wx = catmull_rom_weights(f.x);
@@ -92,8 +111,8 @@ fn fs_cloud_upsample(in: CloudUpsampleOut) -> @location(0) vec4f
 		for (var dx = -1; dx <= 2; dx++)
 		{
 			let tap = clamp(base + vec2i(dx, dy), vec2i(0), halfSize - 1);
-			let tapDepth = textureLoad(cloudDepth, tap, 0).r;
-			let similarity = depth_similarity(tapDepth, fullDepth);
+			let tapDepth = max(textureLoad(cloudDepth, tap, 0).r, depthFloor);
+			let similarity = depth_similarity(tapDepth, ownDepth);
 			let sample = textureLoad(cloudImage, tap, 0);
 			if (dx >= 0 && dx <= 1 && dy >= 0 && dy <= 1 && similarity > 0.3)
 			{
@@ -115,8 +134,5 @@ fn fs_cloud_upsample(in: CloudUpsampleOut) -> @location(0) vec4f
 	if (total > 0.05) { res = sum / total; }
 	else if (bestSimilarity < 0.3 && fullDepth > 1e-6) { res = vec4f(0.0); }
 	if (anyCenter) { res = clamp(res, lo, hi); }
-	let outColour = max(res.rgb, vec3f(0.0));
-	let outAlpha = clamp(res.a, 0.0, 1.0);
-	if (outAlpha <= 0.001) { discard; return vec4f(0.0); }
-	return vec4f(outColour, outAlpha);
+	return vec4f(max(res.rgb, vec3f(0.0)), clamp(res.a, 0.0, 1.0));
 }

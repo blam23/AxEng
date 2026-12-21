@@ -42,7 +42,8 @@ fn fs_resolve(in: ResolveOut) -> @location(0) vec4f
 	let size = vec2i(textureDimensions(currentImage));
 	let pixel = vec2i(in.position.xy);
 	let current = textureLoad(currentImage, pixel, 0);
-	let ownDepth = max(textureLoad(currentDepth, pixel, 0).r, 1e-6);
+	let depthFloor = max(cloud_depth_floor(in.ndc), 1e-6);
+	let ownDepth = max(textureLoad(currentDepth, pixel, 0).r, depthFloor);
 	if (frame.jitter.w < 0.5) { return current; }
 
 	// The colours of similar-depth neighbours around the pixel (a box of their mean and spread, kept inside their range),
@@ -57,7 +58,7 @@ fn fs_resolve(in: ResolveOut) -> @location(0) vec4f
 		for (var x = -1; x <= 1; x++)
 		{
 			let tap = clamp(pixel + vec2i(x, y), vec2i(0), size - 1);
-			let tapDepth = max(textureLoad(currentDepth, tap, 0).r, 1e-6);
+			let tapDepth = max(textureLoad(currentDepth, tap, 0).r, depthFloor);
 			if (depth_similarity(tapDepth, ownDepth) < 0.5) { continue; }
 			let sample = textureLoad(currentImage, tap, 0);
 			low = min(low, sample);
@@ -93,7 +94,7 @@ fn fs_resolve(in: ResolveOut) -> @location(0) vec4f
 		let offset = vec2i(i & 1, i >> 1);
 		let tap = clamp(base + offset, vec2i(0), size - 1);
 		let bilinear = select(1.0 - f.x, f.x, offset.x == 1) * select(1.0 - f.y, f.y, offset.y == 1);
-		let weight = bilinear * depth_similarity(textureLoad(historyDepth, tap, 0).r, ownDepth);
+		let weight = bilinear * depth_similarity(max(textureLoad(historyDepth, tap, 0).r, depthFloor), ownDepth);
 		historySum += textureLoad(historyImage, tap, 0) * weight;
 		historyWeight += weight;
 	}

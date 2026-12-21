@@ -510,7 +510,7 @@ namespace ax
 		const bool indirectReady{ m_indirect.init(device, queue, m_shadowFrameLayout, common_shader_source()) };
 		{
 			const std::array entries{ texture_entry(0, fragment), texture_entry(1, fragment, wgpu::TextureSampleType::Depth),
-				sampler_entry(2, fragment) };
+				sampler_entry(2, fragment), texture_entry(3, fragment) };
 			m_sceneInputsLayout = create_layout(device, "SceneInputs", entries);
 		}
 
@@ -594,9 +594,26 @@ namespace ax
 				const std::array cloudUpsampleLayouts{ m_frameLayout, m_cloudUpsampleLayout };
 				std::string cloudUpsampleSource{ common_shader_source() };
 				cloudUpsampleSource.append(text(s_cloud_upsample_shader, sizeof(s_cloud_upsample_shader)));
-				m_cloudUpsamplePipeline = create_fullscreen(device, "SceneCloudUpsample",
-					create_shader(device, cloudUpsampleSource, "SceneCloudUpsample"), "vs_cloud_upsample", "fs_cloud_upsample",
-					create_pipeline_layout(device, cloudUpsampleLayouts), hdr_format, &premultiplied);
+				const auto cloudUpsampleShader{ create_shader(device, cloudUpsampleSource, "SceneCloudUpsample") };
+				// Over the scene, and unblended into the clouds' own layer.
+				std::array<wgpu::ColorTargetState, 2> upsampleTargets{};
+				upsampleTargets[0].format = hdr_format;
+				upsampleTargets[0].blend = &premultiplied;
+				upsampleTargets[1].format = cloud_format;
+				wgpu::FragmentState upsampleFragment{};
+				upsampleFragment.module = cloudUpsampleShader;
+				upsampleFragment.entryPoint = "fs_cloud_upsample";
+				upsampleFragment.targetCount = upsampleTargets.size();
+				upsampleFragment.targets = upsampleTargets.data();
+				wgpu::RenderPipelineDescriptor upsampleDesc{};
+				upsampleDesc.label = "SceneCloudUpsample";
+				upsampleDesc.layout = create_pipeline_layout(device, cloudUpsampleLayouts);
+				upsampleDesc.vertex.module = cloudUpsampleShader;
+				upsampleDesc.vertex.entryPoint = "vs_cloud_upsample";
+				upsampleDesc.primitive.topology = wgpu::PrimitiveTopology::TriangleList;
+				upsampleDesc.multisample.count = 1;
+				upsampleDesc.fragment = &upsampleFragment;
+				m_cloudUpsamplePipeline = device.CreateRenderPipeline(&upsampleDesc);
 			}
 			{
 				const std::array resolveEntries{ texture_entry(0, fragment), texture_entry(1, fragment),
@@ -1055,6 +1072,8 @@ namespace ax
 		const auto halfWidth{ std::max(width / divisor, 1u) }, halfHeight{ std::max(height / divisor, 1u) };
 		view.cloudImage = create_target(m_device, "SceneCloudImage", halfWidth, halfHeight, cloud_format, attach);
 		view.cloudImageView = view.cloudImage.CreateView();
+		view.cloudLayer = create_target(m_device, "SceneCloudLayer", width, height, cloud_format, attach);
+		view.cloudLayerView = view.cloudLayer.CreateView();
 		view.shaftImage = create_target(m_device, "SceneShaftImage", halfWidth, halfHeight, hdr_format, attach);
 		view.shaftImageView = view.shaftImage.CreateView();
 		for (std::size_t index{}; index < 2; ++index)
@@ -1078,7 +1097,8 @@ namespace ax
 		view.shaftUpsampleGroup = create_group(m_device, m_upsampleLayout, std::array{ bind(0, view.depthView), bind(1, view.shaftImageView) });
 		view.volumeGroup = create_group(m_device, m_volumeLayout, std::array{ bind(0, view.depthView) });
 		view.sceneInputsGroup = create_group(m_device, m_sceneInputsLayout,
-			std::array{ bind(0, view.sceneColourView), bind(1, view.depthView), bind(2, m_linearSampler) });
+			std::array{ bind(0, view.sceneColourView), bind(1, view.depthView), bind(2, m_linearSampler),
+				bind(3, view.cloudLayerView) });
 		view.reflectGroup = create_group(m_device, m_reflectLayout, std::array{ bind(0, view.surfaceView), bind(1, view.motionView) });
 		for (std::size_t index{}; index < 2; ++index)
 			view.taaGroups[index] = create_group(m_device, m_taaLayout, std::array{ bind(0, view.hdrView), bind(1, view.historyViews[1 - index]),
@@ -1807,11 +1827,11 @@ namespace ax
 			}
 			view.cloudHistoryIndex = 1 - written;
 			view.cloudHistoryValid = true;
-			const auto colour{ attachment(view.hdrView, false) };
+			const std::array colours{ attachment(view.hdrView, false), attachment(view.cloudLayerView, true, { 0.0, 0.0, 0.0, 0.0 }) };
 			wgpu::RenderPassDescriptor passDesc{};
 			passDesc.label = "SceneCloudUpsample";
-			passDesc.colorAttachmentCount = 1;
-			passDesc.colorAttachments = &colour;
+			passDesc.colorAttachmentCount = colours.size();
+			passDesc.colorAttachments = colours.data();
 			passDesc.timestampWrites = timing("GPU ms: 3D cloud upsample");
 			auto pass{ encoder.BeginRenderPass(&passDesc) };
 			pass.SetPipeline(m_cloudUpsamplePipeline);

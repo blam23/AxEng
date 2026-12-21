@@ -293,7 +293,8 @@ namespace ax
 		// Group 0 in shadow passes (SceneRenderer::shadow_frame_layout): the frame uniforms without the shadow map, which
 		// is being drawn. Compute pipelines use it too.
 		const wgpu::BindGroup& shadowFrameGroup;
-		// Group 2 of translucent pipelines (SceneRenderer::scene_inputs_layout): the opaque scene's colour and depth.
+		// Group 2 of translucent pipelines (SceneRenderer::scene_inputs_layout): the opaque scene's colour and depth,
+		// and the clouds over it.
 		const wgpu::BindGroup& sceneInputsGroup;
 		// Where this view's camera was last frame (for motion vectors): its position now if there was no last frame.
 		glm::dvec3 previousCameraPosition;
@@ -545,6 +546,9 @@ namespace ax
 			// (the pair swaps each frame; cloudHistoryIndex is the one written) and upsampled from there.
 			gpu::TrackedTexture cloudImage{}, shaftImage{};
 			wgpu::TextureView cloudImageView{}, shaftImageView{};
+			// The clouds alone at full size, for what is drawn after them but may lie behind them (scene_inputs.wgsl).
+			gpu::TrackedTexture cloudLayer{};
+			wgpu::TextureView cloudLayerView{};
 			// Each history texel's scene depth is kept beside it, so a texel is only blended with history drawn at a
 			// matching depth (not the geometry's next to it, which cuts the clouds short).
 			std::array<gpu::TrackedTexture, 2> cloudHistory{}, cloudDepthHistory{};

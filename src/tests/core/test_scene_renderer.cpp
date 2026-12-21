@@ -1203,6 +1203,115 @@ TEST_F(SceneRendererTest, WaterReflectsClouds)
 	EXPECT_GT(cloudySum, clearSum + 5000) << "water should reflect sunlit clouds overhead (clear=" << clearSum << ", cloudy=" << cloudySum << ")";
 }
 
+TEST_F(SceneRendererTest, CloudsCoverWaterAndReflectionsBelowThem)
+{
+	material_blocks();
+	auto& env{ m_scene.environment() };
+	env.temporalAntiAliasing = false;
+	env.tonemap.autoExposure = false;
+	env.tonemap.bloom = false;
+	env.lightShafts = 0.0f;
+	env.shadowDistance = 0.0f;
+	env.sunDirection = glm::normalize(glm::vec3{ 0.2f, 0.85f, 0.4f });
+	env.sunColour = { 1.4f, 1.35f, 1.25f };
+	env.cloudShadowStrength = 0.0f;
+	env.cloudBase = 40.0f;
+	env.cloudThickness = 100.0f;
+	env.cloudDensity = 2.0f;
+
+	// A red floor far below the deck, bare or under water, and a mirror with red pillars standing on it.
+	std::vector<std::pair<glm::ivec3, ax::voxel::BlockId>> bare{}, wet{}, mirror{};
+	for (int z{}; z < 32; ++z)
+		for (int x{}; x < 32; ++x)
+		{
+			bare.push_back({ { x, 0, z }, 1 });
+			wet.push_back({ { x, 0, z }, 1 });
+			wet.push_back({ { x, 1, z }, 5 });
+			mirror.push_back({ { x, 0, z }, 2 });
+			if (z % 8 == 0)
+				for (int y{ 1 }; y < 5; ++y) mirror.push_back({ { x, y, z }, 1 });
+		}
+	const auto bareMesh{ material_mesh(bare) }, wetMesh{ material_mesh(wet) }, mirrorMesh{ material_mesh(mirror) };
+	const auto at{ glm::translate(glm::dmat4{ 1.0 }, glm::dvec3{ -160.0, -20.0, -300.0 }) * glm::scale(glm::dmat4{ 1.0 }, glm::dvec3{ 10.0 }) };
+	m_scene.camera().position = { 0.0, 170.0, 0.0 };
+	m_scene.camera().pitch = -0.85f;
+
+	const auto draw{ [&](ax::VoxelMeshId mesh, float coverage)
+	{
+		env.cloudCoverage = coverage;
+		Image image{};
+		// (Frames enough for the accumulated clouds to settle.)
+		for (int frame{}; frame < 40; ++frame)
+		{
+			m_voxels.draw(mesh, at, glm::vec3{ 0.0f }, glm::vec3{ 32.0f });
+			image = render(0.0);
+		}
+		return image;
+	} };
+	const auto difference{ [](const Image& a, const Image& b)
+	{
+		long long sum{};
+		for (int y{ 32 }; y < 96; ++y)
+			for (int x{ 32 }; x < 96; ++x)
+				for (int c{}; c < 3; ++c) sum += std::abs(a.at(x, y)[c] - b.at(x, y)[c]);
+		return static_cast<double>(sum) / (64.0 * 64.0 * 3.0);
+	} };
+
+	// Without clouds the water shows; from above a solid deck it must not.
+	EXPECT_GT(difference(draw(bareMesh, 0.0f), draw(wetMesh, 0.0f)), 10.0);
+	const auto coveredWater{ draw(wetMesh, 1.0f) };
+	save(coveredWater, "clouds_over_water");
+	EXPECT_LT(difference(draw(bareMesh, 1.0f), coveredWater), 2.0) << "water below the clouds shows through them";
+
+	// The same for what the mirror reflects (under a dark sky, so reflected cloud would stand out against it).
+	env.skyZenith = env.skyHorizon = glm::vec3{ 0.002f };
+	env.reflections = false;
+	const auto plainClear{ draw(mirrorMesh, 0.0f) }, plainCovered{ draw(mirrorMesh, 1.0f) };
+	env.reflections = true;
+	EXPECT_GT(difference(plainClear, draw(mirrorMesh, 0.0f)), 4.0);
+	EXPECT_LT(difference(plainCovered, draw(mirrorMesh, 1.0f)), 1.0) << "reflections below the clouds show through them";
+}
+
+TEST_F(SceneRendererTest, CloudsCoverGroundWithGapsBelowThem)
+{
+	material_blocks();
+	auto& env{ m_scene.environment() };
+	env.temporalAntiAliasing = false;
+	env.tonemap.autoExposure = false;
+	env.tonemap.bloom = false;
+	env.lightShafts = 0.0f;
+	env.shadowDistance = 0.0f;
+	env.sunDirection = glm::normalize(glm::vec3{ 0.2f, 0.85f, 0.4f });
+	env.sunColour = { 1.4f, 1.35f, 1.25f };
+	env.cloudShadowStrength = 0.0f;
+	env.cloudCoverage = 1.0f;
+	env.cloudBase = 40.0f;
+	env.cloudThickness = 100.0f;
+	env.cloudDensity = 2.0f;
+
+	// Red blocks with a gap to the sky beside each, a few pixels across, far below a solid deck.
+	std::vector<std::pair<glm::ivec3, ax::voxel::BlockId>> blocks{};
+	for (int z{}; z < 32; ++z)
+		for (int x{}; x < 32; ++x)
+			if ((x + z) % 2 == 0) blocks.push_back({ { x, 0, z }, 1 });
+	const auto mesh{ material_mesh(blocks) };
+	const auto at{ glm::translate(glm::dmat4{ 1.0 }, glm::dvec3{ -80.0, -20.0, -230.0 }) * glm::scale(glm::dmat4{ 1.0 }, glm::dvec3{ 5.0 }) };
+	m_scene.camera().position = { 0.0, 170.0, 0.0 };
+	m_scene.camera().pitch = -0.85f;
+	Image covered{};
+	for (int frame{}; frame < 40; ++frame)
+	{
+		m_voxels.draw(mesh, at, glm::vec3{ 0.0f }, glm::vec3{ 32.0f });
+		covered = render(0.0);
+	}
+	save(covered, "clouds_over_gaps");
+	int red{};
+	for (int y{ 32 }; y < 96; ++y)
+		for (int x{ 32 }; x < 96; ++x)
+			if (covered.at(x, y)[0] > covered.at(x, y)[1] + 25) ++red;
+	EXPECT_EQ(red, 0) << "ground beside gaps shows through the clouds";
+}
+
 TEST_F(SceneRendererTest, ScreenEffectDrawsTheFrameThroughItsShader)
 {
 	// A red block left of the middle; an effect that mirrors the frame shows it on the right instead.
