@@ -33,6 +33,8 @@ namespace ax
 		// late, when it culls).
 		std::uint32_t meshes{}, submitted{}, drawn{}, culled{};
 		std::uint64_t quadsDrawn{}, poolQuads{}, poolCapacity{};
+		// Of those drawn, the opaque quads of sections found hidden behind others and left unshaded (GPU culling).
+		std::uint64_t quadsHidden{};
 		// The main view's CPU time preparing and encoding its draws (shadows included), in microseconds.
 		double cpuMicroseconds{};
 		bool gpuCulling{};
@@ -149,6 +151,9 @@ namespace ax
 		// CPU. Off, everything is culled on the CPU and drawn a section at a time.
 		void set_gpu_culling(bool on) noexcept { m_gpuCullingWanted = on; }
 		bool gpu_culling_available() const noexcept { return m_gpuCullingAvailable; }
+		// With GPU culling: sections entirely behind what the depth pre-pass drew (caves, the far side of hills) are not
+		// shaded either.
+		void set_occlusion_culling(bool on) noexcept { m_occlusionCulling = on; }
 
 		const VoxelRendererStats& stats() const noexcept { return m_stats; }
 
@@ -159,6 +164,9 @@ namespace ax
 		bool moving_casters_near(const SceneFrame&, const glm::vec3& centre, float radius) const override;
 		bool still_changed_near(const SceneFrame&, const glm::vec3& centre, float radius) const override;
 		bool still_changed_in(const SceneFrame&, const glm::mat4& viewProjection) const override;
+		bool has_depth(const SceneFrame&) const override;
+		void draw_depth(wgpu::RenderPassEncoder&, const SceneFrame&) override;
+		void after_depth(wgpu::CommandEncoder&, const SceneFrame&, const wgpu::TextureView& depth) override;
 		void draw_opaque(wgpu::RenderPassEncoder&, const SceneFrame&) override;
 		void draw_translucent(wgpu::RenderPassEncoder&, const SceneFrame&) override;
 		void end_frame() override;
@@ -268,7 +276,14 @@ namespace ax
 			wgpu::BindGroup cullGroup{};
 			// Batches each list has room for.
 			std::uint64_t batchCapacity{};
+			// The farthest depth under each part of the screen (voxel_occlusion.wgsl): the depth it is made from, a group for
+			// each level written, and the one the culling reads all of them with.
+			wgpu::TextureView depth{};
+			gpu::TrackedTexture farthest{};
+			std::vector<wgpu::BindGroup> farthestGroups{};
+			wgpu::BindGroup occlusionGroup{};
 		};
+		bool prepare_farthest(View&, const wgpu::TextureView& depth);
 		View& view(std::uint32_t);
 		void rebuild_group(View&);
 		void ensure_batches(View&, std::uint64_t batches);
@@ -286,7 +301,7 @@ namespace ax
 		wgpu::BindGroupLayout m_layout{};
 		wgpu::RenderPipeline m_opaquePipeline{}, m_cutoutPipeline{}, m_translucentPipeline{}, m_shadowPipeline{};
 		// The GPU-culled draws' (vertices from the batch lists).
-		wgpu::RenderPipeline m_opaqueBatchedPipeline{}, m_reliefDepthBatchedPipeline{}, m_depthBatchedPipeline{}, m_opaqueReliefBatchedPipeline{},
+		wgpu::RenderPipeline m_reliefDepthBatchedPipeline{}, m_depthBatchedPipeline{}, m_opaqueReliefBatchedPipeline{},
 			m_cutoutDepthBatchedPipeline{}, m_farCutoutBatchedPipeline{},
 			m_scaledBatchedPipeline{}, m_cutoutBatchedPipeline{}, m_shadowSolidBatchedPipeline{}, m_shadowBatchedPipeline{};
 		wgpu::BindGroupLayout m_cascadeLayout{};
@@ -303,9 +318,9 @@ namespace ax
 		wgpu::RenderPipeline m_tintPipeline{};
 
 		// GPU culling.
-		bool m_gpuCullingAvailable{}, m_gpuCullingWanted{ true };
-		wgpu::BindGroupLayout m_cullLayout{};
-		wgpu::ComputePipeline m_cullPipeline{};
+		bool m_gpuCullingAvailable{}, m_gpuCullingWanted{ true }, m_occlusionCulling{ true };
+		wgpu::BindGroupLayout m_cullLayout{}, m_occlusionLayout{}, m_farthestBaseLayout{}, m_farthestHalfLayout{};
+		wgpu::ComputePipeline m_cullPipeline{}, m_cullVisiblePipeline{}, m_farthestBasePipeline{}, m_farthestHalfPipeline{};
 		gpu::TrackedBuffer m_counters{};
 		std::array<Readback, 3> m_readbacks{};
 

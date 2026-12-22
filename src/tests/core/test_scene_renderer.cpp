@@ -659,6 +659,53 @@ TEST_F(SceneRendererTest, GpuCullingDrawsTheSameAsCpuCulling)
 	EXPECT_EQ(m_voxels.stats().culled, 4u);
 }
 
+TEST_F(SceneRendererTest, OcclusionCullingLeavesOutOnlyWhatIsHidden)
+{
+	if (!m_voxels.gpu_culling_available()) GTEST_SKIP() << "The device cannot cull on the GPU";
+	material_blocks();
+	auto& env{ m_scene.environment() };
+	env.temporalAntiAliasing = false;
+	std::vector<std::pair<glm::ivec3, ax::voxel::BlockId>> blocks{};
+	for (int y{}; y < 8; ++y)
+		for (int x{}; x < 8; ++x)
+			if (x != 6 || y != 4) blocks.push_back({ { x, y, 0 }, 1 });	// (a gap to look through)
+	const auto wall{ material_mesh(blocks) };
+	const auto block{ material_mesh(std::vector<std::pair<glm::ivec3, ax::voxel::BlockId>>{ { { 0, 0, 0 }, 2 } }) };
+	const auto drawn{ [&](bool culled, const glm::dvec3& eye)
+	{
+		m_voxels.set_occlusion_culling(culled);
+		m_scene.camera().position = eye;
+		Image image{};
+		// (The GPU's counts come back a few frames late.)
+		for (int frame{}; frame < 6; ++frame)
+		{
+			m_voxels.draw(wall, glm::translate(glm::dmat4{ 1.0 }, glm::dvec3{ -4.0, -4.0, -8.0 }), glm::vec3{ 0.0f }, glm::vec3{ 8.0f, 8.0f, 1.0f });
+			// A field of blocks behind it: most are hidden, some show past its edges, over it and through the gap.
+			for (int z{}; z < 4; ++z)
+				for (int y{ -4 }; y <= 4; ++y)
+					for (int x{ -4 }; x <= 4; ++x)
+						m_voxels.draw(block, glm::translate(glm::dmat4{ 1.0 }, glm::dvec3{ x * 2.5, y * 2.5, -12.0 - z * 4.0 }), glm::vec3{ 0.0f },
+							glm::vec3{ 1.0f });
+			image = render();
+			s_instance.ProcessEvents();
+			s_device.Tick();
+		}
+		return image;
+	} };
+	for (const auto& eye : { glm::dvec3{ 0.0 }, glm::dvec3{ 3.0, 2.0, 1.0 }, glm::dvec3{ -5.0, 4.5, -3.0 } })
+	{
+		const auto all{ drawn(false, eye) };
+		EXPECT_EQ(m_voxels.stats().quadsHidden, 0u);
+		const auto culled{ drawn(true, eye) };
+		// (How many depends on how much of the field is in view from there.)
+		EXPECT_GT(m_voxels.stats().quadsHidden, 6u * 15u) << "many of the blocks are behind the wall";
+		int largest{};
+		for (std::size_t index{}; index < all.rgba.size(); ++index) largest = std::max(largest, std::abs(all.rgba[index] - culled.rgba[index]));
+		EXPECT_LE(largest, 2) << "something in sight was left out";
+	}
+	m_voxels.set_occlusion_culling(true);
+}
+
 TEST_F(SceneRendererTest, InsetsKeepTheirOwnHistoryAndSurviveResizing)
 {
 	const auto mesh{ red_block() };

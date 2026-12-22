@@ -1871,13 +1871,33 @@ namespace ax
 		view.lastShadowCamera = camera.position;
 		view.lastShadowsValid = shadows;
 
+		const bool depthFirst{ std::ranges::any_of(m_layers, [&](const auto* layer) { return layer->has_depth(frame); }) };
+		if (depthFirst)
+		{
+			ZoneScopedN("SceneRenderer::depth-pass");
+			wgpu::RenderPassDepthStencilAttachment depth{};
+			depth.view = view.depthView;
+			depth.depthLoadOp = wgpu::LoadOp::Clear;
+			depth.depthStoreOp = wgpu::StoreOp::Store;
+			depth.depthClearValue = 0.0f;
+			wgpu::RenderPassDescriptor passDesc{};
+			passDesc.label = "Scene3DDepth";
+			passDesc.depthStencilAttachment = &depth;
+			passDesc.timestampWrites = timing("GPU ms: 3D depth");
+			auto pass{ encoder.BeginRenderPass(&passDesc) };
+			for (auto* layer : m_layers)
+				layer->draw_depth(pass, frame);
+			pass.End();
+			for (auto* layer : m_layers)
+				layer->after_depth(encoder, frame, view.depthView);
+		}
 		{
 			ZoneScopedN("SceneRenderer::opaque-pass");
 			const std::array colours{ attachment(view.hdrView, true), attachment(view.surfaceView, true, { 0.5, 0.5, 1.0, 0.0 }),
 				attachment(view.motionView, true, { 0.0, 0.0, 1.0, 0.0 }) };
 			wgpu::RenderPassDepthStencilAttachment depth{};
 			depth.view = view.depthView;
-			depth.depthLoadOp = wgpu::LoadOp::Clear;
+			depth.depthLoadOp = depthFirst ? wgpu::LoadOp::Load : wgpu::LoadOp::Clear;
 			depth.depthStoreOp = wgpu::StoreOp::Store;
 			depth.depthClearValue = 0.0f;
 			wgpu::RenderPassDescriptor passDesc{};

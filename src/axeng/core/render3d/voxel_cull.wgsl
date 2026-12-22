@@ -8,7 +8,7 @@ struct Cull
 	count: u32,	// sections
 	stride: u32,	// batch entries each list has room for
 	reliefReach: f32,	// how far (blocks) any material's relief is marched (0: none has any)
-	pad: u32,
+	occlusion: u32,	// 1 to leave out what the depth pre-pass hides
 };
 
 struct DrawArgs
@@ -24,7 +24,7 @@ struct Counters
 	drawn: atomic<u32>,
 	culled: atomic<u32>,
 	quads: atomic<u32>,
-	pad: u32,
+	hidden: atomic<u32>,	// of those drawn, how many quads the depth pre-pass hid
 };
 
 const batch_quads = 64u;
@@ -34,13 +34,17 @@ const cutout_near = 48.0;
 
 @group(1) @binding(0) var<storage, read> cullSections: array<Section>;
 @group(1) @binding(1) var<uniform> cull: Cull;
-// Draw lists: 0 unit-scale solid opaque, 1 cutout opaque, 2..4 solid shadow cascades, 5..6 cutout shadow cascades 0..1,
-// 7 scaled (coarse LoD) solid opaque, 8 unit-scale solid opaque beyond the reach of any relief (no pixel of it is cut
-// away, so its depth can be drawn without a fragment shader), 9 cutout opaque further than cutout_near.
-@group(1) @binding(2) var<storage, read_write> draws: array<DrawArgs, 10>;
+// Draw lists. For the depth pre-pass and the shadows (cs_cull): 0 unit-scale solid opaque, 1 cutout opaque within
+// cutout_near, 2..4 solid shadow cascades, 5..6 cutout shadow cascades 0..1, 8 unit-scale solid opaque beyond the reach of
+// any relief (no pixel of it is cut away, so its depth can be drawn without a fragment shader). For shading, only what the
+// pre-pass leaves in sight (cs_cull_visible): 7 scaled (coarse LoD) solid opaque, 9 cutout opaque further than cutout_near,
+// 10 unit-scale solid opaque, 11 cutout opaque within cutout_near.
+@group(1) @binding(2) var<storage, read_write> draws: array<DrawArgs, 12>;
 // Each list's batches (section, first quad, end of its run of quads), one list after another, `stride` apart.
 @group(1) @binding(3) var<storage, read_write> lists: array<vec4u>;
 @group(1) @binding(4) var<storage, read_write> counters: Counters;
+// The farthest depth under each part of the screen (voxel_occlusion.wgsl).
+@group(2) @binding(0) var farthestDepth: texture_2d<f32>;
 
 // True when the box is certainly outside the view: all eight corners beyond one clip plane (no far plane).
 fn outside(localToClip: mat4x4f, lo: vec3f, hi: vec3f) -> bool
@@ -151,6 +155,71 @@ fn faces_towards_sun(shadow: mat4x4f, model: mat4x4f) -> u32
 	return mask;
 }
 
+// True when the depth pre-pass certainly hides all of the box: everywhere on the screen it could show, even the farthest
+// thing drawn is nearer than the box's nearest corner.
+fn hidden(localToClip: mat4x4f, lo: vec3f, hi: vec3f) -> bool
+{
+	var least = vec2f(1e9);
+	var most = vec2f(-1e9);
+	var nearest = 0.0;
+	for (var i = 0u; i < 8u; i++)
+	{
+		let corner = vec3f(select(lo.x, hi.x, (i & 1u) != 0u), select(lo.y, hi.y, (i & 2u) != 0u), select(lo.z, hi.z, (i & 4u) != 0u));
+		let c = localToClip * vec4f(corner, 1.0);
+		// Reaching the near plane or behind it: anything could show.
+		if (c.w <= 0.0 || c.z >= c.w) { return false; }
+		let p = c.xy / c.w * vec2f(0.5, -0.5) + 0.5;
+		least = min(least, p);
+		most = max(most, p);
+		nearest = max(nearest, c.z / c.w);
+	}
+	let size = vec2f(textureDimensions(farthestDepth, 0));
+	let a = clamp(least, vec2f(0.0), vec2f(1.0)) * size;
+	let b = clamp(most, vec2f(0.0), vec2f(1.0)) * size;
+	// The level where it is at most four texels across, so it touches at most five each way: fewer, coarser ones would more
+	// often reach past the edge of what hides it.
+	let extent = max(max(b.x - a.x, b.y - a.y) * 0.25, 1.0);
+	let level = min(u32(ceil(log2(extent))), textureNumLevels(farthestDepth) - 1u);
+	let last = vec2i(textureDimensions(farthestDepth, level)) - 1;
+	let texels = vec2f(textureDimensions(farthestDepth, level)) / size;
+	let first = clamp(vec2i(floor(a * texels)), vec2i(0), last);
+	let end = clamp(vec2i(floor(b * texels)), vec2i(0), last);
+	var farthest = 1.0;
+	for (var y = first.y; y <= end.y; y++)
+	{
+		for (var x = first.x; x <= end.x; x++) { farthest = min(farthest, textureLoad(farthestDepth, vec2i(x, y), level).r); }
+	}
+	// (A little over, for rounding.)
+	return nearest * 1.0001 < farthest;
+}
+
+// After the depth pre-pass: the lists the shading passes draw, without what is hidden.
+@compute @workgroup_size(64)
+fn cs_cull_visible(@builtin(global_invocation_id) id: vec3u)
+{
+	let i = id.x;
+	if (i >= cull.count) { return; }
+	let s = cullSections[i];
+	if (s.opaque == 0u) { return; }
+	let lo = s.boundsMin.xyz;
+	let hi = s.boundsMax.xyz;
+	let localToClip = frame.viewProjection * s.model;
+	if (outside(localToClip, lo, hi)) { return; }
+	// (A margin for the vertices' sway.)
+	if (cull.occlusion != 0u && hidden(localToClip, lo - 0.5, hi + 0.5))
+	{
+		atomicAdd(&counters.hidden, s.opaque);
+		return;
+	}
+	let local = -(inverse_linear(s.model) * s.model[3].xyz);
+	let scale = length(s.model[0].xyz);
+	let nearest = distance(local, clamp(local, lo, hi)) * scale;
+	append(select(10u, 7u, scale > 1.5), i, s, faces_seen_from(local, lo, hi) & 63u);
+	let cutoutStart = s.faceStart[6u];
+	let cutoutEnd = s.faceStart[7u];
+	if (cutoutEnd > cutoutStart) { append_run(select(9u, 11u, nearest <= cutout_near), i, cutoutStart, cutoutEnd); }
+}
+
 @compute @workgroup_size(64)
 fn cs_cull(@builtin(global_invocation_id) id: vec3u)
 {
@@ -167,19 +236,18 @@ fn cs_cull(@builtin(global_invocation_id) id: vec3u)
 		if (s.opaque > 0u)
 		{
 			// The camera is at the origin; where it is in the section's space says which faces it can see.
-			// Unit-scale solid groups (0..5) go to list 0, or 8 out of relief's reach; scaled (coarse LoD) solid groups go to
-			// list 7; cutouts to list 1 near by and 9 further off.
+			// Unit-scale solid groups (0..5) go to list 0, or 8 out of relief's reach; cutouts near by to list 1. The rest only
+			// has a shading pass (cs_cull_visible).
 			let local = -(inverse_linear(s.model) * s.model[3].xyz);
 			let scale = length(s.model[0].xyz);
 			let nearest = distance(local, clamp(local, lo, hi)) * scale;
-			let solidList = select(8u, 0u, nearest <= cull.reliefReach);
-			append(select(solidList, 7u, scale > 1.5), i, s, faces_seen_from(local, lo, hi) & 63u);
+			if (scale <= 1.5)
+			{
+				append(select(8u, 0u, nearest <= cull.reliefReach), i, s, faces_seen_from(local, lo, hi) & 63u);
+			}
 			let cutoutStart = s.faceStart[6u];
 			let cutoutEnd = s.faceStart[7u];
-			if (cutoutEnd > cutoutStart)
-			{
-				append_run(select(9u, 1u, nearest <= cutout_near), i, cutoutStart, cutoutEnd);
-			}
+			if (cutoutEnd > cutoutStart && nearest <= cutout_near) { append_run(1u, i, cutoutStart, cutoutEnd); }
 		}
 	}
 	else

@@ -23,6 +23,9 @@ namespace
 	constexpr unsigned char s_cull_shader[] = {
 #embed "voxel_cull.wgsl"
 	};
+	constexpr unsigned char s_occlusion_shader[] = {
+#embed "voxel_occlusion.wgsl"
+	};
 
 	std::string_view text(const unsigned char* data, std::size_t size)
 	{
@@ -47,7 +50,7 @@ namespace
 		std::uint32_t count;
 		std::uint32_t stride;
 		float reliefReach;
-		std::uint32_t pad;
+		std::uint32_t occlusion;
 	};
 	// struct DrawArgs in voxel_cull.wgsl (a DrawIndirect's arguments).
 	struct DrawArgsGpu
@@ -57,9 +60,12 @@ namespace
 		std::uint32_t firstVertex;
 		std::uint32_t firstInstance;
 	};
-	// The culling's lists (see voxel_cull.wgsl): solid opaque, cutout opaque, 3 solid shadow cascades, 2 cutout ones, scaled
-	// solid opaque, solid opaque out of relief's reach, and cutout opaque further off.
-	constexpr std::uint32_t s_scaled_list{ 7 }, s_plain_list{ 8 }, s_far_cutout_list{ 9 }, s_lists{ 10 };
+	// The culling's lists (see voxel_cull.wgsl): for depth, solid opaque, cutout opaque, 3 solid shadow cascades, 2 cutout
+	// ones, and (8) solid opaque out of relief's reach; for shading, the others.
+	constexpr std::uint32_t s_scaled_list{ 7 }, s_plain_list{ 8 }, s_far_cutout_list{ 9 }, s_solid_shading_list{ 10 },
+		s_cutout_shading_list{ 11 }, s_lists{ 12 };
+	// The first level of the farthest depths (a power of two each way; each next is half as large, down to one texel).
+	constexpr std::uint32_t s_farthest_width{ 1024 }, s_farthest_height{ 512 }, s_farthest_levels{ 11 };
 	constexpr std::uint32_t s_batch_quads{ 64 };
 
 	constexpr std::uint64_t s_initial_pool_quads{ 1u << 18 };	// 2 MiB
@@ -246,10 +252,8 @@ namespace ax
 			desc.multisample.count = 1;
 			desc.fragment = &fragmentState;
 			m_opaquePipeline = m_device.CreateRenderPipeline(&desc);
-			desc.label = "VoxelsOpaqueBatched";
 			desc.vertex.entryPoint = "vs_voxel_batched";
-			m_opaqueBatchedPipeline = m_device.CreateRenderPipeline(&desc);
-			// When relief is active, a depth-only pre-pass discards beveled silhouettes so the shading pass runs with
+			// A depth-only pre-pass (draw_depth) discards beveled silhouettes and leaves' gaps, so the shading pass runs with
 			// Equal-Z and no discard, preserving full hardware early-Z rejection on occluded terrain behind it.
 			{
 				wgpu::DepthStencilState equalDepth{ depth };
@@ -258,18 +262,21 @@ namespace ax
 				desc.depthStencil = &equalDepth;
 				desc.label = "VoxelsOpaqueReliefBatched";
 				m_opaqueReliefBatchedPipeline = m_device.CreateRenderPipeline(&desc);
-				std::array<wgpu::ColorTargetState, 3> noColorTargets{ targets };
-				for (auto& t : noColorTargets) t.writeMask = wgpu::ColorWriteMask::None;
 				wgpu::FragmentState depthFragment{ fragmentState };
 				depthFragment.entryPoint = "fs_voxel_relief_depth";
-				depthFragment.targets = noColorTargets.data();
+				depthFragment.targetCount = 0;
+				depthFragment.targets = nullptr;
 				desc.depthStencil = &depth;
 				desc.fragment = &depthFragment;
 				desc.label = "VoxelsReliefDepthBatched";
 				m_reliefDepthBatchedPipeline = m_device.CreateRenderPipeline(&desc);
-				depthFragment.entryPoint = "fs_voxel_depth";
+				// (Out of relief's reach nothing is cut away: no fragment shader.)
+				desc.fragment = nullptr;
 				desc.label = "VoxelsDepthBatched";
+				desc.vertex.entryPoint = "vs_voxel_depth_batched";
 				m_depthBatchedPipeline = m_device.CreateRenderPipeline(&desc);
+				desc.vertex.entryPoint = "vs_voxel_batched";
+				desc.fragment = &depthFragment;
 				depthFragment.entryPoint = "fs_voxel_cutout_depth";
 				desc.label = "VoxelsCutoutDepthBatched";
 				m_cutoutDepthBatchedPipeline = m_device.CreateRenderPipeline(&desc);
@@ -424,6 +431,58 @@ namespace ax
 			desc.compute.entryPoint = "cs_cull";
 			m_cullPipeline = m_device.CreateComputePipeline(&desc);
 
+			// The second culling, by the depth pre-pass, and what makes the farthest depths it reads.
+			const auto create_layout{ [this](const char* label, std::span<const wgpu::BindGroupLayoutEntry> entries)
+			{
+				wgpu::BindGroupLayoutDescriptor layoutDesc{};
+				layoutDesc.label = label;
+				layoutDesc.entryCount = entries.size();
+				layoutDesc.entries = entries.data();
+				return m_device.CreateBindGroupLayout(&layoutDesc);
+			} };
+			std::array<wgpu::BindGroupLayoutEntry, 3> farthestEntries{};
+			for (std::uint32_t binding{}; binding < 3; ++binding)
+			{
+				farthestEntries[binding].binding = binding;
+				farthestEntries[binding].visibility = compute;
+			}
+			farthestEntries[0].texture.sampleType = wgpu::TextureSampleType::Depth;
+			farthestEntries[1].storageTexture.access = wgpu::StorageTextureAccess::WriteOnly;
+			farthestEntries[1].storageTexture.format = wgpu::TextureFormat::R32Float;
+			farthestEntries[2].texture.sampleType = wgpu::TextureSampleType::UnfilterableFloat;
+			m_farthestBaseLayout = create_layout("VoxelFarthestBase", std::span{ farthestEntries }.first(2));
+			m_farthestHalfLayout = create_layout("VoxelFarthestHalf", std::span{ farthestEntries }.last(2));
+			wgpu::BindGroupLayoutEntry occlusionEntry{ farthestEntries[2] };
+			occlusionEntry.binding = 0;
+			m_occlusionLayout = create_layout("VoxelOcclusion", std::span{ &occlusionEntry, 1 });
+
+			const std::array<wgpu::BindGroupLayout, 3> visibleLayouts{ scene.shadow_frame_layout(), m_cullLayout, m_occlusionLayout };
+			pipelineLayoutDesc.bindGroupLayoutCount = visibleLayouts.size();
+			pipelineLayoutDesc.bindGroupLayouts = visibleLayouts.data();
+			desc.label = "VoxelCullVisible";
+			desc.layout = m_device.CreatePipelineLayout(&pipelineLayoutDesc);
+			desc.compute.entryPoint = "cs_cull_visible";
+			m_cullVisiblePipeline = m_device.CreateComputePipeline(&desc);
+
+			wgpu::ShaderSourceWGSL occlusionWgsl{};
+			const auto occlusionSource{ text(s_occlusion_shader, sizeof(s_occlusion_shader)) };
+			occlusionWgsl.code = { occlusionSource.data(), occlusionSource.size() };
+			wgpu::ShaderModuleDescriptor occlusionShaderDesc{};
+			occlusionShaderDesc.nextInChain = &occlusionWgsl;
+			occlusionShaderDesc.label = "VoxelOcclusion";
+			desc.compute.module = m_device.CreateShaderModule(&occlusionShaderDesc);
+			pipelineLayoutDesc.bindGroupLayoutCount = 1;
+			pipelineLayoutDesc.bindGroupLayouts = &m_farthestBaseLayout;
+			desc.label = "VoxelFarthestBase";
+			desc.layout = m_device.CreatePipelineLayout(&pipelineLayoutDesc);
+			desc.compute.entryPoint = "cs_farthest_base";
+			m_farthestBasePipeline = m_device.CreateComputePipeline(&desc);
+			pipelineLayoutDesc.bindGroupLayouts = &m_farthestHalfLayout;
+			desc.label = "VoxelFarthestHalf";
+			desc.layout = m_device.CreatePipelineLayout(&pipelineLayoutDesc);
+			desc.compute.entryPoint = "cs_farthest_half";
+			m_farthestHalfPipeline = m_device.CreateComputePipeline(&desc);
+
 			wgpu::BufferDescriptor counterDesc{};
 			counterDesc.label = "VoxelCullCounters";
 			counterDesc.size = s_counter_bytes;
@@ -437,8 +496,9 @@ namespace ax
 				readDesc.usage = wgpu::BufferUsage::MapRead | wgpu::BufferUsage::CopyDst;
 				readback.buffer = gpu::create_buffer(m_device, readDesc, "Voxels");
 			}
-			m_gpuCullingAvailable = m_cullPipeline != nullptr && m_opaqueBatchedPipeline != nullptr
-				&& m_reliefDepthBatchedPipeline != nullptr && m_depthBatchedPipeline != nullptr &&m_opaqueReliefBatchedPipeline != nullptr
+			m_gpuCullingAvailable = m_cullPipeline != nullptr && m_cullVisiblePipeline != nullptr && m_farthestBasePipeline != nullptr
+				&& m_farthestHalfPipeline != nullptr
+				&& m_reliefDepthBatchedPipeline != nullptr && m_depthBatchedPipeline != nullptr && m_opaqueReliefBatchedPipeline != nullptr
 				&& m_scaledBatchedPipeline != nullptr && m_cutoutBatchedPipeline != nullptr
 				&& m_cutoutDepthBatchedPipeline != nullptr && m_farCutoutBatchedPipeline != nullptr
 				&& m_shadowSolidBatchedPipeline != nullptr && m_shadowBatchedPipeline != nullptr;
@@ -1000,6 +1060,7 @@ namespace ax
 				m_stats.drawn = counts[0];
 				m_stats.culled = counts[1];
 				m_stats.quadsDrawn = counts[2];
+				m_stats.quadsHidden = counts[3];
 			}
 		}
 	}
@@ -1285,7 +1346,7 @@ namespace ax
 					.firstVertex = static_cast<std::uint32_t>(list * v.batchCapacity * s_batch_quads * 6), .firstInstance = 0 };
 			m_queue.WriteBuffer(v.draws, 0, draws.data(), sizeof(draws));
 			const CullGpu params{ .count = v.sectionCount, .stride = static_cast<std::uint32_t>(v.batchCapacity),
-				.reliefReach = m_reliefReach, .pad = {} };
+				.reliefReach = m_reliefReach, .occlusion = m_occlusionCulling ? 1u : 0u };
 			m_queue.WriteBuffer(v.cullParams, 0, &params, sizeof(params));
 			if (frame.view == 0) encoder.ClearBuffer(m_counters);
 			wgpu::ComputePassDescriptor passDesc{};
@@ -1296,16 +1357,114 @@ namespace ax
 			pass.SetBindGroup(1, v.cullGroup);
 			pass.DispatchWorkgroups((v.sectionCount + 63) / 64);
 			pass.End();
-			// The main view's counts, read back once the frame is submitted.
-			if (frame.view == 0)
-				for (auto& readback : m_readbacks)
-					if (*readback.state == 0)
-					{
-						encoder.CopyBufferToBuffer(m_counters, 0, readback.buffer, 0, s_counter_bytes);
-						*readback.state = 1;
-						break;
-					}
 		}
+		timed(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count(), frame.view);
+	}
+
+	bool VoxelRenderer::has_depth(const SceneFrame& frame) const
+	{
+		const auto found{ m_views.find(frame.view) };
+		return found != m_views.end() && found->second.gpu && found->second.sectionCount > 0 && found->second.group != nullptr
+			&& found->second.cullGroup != nullptr;
+	}
+
+	void VoxelRenderer::draw_depth(wgpu::RenderPassEncoder& pass, const SceneFrame& frame)
+	{
+		if (!has_depth(frame)) return;
+		const auto start{ std::chrono::steady_clock::now() };
+		auto& v{ view(frame.view) };
+		// All but the coarse distance and far cutouts, what may cut pixels away with as little shader as decides that. Front to
+		// back (the sections' order).
+		pass.SetBindGroup(0, frame.frameGroup);
+		pass.SetBindGroup(1, v.group);
+		pass.SetPipeline(m_hasRelief ? m_reliefDepthBatchedPipeline : m_depthBatchedPipeline);
+		pass.DrawIndirect(v.draws, 0);
+		pass.SetPipeline(m_depthBatchedPipeline);
+		pass.DrawIndirect(v.draws, s_plain_list * sizeof(DrawArgsGpu));
+		pass.SetPipeline(m_cutoutDepthBatchedPipeline);
+		pass.DrawIndirect(v.draws, sizeof(DrawArgsGpu));
+		timed(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count(), frame.view);
+	}
+
+	bool VoxelRenderer::prepare_farthest(View& v, const wgpu::TextureView& depth)
+	{
+		if (v.occlusionGroup != nullptr && v.depth.Get() == depth.Get()) return true;
+		// (Kept, so the comparison cannot take a new view at the same address for the old one.)
+		v.depth = depth;
+		if (v.farthest == nullptr)
+		{
+			wgpu::TextureDescriptor desc{};
+			desc.label = "VoxelFarthestDepth";
+			desc.size = { s_farthest_width, s_farthest_height, 1 };
+			desc.format = wgpu::TextureFormat::R32Float;
+			desc.mipLevelCount = s_farthest_levels;
+			desc.usage = wgpu::TextureUsage::StorageBinding | wgpu::TextureUsage::TextureBinding;
+			v.farthest = gpu::create_texture(m_device, desc, "Voxels");
+			if (v.farthest == nullptr) return false;
+		}
+		const auto create_group{ [this](const wgpu::BindGroupLayout& layout, std::span<const wgpu::BindGroupEntry> entries)
+		{
+			wgpu::BindGroupDescriptor desc{};
+			desc.label = "VoxelOcclusion";
+			desc.layout = layout;
+			desc.entryCount = entries.size();
+			desc.entries = entries.data();
+			return m_device.CreateBindGroup(&desc);
+		} };
+		v.farthestGroups.clear();
+		wgpu::TextureView above{};
+		for (std::uint32_t level{}; level < s_farthest_levels; ++level)
+		{
+			wgpu::TextureViewDescriptor viewDesc{};
+			viewDesc.baseMipLevel = level;
+			viewDesc.mipLevelCount = 1;
+			const auto written{ v.farthest.CreateView(&viewDesc) };
+			std::array<wgpu::BindGroupEntry, 2> entries{};
+			entries[0].binding = level == 0 ? 0 : 2;
+			entries[0].textureView = level == 0 ? depth : above;
+			entries[1].binding = 1;
+			entries[1].textureView = written;
+			v.farthestGroups.push_back(create_group(level == 0 ? m_farthestBaseLayout : m_farthestHalfLayout, entries));
+			above = written;
+		}
+		wgpu::BindGroupEntry entry{};
+		entry.binding = 0;
+		entry.textureView = v.farthest.CreateView();
+		v.occlusionGroup = create_group(m_occlusionLayout, std::span{ &entry, 1 });
+		return v.occlusionGroup != nullptr;
+	}
+
+	void VoxelRenderer::after_depth(wgpu::CommandEncoder& encoder, const SceneFrame& frame, const wgpu::TextureView& depth)
+	{
+		if (!has_depth(frame)) return;
+		const auto start{ std::chrono::steady_clock::now() };
+		auto& v{ view(frame.view) };
+		if (!prepare_farthest(v, depth)) return;
+		wgpu::ComputePassDescriptor passDesc{};
+		passDesc.label = "VoxelOcclusion";
+		auto pass{ encoder.BeginComputePass(&passDesc) };
+		if (m_occlusionCulling)
+			for (std::uint32_t level{}; level < s_farthest_levels; ++level)
+			{
+				if (level < 2) pass.SetPipeline(level == 0 ? m_farthestBasePipeline : m_farthestHalfPipeline);
+				pass.SetBindGroup(0, v.farthestGroups[level]);
+				pass.DispatchWorkgroups((std::max(s_farthest_width >> level, 1u) + 7) / 8, (std::max(s_farthest_height >> level, 1u) + 7) / 8);
+			}
+		pass.SetPipeline(m_cullVisiblePipeline);
+		pass.SetBindGroup(0, frame.shadowFrameGroup);
+		pass.SetBindGroup(1, v.cullGroup);
+		pass.SetBindGroup(2, v.occlusionGroup);
+		pass.DispatchWorkgroups((v.sectionCount + 63) / 64);
+		pass.End();
+		// The main view's counts, read back once the frame is submitted.
+		if (frame.view == 0)
+			for (auto& readback : m_readbacks)
+				if (*readback.state == 0)
+				{
+					encoder.CopyBufferToBuffer(m_counters, 0, readback.buffer, 0, s_counter_bytes);
+					*readback.state = 1;
+					break;
+				}
 		timed(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count(), frame.view);
 	}
 
@@ -1388,24 +1547,14 @@ namespace ax
 		// full hardware early-Z), then alpha-tested cutouts.
 		if (v.gpu)
 		{
-			constexpr std::uint64_t plain{ s_plain_list * sizeof(DrawArgsGpu) };
-			constexpr std::uint64_t scaled{ s_scaled_list * sizeof(DrawArgsGpu) };
-			constexpr std::uint64_t cutout{ sizeof(DrawArgsGpu) };
-			// The depth of all but the coarse distance and far cutouts first, what may cut pixels away with as little shader as decides that;
-			// then each pixel is shaded once, and the distance only where it shows.
-			pass.SetPipeline(m_hasRelief ? m_reliefDepthBatchedPipeline : m_depthBatchedPipeline);
-			pass.DrawIndirect(v.draws, 0);
-			pass.SetPipeline(m_depthBatchedPipeline);
-			pass.DrawIndirect(v.draws, plain);
-			pass.SetPipeline(m_cutoutDepthBatchedPipeline);
-			pass.DrawIndirect(v.draws, cutout);
+			// After the depth pre-pass (draw_depth), without what it hides: each pixel is shaded once, and the coarse distance
+			// and far cutouts (not in it) only where they show.
 			pass.SetPipeline(m_opaqueReliefBatchedPipeline);
-			pass.DrawIndirect(v.draws, 0);
-			pass.DrawIndirect(v.draws, plain);
+			pass.DrawIndirect(v.draws, s_solid_shading_list * sizeof(DrawArgsGpu));
 			pass.SetPipeline(m_scaledBatchedPipeline);
-			pass.DrawIndirect(v.draws, scaled);
+			pass.DrawIndirect(v.draws, s_scaled_list * sizeof(DrawArgsGpu));
 			pass.SetPipeline(m_cutoutBatchedPipeline);
-			pass.DrawIndirect(v.draws, cutout);
+			pass.DrawIndirect(v.draws, s_cutout_shading_list * sizeof(DrawArgsGpu));
 			pass.SetPipeline(m_farCutoutBatchedPipeline);
 			pass.DrawIndirect(v.draws, s_far_cutout_list * sizeof(DrawArgsGpu));
 		}

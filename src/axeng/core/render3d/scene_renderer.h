@@ -342,6 +342,13 @@ namespace ax
 		// (coloured glass). The fragment returns the light let through (rgb, multiplied into the map's) and its depth in
 		// the cascade (alpha, the least kept): what lies beyond that depth from the sun is lit in the product's colour.
 		virtual void draw_shadow_tint(wgpu::RenderPassEncoder&, const SceneFrame&, const ShadowCascade&) {}
+		// Whether the layer has a depth pre-pass this frame (asked after prepare). If any has, a pass with depth alone
+		// (depth_format, cleared, Greater) comes before the opaque pass, which then goes on from its depth.
+		virtual bool has_depth(const SceneFrame&) const { return false; }
+		// In that pass.
+		virtual void draw_depth(wgpu::RenderPassEncoder&, const SceneFrame&) {}
+		// After it, before the opaque pass: compute work with the depth drawn (finding what it hides).
+		virtual void after_depth(wgpu::CommandEncoder&, const SceneFrame&, const wgpu::TextureView& /*depth*/) {}
 		// In the opaque pass: geometry writing depth and SceneRenderer::opaque_targets() (struct SceneSurface).
 		virtual void draw_opaque(wgpu::RenderPassEncoder&, const SceneFrame&) {}
 		// In the translucent pass, after the opaque scene, its reflections and sky are drawn and copied: blended geometry

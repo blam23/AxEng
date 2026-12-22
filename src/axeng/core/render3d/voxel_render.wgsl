@@ -26,7 +26,8 @@ struct Material
 
 struct VoxelOut
 {
-	@builtin(position) position: vec4f,
+	// (Invariant: vs_voxel_depth_batched has to come to the very same depths.)
+	@builtin(position) @invariant position: vec4f,
 	@location(0) relative: vec3f,
 	@location(1) @interpolate(flat) normal: vec3f,
 	@location(2) uv: vec2f,
@@ -125,6 +126,36 @@ fn vs_voxel_batched(@builtin(vertex_index) vertex: u32) -> VoxelOut
 	out = expand(at.y, at.x);
 	out.position = vec4f(out.current.xy - frame.jitter.xy * out.current.w, out.current.zw);
 	return out;
+}
+
+// The positions of vs_voxel_batched alone, for the depth pre-pass of solid faces out of relief's reach: worked out in the
+// same steps, as the shading pass then draws where the depth is equal. (Solid faces do not sway or cross.)
+@vertex
+fn vs_voxel_depth_batched(@builtin(vertex_index) vertex: u32) -> @builtin(position) @invariant vec4f
+{
+	let at = batched(vertex);
+	if (at.x == no_section) { return vec4f(0.0, 0.0, 2.0, 1.0); }
+	let quad = quads[sections[at.x].quadOffset + at.y / 6u];
+	let lo = quad.x;
+	let hi = quad.y;
+	let size = quad_size(lo);
+	let face = (lo >> 28u) & 7u;
+	let ambient = hi & 255u;
+	let axis = face / 2u;
+	let positive = (face & 1u) == 0u;
+	let flip = (ambient & 3u) + ((ambient >> 4u) & 3u) < ((ambient >> 2u) & 3u) + ((ambient >> 6u) & 3u);
+	var slot = at.y % 6u;
+	if (!positive) { slot = array<u32, 6>(0u, 2u, 1u, 3u, 5u, 4u)[slot]; }
+	let cornerIndex = select(splitA[slot], splitB[slot], flip);
+	let corner = corners[cornerIndex];
+	var local = vec3f(f32(lo & 63u), f32((lo >> 6u) & 63u), f32((lo >> 12u) & 63u));
+	local[axis] += select(0.0, 1.0, positive);
+	local[(axis + 1u) % 3u] += corner.x * size.x;
+	local[(axis + 2u) % 3u] += corner.y * size.y;
+	local.y -= corner_inset(lo, hi, cornerIndex);
+	let relative = sections[at.x].model * vec4f(local, 1.0);
+	let current = frame.unjitteredViewProjection * relative;
+	return vec4f(current.xy - frame.jitter.xy * current.w, current.zw);
 }
 
 struct ShadowCutoutOut
@@ -1617,7 +1648,7 @@ fn relief_distant(in: VoxelOut, material: Material, dist: f32, uvGrad: vec4f) ->
 // Depth-only relief pre-pass (used with ColorWriteMask::None): discards pixels carved away by open beveled edges so
 // the following fs_voxel_opaque pass can run with Equal-Z, no discard, and full hardware early-Z rejection.
 @fragment
-fn fs_voxel_relief_depth(in: VoxelOut) -> SceneSurface
+fn fs_voxel_relief_depth(in: VoxelOut)
 {
 	let dist = length(in.relative);
 	let material = materials[in.layer];
@@ -1626,14 +1657,6 @@ fn fs_voxel_relief_depth(in: VoxelOut) -> SceneSurface
 	{
 		if (!relief_hit(in, material)) { discard; }
 	}
-	var out: SceneSurface;
-	return out;
-}
-
-// The same pre-pass out of relief's reach: nothing is cut away, so only the depth counts.
-@fragment
-fn fs_voxel_depth()
-{
 }
 
 // Unit-scale solid opaque faces: no discard, enabling full hardware early-Z rejection on front-to-back terrain draws
