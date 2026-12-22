@@ -547,10 +547,14 @@ TEST_F(SceneRendererTest, TracedReflectionsShowWhatIsBehindTheCamera)
 			blocks.push_back({ { x, y, 26 }, static_cast<ax::voxel::BlockId>(x < 16 ? 1 : 4) });
 		}
 	for (const auto& [at, id] : blocks) chunk->set(at.x, at.y, at.z, id);
+	// Plants all the way across between them (only the volume has them): far thinner than their voxels, so no ray meets one.
+	for (int y{ 4 }; y < 28; ++y)
+		for (int x{ 4 }; x < 28; ++x) chunk->set(x, y, 22, 5);
 	const auto mesh{ material_mesh(blocks) };
 	m_scene.camera().position = { 16.0, 16.0, 17.0 };
 	auto& indirect{ m_scene.indirect_light() };
 	std::array<ax::IndirectMaterial, 6> materials{};
+	materials[5] = { .colour = { 0.004f, 0.004f, 0.9f }, .kind = ax::IndirectKind::Tint, .cover = 0.0f };
 	materials[1] = { .colour = { 0.72f, 0.02f, 0.02f }, .kind = ax::IndirectKind::Solid };
 	materials[2] = { .colour = { 0.6f, 0.6f, 0.6f }, .kind = ax::IndirectKind::Solid };
 	materials[4] = { .colour = { 0.15f, 0.15f, 0.15f }, .kind = ax::IndirectKind::Solid, .emission = { 40.0f, 40.0f, 40.0f } };

@@ -254,7 +254,9 @@ fn trace_voxels(origin: vec3f, normal: vec3f, direction: vec3f, maxSteps: i32) -
 			if (clear) { continue; }
 		}
 		let voxel = textureLoad(indirectVoxels, indirect_wrap(frame.indirectOrigin.xyz + cell), 0);
-		if (voxel.a <= 0.25) { continue; }
+		// (No cover at all is something thin, a plant: it fills far less than its voxel, so the ray misses it. The screen
+		// has its true shape.)
+		if (voxel.a * 255.0 < 77.5) { continue; }
 		var n = vec3f(0.0);
 		n[a] = -f32(step[a]);
 		if (voxel.a > 0.75)

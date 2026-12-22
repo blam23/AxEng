@@ -45,7 +45,8 @@ namespace ax
 		// Light the block gives off (with cascades only): a solid block's faces' radiance, or what a see-through block adds
 		// to a ray crossing it (glowing plants).
 		glm::vec3 emission{ 0.0f };
-		// For a tinted voxel, how solid it looks in a traced reflection (0 clear glass .. 1 as good as solid, as leaves).
+		// For a tinted voxel, how solid it looks in a traced reflection (near 0 clear glass, which still tints .. 1 as good
+		// as solid, as leaves). Exactly 0 leaves it out of them: something thin (a plant), which would look a voxel wide.
 		float cover{ 0.5f };
 	};
 
