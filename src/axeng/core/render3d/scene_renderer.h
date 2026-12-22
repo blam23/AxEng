@@ -589,6 +589,8 @@ namespace ax
 			glm::mat4 previousViewProjection{ 1.0f };
 			glm::dvec3 previousPosition{};
 			bool hasPrevious{ false };
+			// How many frames the camera has stayed where it is.
+			std::uint32_t stillFrames{};
 			bool historyValid{ false };
 			std::uint32_t historyIndex{};
 			std::uint64_t frameIndex{};

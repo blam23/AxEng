@@ -8,6 +8,7 @@ struct Taa
 	history: f32,	// 1 when the history holds last frame, 0 to start afresh
 	blend: f32,	// the share of this frame for a still pixel
 	nearPlane: f32,	// in blocks: a pixel's distance is this over its (reverse) depth
+	uncovering: f32,	// 1 while the camera moves (and a few frames after), when what is near uncovers what is behind it
 };
 
 @group(0) @binding(0) var current: texture_2d<f32>;
@@ -82,7 +83,8 @@ fn fs_taa(in: TaaOut) -> @location(0) vec4f
 	let texel = vec2i(in.position.xy);
 	let limit = vec2i(taa.size) - 1;
 	let centre = textureLoad(current, texel, 0).rgb;
-	if (taa.history < 0.5) { return vec4f(centre, 1.0); }
+	// (Alpha is how far the next frame may trust this one as distant: see `earned`.)
+	if (taa.history < 0.5) { return vec4f(centre, 0.0); }
 
 	// The neighbourhood's colour statistics (3x3), and the nearest surface's motion (5-tap X pattern, reverse depth).
 	var m1 = vec3f(0.0);
@@ -116,7 +118,7 @@ fn fs_taa(in: TaaOut) -> @location(0) vec4f
 	let velocity = textureLoad(motion, nearestTexel, 0).xy;
 	let uv = (in.position.xy) / taa.size;
 	let previousUv = uv - velocity;
-	if (any(previousUv < vec2f(0.0)) || any(previousUv > vec2f(1.0))) { return vec4f(centre, 1.0); }
+	if (any(previousUv < vec2f(0.0)) || any(previousUv > vec2f(1.0))) { return vec4f(centre, 0.0); }
 
 	// Moving pixels keep a tighter box and more of this frame, so moving things do not trail; still pixels allow a
 	// wider neighbourhood box so thin distant edges converge without shimmering under jitter.
@@ -124,8 +126,14 @@ fn fs_taa(in: TaaOut) -> @location(0) vec4f
 	// Far off, blocks are smaller than a pixel, and each jittered frame hits other ones: their history looks stale beside
 	// every single frame, though it is just what they average to. So there it is trusted much further, unless it moves.
 	// (Not the sky, whose clouds and lightning do change.)
-	let distant = select(0.0, smoothstep(120.0, 450.0, taa.nearPlane / max(nearest, 1e-9)), nearest > 0.0);
-	let trust = distant * (1.0 - smoothstep(0.25, 1.5, speed));
+	let far = smoothstep(120.0, 450.0, taa.nearPlane / max(nearest, 1e-9));
+	let distant = select(0.0, far, nearest > 0.0);
+	// The history has to have earned it, by having been the distance for some frames: what something near has just
+	// uncovered (a ledge, as the camera jumps) holds that thing's colours, which would stay as a ghost of it. (The sky
+	// counts as far here: it shows between distant blocks from one jittered frame to the next.)
+	let earlier = textureGather(3, historyTexture, linearSampler, previousUv);
+	let earned = min(min(earlier.x, earlier.y), min(earlier.z, earlier.w));
+	let trust = min(distant, earned) *(1.0 - smoothstep(0.25, 1.5, speed));
 	let gamma = mix(mix(1.85, 0.80, clamp(speed / 3.0, 0.0, 1.0)), 6.0, trust);
 	let lo = mean - sigma * gamma;
 	let hi = mean + sigma * gamma;
@@ -142,8 +150,17 @@ fn fs_taa(in: TaaOut) -> @location(0) vec4f
 	let scale = max(abs(offset.x) / extent.x, max(abs(offset.y) / extent.y, abs(offset.z) / extent.z));
 	if (scale > 1.0) { history = mean + offset / scale; }
 
-	let blend = clamp(taa.blend + speed * 0.03, taa.blend, 0.5);
+	var blend = clamp(taa.blend + speed * 0.03, taa.blend, 0.5);
+	// Where all of the history sampled was something near, none of it is the distance now seen: the average starts afresh
+	// (this frame alone, then half of it, a third...). Any of it far is enough to go on, as beside an edge, which jitter
+	// moves to and fro. Only as the camera moves: seen from one place, jitter alone finds the distance through gaps
+	// smaller than a pixel (between leaves) in some frames and not in others, and starting afresh each time would flicker.
+	if (far > 0.0 && taa.uncovering > 0.5)
+	{
+		let known = clamp(max(max(earlier.x, earlier.y), max(earlier.z, earlier.w)) / far, 0.0, 1.0);
+		blend = max(blend, (1.0 - smoothstep(0.75, 1.0, known)) / (1.0 + 8.0 * known));
+	}
 	let now = to_ycocg(compress(centre));
 	let result = mix(history, now, blend);
-	return vec4f(uncompress(from_ycocg(result)), 1.0);
+	return vec4f(uncompress(from_ycocg(result)), min(far, earned + 0.125 * far));
 }

@@ -194,7 +194,8 @@ namespace
 		float history;
 		float blend;
 		float nearPlane;
-		float unused[3];
+		float uncovering;
+		float unused[2];
 	};
 	static_assert(sizeof(TaaGpu) == 32);
 
@@ -1526,6 +1527,7 @@ namespace ax
 		constexpr double wrap_span{ 65536.0 };
 		const glm::dvec3 wrapped{ camera.position - glm::round(camera.position / wrap_span) * wrap_span };
 		const glm::vec3 moved{ camera.position - view.previousPosition };
+		view.stillFrames = glm::length(moved) > 1e-4f ? 0 : view.stillFrames + 1;
 		constexpr double cloud_period{ 16384.0 };
 		const bool cloudsOn{ env.clouds && env.cloudCoverage > 0.001f && !env.cameraInVolume };
 		if (!cloudsOn)
@@ -2095,7 +2097,7 @@ namespace ax
 			const auto index{ view.historyIndex };
 			const TaaGpu data{ .width = static_cast<float>(view.width), .height = static_cast<float>(view.height),
 				.history = view.historyValid ? 1.0f : 0.0f, .blend = s_taa_blend,
-				.nearPlane = m_camera.nearPlane, .unused = {} };
+				.nearPlane = m_camera.nearPlane, .uncovering = view.stillFrames < 8 ? 1.0f : 0.0f, .unused = {} };
 			m_queue.WriteBuffer(view.taaBuffer, 0, &data, sizeof(data));
 			const auto colour{ attachment(view.historyViews[index], true) };
 			wgpu::RenderPassDescriptor passDesc{};

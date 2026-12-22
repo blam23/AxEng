@@ -1057,6 +1057,54 @@ TEST_F(SceneRendererTest, DistantBlocksSmallerThanAPixelDoNotFlicker)
 	for (int channel{}; channel < 3; ++channel) EXPECT_NEAR(mean(last, channel), mean(plain, channel), 4.0) << "channel " << channel;
 }
 
+TEST_F(SceneRendererTest, SomethingNearLeavesNoGhostOverTheDistance)
+{
+	material_blocks();
+	auto& env{ m_scene.environment() };
+	env.temporalAntiAliasing = true;
+	env.tonemap.autoExposure = false;
+	env.tonemap.bloom = false;
+	env.lightShafts = 0.0f;
+	env.reflections = false;
+	env.shadowDistance = 0.0f;
+	env.cloudCoverage = 0.0f;
+	env.sunDirection = glm::normalize(glm::vec3{ 0.3f, 0.7f, 0.5f });
+	env.sunColour = { 2.5f, 2.4f, 2.2f };
+	std::vector<std::pair<glm::ivec3, ax::voxel::BlockId>> blocks{};
+	for (int y{}; y < 32; ++y)
+		for (int x{}; x < 32; ++x) blocks.push_back({ { x, y, 0 }, ax::voxel::BlockId{ 1 } });
+	const auto wall{ material_mesh(blocks) };
+	const auto block{ material_mesh(std::vector<std::pair<glm::ivec3, ax::voxel::BlockId>>{ { { 0, 0, 0 }, ax::voxel::BlockId{ 2 } } }) };
+	m_scene.camera().position = { 0.0, 0.0, 0.0 };
+	int index{};
+	const auto frame{ [&](bool covered)
+	{
+		for (int side{ -6 }; side < 6; ++side)
+			for (int up{ -4 }; up < 4; ++up)
+				m_voxels.draw(wall, glm::translate(glm::dmat4{ 1.0 }, glm::dvec3{ side * 32.0, up * 32.0, -700.0 }), glm::vec3{ 0.0f },
+					glm::vec3{ 32.0f, 32.0f, 1.0f });
+		if (covered)
+			m_voxels.draw(block, glm::translate(glm::dmat4{ 1.0 }, glm::dvec3{ -0.5, -0.5, -4.0 }), glm::vec3{ 0.0f }, glm::vec3{ 1.0f });
+		return render(index++ / 60.0);
+	} };
+	Image before{};
+	for (int i{}; i < 60; ++i) before = frame(false);
+	Image over{};
+	for (int i{}; i < 30; ++i) over = frame(true);
+	const auto difference{ [](const Image& a, const Image& b)
+	{
+		int most{};
+		for (int y{ 58 }; y < 70; ++y)
+			for (int x{ 58 }; x < 70; ++x)
+				for (int channel{}; channel < 3; ++channel) most = std::max(most, std::abs(a.at(x, y)[channel] - b.at(x, y)[channel]));
+		return most;
+	} };
+	ASSERT_GT(difference(over, before), 25) << "the block should stand out from the wall behind it";
+	Image after{};
+	for (int i{}; i < 3; ++i) after = frame(false);
+	EXPECT_LT(difference(after, before), 8) << "the block is still seen after it has gone";
+}
+
 TEST_F(SceneRendererTest, BrokenCloudShadesSomePlacesAndNotOthers)
 {
 	auto& env{ m_scene.environment() };
