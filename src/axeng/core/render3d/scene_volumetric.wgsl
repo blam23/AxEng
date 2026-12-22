@@ -56,13 +56,16 @@ fn fs_volume(in: VolumeOut) -> @location(0) vec4f
 	let skyAtten = select(1.0, 0.55, depth <= 1e-6);
 	let cloudsActive = frame.cloudParams.x > 0.01 && frame.cloudStyle.x > 0.01;
 
+	// With anti-aliasing the samples fall elsewhere every frame and are averaged over many: half as many will do.
+	let averaged = frame.time.z > 0.5;
+
 	var shafts = vec3f(0.0);
 
 	// 1. 3D shadow-map volumetric march: true 3D light/shadow shafts through nearby trees, foliage, buildings and clouds.
 	let strength = frame.shadowSplits.w;
 	if (strength > 0.0 && span > 0.5)
 	{
-		const steps = 28;
+		let steps = select(28, 14, averaged);
 		let blend = frame.shadowTexels.w;
 		var lit = 0.0;
 		for (var i = 0; i < steps; i++)
@@ -109,7 +112,7 @@ fn fs_volume(in: VolumeOut) -> @location(0) vec4f
 		}
 		if (cloudMax > 24.0)
 		{
-			const cloudSteps = 28;
+			let cloudSteps = select(28, 14, averaged);
 			let stepLen = cloudMax / f32(cloudSteps);
 			var cloudLit = 0.0;
 			var weightSum = 0.0;
@@ -160,7 +163,7 @@ fn fs_volume(in: VolumeOut) -> @location(0) vec4f
 				var deltaUv = sunUv - uv;
 				let deltaLen = length(deltaUv);
 				if (deltaLen > 0.90) { deltaUv *= 0.90 / deltaLen; }
-				const ssSteps = 32;
+				let ssSteps = select(32, 16, averaged);
 				let stepUv = deltaUv / f32(ssSteps);
 				var sampleUv = uv + stepUv * noise;
 				var accum = 0.0;

@@ -48,7 +48,7 @@ fn fs_reflect(in: ReflectOut) -> @location(0) vec4f
 	}
 	let cloudShare = cloud_share_before(position, 1.0);
 	// Very smooth surfaces (far water, ice) reflect far scenery as well.
-	let hit = reflect_scene(position + n * 0.02, n, direction, roughness < 0.12, cloudShare);
+	let hit = reflect_scene(position + n * 0.02, n, direction, roughness < 0.12, cloudShare, weight);
 	if (hit.a <= 0.0) { discard; return vec4f(0.0); }
 	// What the surface's shader already reflected: the sky, dimmed by its sky light.
 	let sky = sky_colour(direction) * sky_light_factor(textureLoad(motionTexture, texel, 0).z);

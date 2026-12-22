@@ -1968,7 +1968,7 @@ fn fs_voxel_translucent(in: VoxelOut) -> @location(0) vec4f
 	if (frame.lighting.z > 0.5 && !behind)
 	{
 		// Water mirrors far islands too; other translucent surfaces (glass) only what is near.
-		let hit = reflect_scene(in.relative + geometric * 0.05, geometric, r, volume, cloudShare);
+		let hit = reflect_scene(in.relative + geometric * 0.05, geometric, r, volume, cloudShare, fresnel);
 		reflection = mix(reflection, max(hit.rgb, vec3f(0.0)), hit.a);
 	}
 	let foamMatte = 1.0 - clamp(foamAmount + s.splash * 0.55, 0.0, 1.0) * 0.85;

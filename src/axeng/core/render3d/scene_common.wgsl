@@ -777,6 +777,12 @@ fn indirect_wrap(world: vec3i) -> vec3i
 	return vec3i(world.x & 127, world.y & 127, world.z & 127);
 }
 
+// Whether nothing at all is in the brick of 4x4x4 voxels round a world voxel (IndirectLight keeps that in level 2).
+fn indirect_brick_empty(world: vec3i) -> bool
+{
+	return textureLoad(indirectVoxels, indirect_wrap(world) >> vec3u(2u), 2).a <= 0.0;
+}
+
 fn indirect_index(wrapped: vec3i) -> u32
 {
 	return u32(wrapped.x) + 128u * (u32(wrapped.z) + 128u * u32(wrapped.y));

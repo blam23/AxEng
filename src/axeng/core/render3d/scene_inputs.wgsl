@@ -215,19 +215,44 @@ fn trace_voxels(origin: vec3f, normal: vec3f, direction: vec3f, maxSteps: i32) -
 		cell = vec3i(floor(start));
 		if (any(cell < vec3i(0)) || any(cell >= indirect_size)) { return out; }
 	}
-	let step = vec3i(select(vec3i(-1), vec3i(1), direction > vec3f(0.0)));
+	let forwards = direction > vec3f(0.0);
+	let step = vec3i(select(vec3i(-1), vec3i(1), forwards));
 	let inv = select(vec3f(1e9), 1.0 / abs(direction), abs(direction) > vec3f(1e-6));
-	var next = select(start - vec3f(cell), vec3f(cell + vec3i(1)) - start, direction > vec3f(0.0)) * inv;
-	var veiled = vec3i(-1000);
+	var next = select(start - vec3f(cell), vec3f(cell + vec3i(1)) - start, forwards) * inv;
+	// Bricks of 4 voxels a side with nothing in them (the volume's coarse level says) are crossed in one stride.
+	var brick = cell >> vec3u(2u);
+	var clear = indirect_brick_empty(frame.indirectOrigin.xyz + cell);
 	for (var i = 0; i < maxSteps; i++)
 	{
 		var a = 0u;
-		if (next.y < next[a]) { a = 1u; }
-		if (next.z < next[a]) { a = 2u; }
-		let t = next[a];
-		cell[a] += step[a];
-		next[a] += inv[a];
+		var t: f32;
+		if (clear)
+		{
+			let least = brick * 4;
+			let leave = select(start - vec3f(least), vec3f(least + vec3i(4)) - start, forwards) * inv;
+			if (leave.y < leave[a]) { a = 1u; }
+			if (leave.z < leave[a]) { a = 2u; }
+			t = leave[a];
+			cell = clamp(vec3i(floor(start + direction * t)), least, least + vec3i(3));
+			cell[a] = select(least[a] - 1, least[a] + 4, forwards[a]);
+			next = select(start - vec3f(cell), vec3f(cell + vec3i(1)) - start, forwards) * inv;
+		}
+		else
+		{
+			if (next.y < next[a]) { a = 1u; }
+			if (next.z < next[a]) { a = 2u; }
+			t = next[a];
+			cell[a] += step[a];
+			next[a] += inv[a];
+		}
 		if (any(cell < vec3i(0)) || any(cell >= indirect_size)) { return out; }
+		let within = cell >> vec3u(2u);
+		if (any(within != brick))
+		{
+			brick = within;
+			clear = indirect_brick_empty(frame.indirectOrigin.xyz + cell);
+			if (clear) { continue; }
+		}
 		let voxel = textureLoad(indirectVoxels, indirect_wrap(frame.indirectOrigin.xyz + cell), 0);
 		if (voxel.a <= 0.25) { continue; }
 		var n = vec3f(0.0);
@@ -262,10 +287,11 @@ fn trace_voxels(origin: vec3f, normal: vec3f, direction: vec3f, maxSteps: i32) -
 }
 
 // A reflection by the quality set (SceneEnvironment::reflectionQuality), as trace_reflection returns it. `far`: a smooth
-// surface that shows far scenery too.
-fn reflect_scene(origin: vec3f, normal: vec3f, direction: vec3f, far: bool, cloudShare: f32) -> vec4f
+// surface that shows far scenery too. `share`: how much of what is seen the reflection makes up; too little to notice what
+// is missing (water looked straight down on reflects a fiftieth), and only the screen is asked.
+fn reflect_scene(origin: vec3f, normal: vec3f, direction: vec3f, far: bool, cloudShare: f32, share: f32) -> vec4f
 {
-	let quality = i32(frame.lighting.z) - 1;
+	let quality = select(i32(frame.lighting.z) - 1, 0, share < 0.035);
 	let traced = quality > 0 && frame.cloudShape.w > 0.5;
 	var screen = vec4f(0.0);
 	if (!traced || quality == 1)

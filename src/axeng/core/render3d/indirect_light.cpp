@@ -125,7 +125,9 @@ namespace ax
 		voxelsDesc.size = { static_cast<std::uint32_t>(size.x), static_cast<std::uint32_t>(size.y), static_cast<std::uint32_t>(size.z) };
 		voxelsDesc.format = wgpu::TextureFormat::RGBA8Unorm;
 		voxelsDesc.usage = wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::CopyDst;
-		m_voxels = gpu::create_texture(m_device, voxelsDesc, "Scene3D");
+		// (Level 0 the voxels, level 2 which bricks of them are empty; level 1 is not used.)
+		voxelsDesc.mipLevelCount = 3;
+		m_voxels =gpu::create_texture(m_device, voxelsDesc, "Scene3D");
 		m_voxelsView = m_voxels.CreateView();
 
 		std::array<wgpu::BindGroupLayoutEntry, 3> entries{};
@@ -401,6 +403,24 @@ namespace ax
 		layout.rowsPerImage = voxel::chunk_size;
 		const wgpu::Extent3D extent{ voxel::chunk_size, voxel::chunk_size, voxel::chunk_size };
 		m_queue.WriteTexture(&destination, data, bytes, &layout, &extent);
+		{
+			// Which bricks of 4x4x4 voxels hold anything (level 2), for rays to cross the empty ones at once.
+			constexpr int brick{ 4 }, side{ voxel::chunk_size / brick };
+			std::array<std::uint32_t, static_cast<std::size_t>(side * side * side)> bricks{};
+			for (int z{}; z < voxel::chunk_size; ++z)
+				for (int y{}; y < voxel::chunk_size; ++y)
+					for (int x{}; x < voxel::chunk_size; ++x)
+						if (data[((static_cast<std::size_t>(z) * voxel::chunk_size + static_cast<std::size_t>(y)) * voxel::chunk_size + static_cast<std::size_t>(x)) * 4 + 3] != 0)
+							bricks[static_cast<std::size_t>((z / brick * side + y / brick) * side + x / brick)] = 0xFFFFFFFFu;
+			auto coarse{ destination };
+			coarse.mipLevel = 2;
+			coarse.origin = { destination.origin.x / brick, destination.origin.y / brick, destination.origin.z / brick };
+			wgpu::TexelCopyBufferLayout coarseLayout{};
+			coarseLayout.bytesPerRow = side * 4;
+			coarseLayout.rowsPerImage = side;
+			const wgpu::Extent3D coarseExtent{ side, side, side };
+			m_queue.WriteTexture(&coarse, bricks.data(), sizeof(bricks), &coarseLayout, &coarseExtent);
+		}
 		if (m_emission)
 		{
 			destination.texture = m_emission;
