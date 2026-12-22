@@ -91,7 +91,8 @@ fn scene_colour_behind(uv: vec2f, share: f32) -> vec3f
 // Screen-space reflection: marches a camera-relative ray through the opaque scene's depth and returns the colour it hits
 // (rgb) and how much to trust it (a: 0 for a miss, fading at the screen's edges and the ray's end). `cloudShare`: how much
 // of the clouds lies between the camera and the reflecting surface (cloud_share_before), which the reflection leaves out.
-fn trace_reflection_ex(origin: vec3f, direction: vec3f, maxLength: f32, maxSteps: i32, cloudShare: f32) -> vec4f
+// `limit`: something is known to stop the ray this far along, so nothing found beyond it counts (0 for no such thing).
+fn trace_reflection_ex(origin: vec3f, direction: vec3f, maxLength: f32, maxSteps: i32, cloudShare: f32, limit: f32) -> vec4f
 {
 	let near = frame.camera.w;
 	let startClip = frame.viewProjection * vec4f(origin, 1.0);
@@ -152,7 +153,9 @@ fn trace_reflection_ex(origin: vec3f, direction: vec3f, maxLength: f32, maxSteps
 	let p = mix(a, b, hi);
 	// Fade towards the screen's edges and the end of the ray, where what lies beyond is unknown.
 	let edge = min(min(p.x, 1.0 - p.x), min(p.y, 1.0 - p.y));
-	let fade = clamp(edge * 12.0, 0.0, 1.0) * (1.0 - smoothstep(0.75, 1.0, hi));
+	var fade = clamp(edge * 12.0, 0.0, 1.0);
+	if (limit <= 0.0) { fade *= 1.0 - smoothstep(0.75, 1.0, hi); }
+	else if (length(scene_position(p.xy) - origin) > limit) { return vec4f(0.0); }
 	// The sky reached through the scene is handled by the caller's fallback.
 	if (textureLoad(sceneDepth, clamp(vec2i(p.xy * depthSize), vec2i(0), depthLimit), 0) <= 1e-6) { return vec4f(0.0); }
 	return vec4f(scene_colour_behind(p.xy, cloudShare), fade);
@@ -161,7 +164,7 @@ fn trace_reflection_ex(origin: vec3f, direction: vec3f, maxLength: f32, maxSteps
 // The usual reach: things within about a hundred blocks.
 fn trace_reflection(origin: vec3f, direction: vec3f, cloudShare: f32) -> vec4f
 {
-	return trace_reflection_ex(origin, direction, 96.0, 48, cloudShare);
+	return trace_reflection_ex(origin, direction, 96.0, 48, cloudShare, 0.0);
 }
 
 // For smooth surfaces (water, ice), which show far scenery sharply: islands and hills out to the distant rings. The ray
@@ -169,5 +172,124 @@ fn trace_reflection(origin: vec3f, direction: vec3f, cloudShare: f32) -> vec4f
 // have grows with distance, so thin far silhouettes are found instead of flickering in and out.
 fn trace_reflection_far(origin: vec3f, direction: vec3f, cloudShare: f32) -> vec4f
 {
-	return trace_reflection_ex(origin, direction, 2400.0, 36, cloudShare);
+	return trace_reflection_ex(origin, direction, 2400.0, 36, cloudShare, 0.0);
+}
+
+// What a ray meets in the indirect light's volume of voxels round the camera (IndirectLight).
+struct VoxelHit
+{
+	distance: f32,	// along the ray to the solid voxel it ends at; negative for none within reach
+	normal: vec3f,	// of the face it meets there
+	colour: vec3f,	// that voxel's
+	glow: vec3f,	// the light that voxel gives off
+	veil: vec3f,	// the light of the tinted voxels on the way (leaves, water, glass)
+	through: vec3f,	// what they let past
+};
+
+// The light coming back from a voxel's face: the sun's (shadowed by everything the shadow maps hold, on the screen or not)
+// and what the volume has gathered there, or the plain ambient light where it has not.
+fn voxel_face_light(relative: vec3f, n: vec3f) -> vec3f
+{
+	let ambient = frame.ambient.rgb * mix(0.45, 1.0, n.y * 0.5 + 0.5);
+	var light = indirect_light(relative, n, n, ambient, 1.0);
+	let nl = dot(n, frame.sunDirection.xyz);
+	if (nl > 0.0) { light += frame.sunColour.rgb * (nl * sun_visibility(relative + n * 0.03, n)); }
+	return light;
+}
+
+fn trace_voxels(origin: vec3f, normal: vec3f, direction: vec3f, maxSteps: i32) -> VoxelHit
+{
+	var out: VoxelHit;
+	out.distance = -1.0;
+	out.veil = vec3f(0.0);
+	out.through = vec3f(1.0);
+	var start = origin + frame.indirectOffset.xyz;
+	var cell = vec3i(floor(start));
+	if (any(cell < vec3i(0)) || any(cell >= indirect_size)) { return out; }
+	// From inside a voxel (a liquid's surface lies below its voxel's top; carved blocks' within them): from its face.
+	if (textureLoad(indirectVoxels, indirect_wrap(frame.indirectOrigin.xyz + cell), 0).a > 0.25)
+	{
+		let axis = select(select(vec3f(0.0, 0.0, sign(normal.z)), vec3f(sign(normal.x), 0.0, 0.0), abs(normal.x) > abs(normal.z)),
+			vec3f(0.0, sign(normal.y), 0.0), abs(normal.y) >= max(abs(normal.x), abs(normal.z)));
+		start = select(start, select(vec3f(cell) - 0.001, vec3f(cell) + 1.001, axis > vec3f(0.0)), axis != vec3f(0.0));
+		cell = vec3i(floor(start));
+		if (any(cell < vec3i(0)) || any(cell >= indirect_size)) { return out; }
+	}
+	let step = vec3i(select(vec3i(-1), vec3i(1), direction > vec3f(0.0)));
+	let inv = select(vec3f(1e9), 1.0 / abs(direction), abs(direction) > vec3f(1e-6));
+	var next = select(start - vec3f(cell), vec3f(cell + vec3i(1)) - start, direction > vec3f(0.0)) * inv;
+	var veiled = vec3i(-1000);
+	for (var i = 0; i < maxSteps; i++)
+	{
+		var a = 0u;
+		if (next.y < next[a]) { a = 1u; }
+		if (next.z < next[a]) { a = 2u; }
+		let t = next[a];
+		cell[a] += step[a];
+		next[a] += inv[a];
+		if (any(cell < vec3i(0)) || any(cell >= indirect_size)) { return out; }
+		let voxel = textureLoad(indirectVoxels, indirect_wrap(frame.indirectOrigin.xyz + cell), 0);
+		if (voxel.a <= 0.25) { continue; }
+		var n = vec3f(0.0);
+		n[a] = -f32(step[a]);
+		if (voxel.a > 0.75)
+		{
+			out.distance = t;
+			out.normal = n;
+			out.colour = voxel.rgb;
+			let level = (1.0 - voxel.a) * (255.0 / 50.0);
+			out.glow = voxel.rgb / max(max(voxel.r, max(voxel.g, voxel.b)), 0.01) * (level * level * 64.0);
+			return out;
+		}
+		// A tinted voxel covers part of what is behind it. (Its colour is what it lets through: less than that comes back.)
+		let cover = clamp((voxel.a * 255.0 - 77.0) / 102.0, 0.0, 1.0);
+		if (cover > 0.02)
+		{
+			let relative = start + direction * t - frame.indirectOffset.xyz;
+			out.veil += out.through * (cover * voxel.rgb * voxel.rgb) * voxel_face_light(relative, n);
+		}
+		out.through *= (1.0 - cover) * voxel.rgb;
+		if (max(out.through.r, max(out.through.g, out.through.b)) < 0.03)
+		{
+			out.distance = t;
+			out.normal = n;
+			out.colour = vec3f(0.0);
+			out.glow = vec3f(0.0);
+			return out;
+		}
+	}
+	return out;
+}
+
+// A reflection by the quality set (SceneEnvironment::reflectionQuality), as trace_reflection returns it. `far`: a smooth
+// surface that shows far scenery too.
+fn reflect_scene(origin: vec3f, normal: vec3f, direction: vec3f, far: bool, cloudShare: f32) -> vec4f
+{
+	let quality = i32(frame.lighting.z) - 1;
+	let traced = quality > 0 && frame.cloudShape.w > 0.5;
+	var screen = vec4f(0.0);
+	if (!traced || quality == 1)
+	{
+		if (far) { screen = trace_reflection_far(origin, direction, cloudShare); }
+		else { screen = trace_reflection(origin, direction, cloudShare); }
+		if (!traced || screen.a > 0.98) { return screen; }
+	}
+	let hit = trace_voxels(origin, normal, direction, select(select(320, 170, quality == 2), 64, quality == 1));
+	if (quality > 1)
+	{
+		// What the screen shows has all its detail, and what the volume does not hold (whatever moves, plants, far off): used
+		// as far as the voxels let the ray go.
+		let reach = select(2400.0, 96.0, !far);
+		if (hit.distance < 0.0) { screen = trace_reflection_ex(origin, direction, reach, 36, cloudShare, 0.0); }
+		else { screen = trace_reflection_ex(origin, direction, hit.distance + 1.5, 32, cloudShare, hit.distance + 0.9); }
+	}
+	if (hit.distance < 0.0 && hit.through.g >= 0.999) { return screen; }
+	var behind = sky_colour(direction);
+	if (hit.distance >= 0.0)
+	{
+		let relative = origin + direction * hit.distance;
+		behind = hit.colour * voxel_face_light(relative, hit.normal) + hit.glow;
+	}
+	let voxels = mix(sky_colour(direction), hit.veil + hit.through * behind, exp(-frame.fog.x * max(hit.distance, 0.0)));
+	return vec4f(mix(voxels, screen.rgb, screen.a), 1.0);
 }

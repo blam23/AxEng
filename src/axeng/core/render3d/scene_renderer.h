@@ -102,8 +102,12 @@ namespace ax
 		// Screen-space ambient occlusion: up close in the creases of small detail and between blocks, and on coarse scaled
 		// voxel sections (distant terrain), whose baked occlusion is mostly off.
 		bool ambientOcclusion{ true };
-		// Screen-space reflections, on surfaces smoother than `reflectionRoughness`.
+		// Reflections, on surfaces smoother than `reflectionRoughness`: of what is on the screen or, with a quality above 0,
+		// of the voxels round the camera too, whether on the screen or not (traced through IndirectLight's volume, which
+		// needs its chunk source): 1 only where the screen has nothing and not far, 2 always, 3 further, and scattered on
+		// rough surfaces.
 		bool reflections{ true };
+		int reflectionQuality{ 0 };
 		float reflectionRoughness{ 0.6f };
 		// Temporal anti-aliasing: the projection is jittered and frames are blended with the reprojected history.
 		bool temporalAntiAliasing{ true };

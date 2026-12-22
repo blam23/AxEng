@@ -90,7 +90,12 @@ namespace
 	{
 		if (material.kind == ax::IndirectKind::Empty) return 0;
 		const auto channel{ [](float value) { return static_cast<std::uint32_t>(std::clamp(value, 0.0f, 1.0f) * 255.0f + 0.5f); } };
-		const std::uint32_t alpha{ material.kind == ax::IndirectKind::Solid ? 255u : 128u };
+		// Alpha is the kind (over 3/4 solid, over 1/4 tinted; the light needs no more), and within it, for traced
+		// reflections, how brightly a solid voxel glows or how much a tinted one covers (scene_inputs.wgsl reads them).
+		const float glow{ std::max({ material.emission.r, material.emission.g, material.emission.b }) };
+		const std::uint32_t alpha{ material.kind == ax::IndirectKind::Solid
+			? 255u - static_cast<std::uint32_t>(std::sqrt(std::clamp(glow / 64.0f, 0.0f, 1.0f)) * 50.0f + 0.5f)
+			: 77u + static_cast<std::uint32_t>(std::clamp(material.cover, 0.0f, 1.0f) * 102.0f + 0.5f) };
 		return channel(material.colour.r) | channel(material.colour.g) << 8 | channel(material.colour.b) << 16 | alpha << 24;
 	}
 }
@@ -406,7 +411,7 @@ namespace ax
 	void IndirectLight::update(const glm::dvec3& camera)
 	{
 		ZoneScopedN("IndirectLight::update");
-		if (!active()) return;
+		if (!voxels_kept()) return;
 		// The volume's least chunk: the camera stays at least a chunk and a half from every side.
 		const glm::ivec3 centre{ static_cast<int>(std::floor(camera.x / voxel::chunk_size + 0.5)) - chunks.x / 2,
 			static_cast<int>(std::floor(camera.y / voxel::chunk_size + 0.5)) - chunks.y / 2,

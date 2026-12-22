@@ -17,7 +17,7 @@ struct Frame
 	time: vec4f,	// seconds (wrapping hourly), seconds since the last frame, frame number, unused
 	camera: vec4f,	// xyz: the camera's movement since last frame (now - then); w: near plane
 	wrapped: vec4f,	// xyz: the camera position wrapped to +-32768, centred on zero (for world-anchored patterns); w: 1 with the camera inside a body
-	lighting: vec4f,	// block light intensity, darkest sky light factor, reflections on (1) or off, reflection roughness cut-off
+	lighting: vec4f,	// block light intensity, darkest sky light factor, reflections (0 off, 1 screen space, 2..4 traced, better and better), reflection roughness cut-off
 	jitter: vec4f,	// xy: this frame's jitter in clip units; z: point light count; w: unused
 	shadowMatrices: array<mat4x4f, 6>,	// camera-relative to clip space: each cascade, newer sun then older
 	shadowSplits: vec4f,	// each cascade's far distance, then the shadow strength (0: none)
@@ -41,7 +41,7 @@ struct Frame
 	precipitationCover: vec4f,	// xy: the precipitation cover's corner relative to the camera (world XZ); z: the camera's world Y; w: 1 when set
 	precipitationSnow: vec4f,	// xy: the snow map's corner relative to the camera (world XZ); z: 1 / its span; w: 1 when set
 	blockLightShape: vec4f,	// x: the block light's hotspot strength, y: the level it starts at, z: blockLightInCascades (SceneEnvironment); w: unused
-	cloudShape: vec4f,	// x: how far up the deck (a fraction of its thickness) fair-weather clouds' bases sit; yz: the way the weather drifts (world x and z, unit length); w: unused
+	cloudShape: vec4f,	// x: how far up the deck (a fraction of its thickness) fair-weather clouds' bases sit; yz: the way the weather drifts (world x and z, unit length); w: 1 when the indirect volume holds the voxels round the camera
 };
 
 struct PointLight

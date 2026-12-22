@@ -1517,7 +1517,10 @@ namespace ax
 		const float precip{ env.cameraInVolume ? 0.0f : std::clamp(env.precipitation, 0.0f, 1.0f) };
 		const float lightning{ std::max(env.lightningIntensity, 0.0f) };
 		if (viewIndex == 0)
+		{
+			m_indirect.keepVoxels = env.reflections && env.reflectionQuality > 0;
 			m_indirect.update(camera.position);
+		}
 		const bool indirectActive{ m_indirect.active() };
 		const auto indirectOrigin{ m_indirect.origin() };
 		FrameGpu frameData{
@@ -1537,7 +1540,8 @@ namespace ax
 			.time = { static_cast<float>(std::fmod(time, 3600.0)), static_cast<float>(delta), taa ? static_cast<float>(view.frameIndex % 1024) : 0.0f, 0.0f },
 			.camera = { moved, camera.nearPlane },
 			.wrapped = { glm::vec3{ wrapped }, env.cameraInVolume ? 1.0f : 0.0f },
-			.lighting = { env.blockLight, env.darkestSkyLight, env.reflections ? 1.0f : 0.0f, env.reflectionRoughness },
+			.lighting = { env.blockLight, env.darkestSkyLight, env.reflections ? 1.0f + static_cast<float>(std::clamp(env.reflectionQuality, 0, 3)) : 0.0f,
+				env.reflectionRoughness },
 			.jitter = { camera.jitter, static_cast<float>(lights.size()), cloudsOn && view.cloudHistoryValid ? 1.0f : 0.0f },
 			.shadowMatrices = {},
 			.shadowSplits = splits,
@@ -1566,7 +1570,8 @@ namespace ax
 			.precipitationSnow = {},
 			.blockLightShape = { std::max(env.blockLightHotspot, 0.0f), std::clamp(env.blockLightHotspotFrom, 0.0f, 1.0f),
 				std::clamp(env.blockLightInCascades, 0.0f, 1.0f), 0.0f },
-			.cloudShape = { std::clamp(env.cloudFairLift / std::max(env.cloudThickness, 1.0f), 0.0f, 0.9f), cloudHeading.x, cloudHeading.y, 0.0f },
+			.cloudShape = { std::clamp(env.cloudFairLift / std::max(env.cloudThickness, 1.0f), 0.0f, 0.9f), cloudHeading.x, cloudHeading.y,
+				m_indirect.voxels_kept() ? 1.0f : 0.0f },
 		};
 		if (m_precipSnowActive)
 			frameData.precipitationSnow = { glm::vec2{ m_precipSnowOrigin - glm::dvec2{ camera.position.x, camera.position.z } },

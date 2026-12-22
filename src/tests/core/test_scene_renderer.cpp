@@ -526,6 +526,64 @@ TEST_F(SceneRendererTest, ReflectionsShowABlockInAMirror)
 	EXPECT_GT(reflected[0], reflected[2] + 30) << reflected[0] << "," << reflected[1] << "," << reflected[2];
 }
 
+TEST_F(SceneRendererTest, TracedReflectionsShowWhatIsBehindTheCamera)
+{
+	// A mirror wall ahead; behind the camera a red wall with a glowing block in it. The screen holds neither.
+	material_blocks();
+	auto& env{ m_scene.environment() };
+	env.temporalAntiAliasing = false;
+	env.lightShafts = 0.0f;
+	env.clouds = false;
+	env.tonemap.autoExposure = false;
+	env.tonemap.bloom = false;
+	env.sunDirection = glm::normalize(glm::vec3{ 0.1f, 0.6f, -0.8f });	// (onto the red wall)
+	env.sunColour = { 2.5f, 2.5f, 2.5f };
+	std::vector<std::pair<glm::ivec3, ax::voxel::BlockId>> blocks{};
+	const auto chunk{ std::make_shared<ax::voxel::VoxelChunk>() };
+	for (int y{ 4 }; y < 28; ++y)
+		for (int x{ 4 }; x < 28; ++x)
+		{
+			blocks.push_back({ { x, y, 8 }, 2 });
+			blocks.push_back({ { x, y, 26 }, static_cast<ax::voxel::BlockId>(x < 16 ? 1 : 4) });
+		}
+	for (const auto& [at, id] : blocks) chunk->set(at.x, at.y, at.z, id);
+	const auto mesh{ material_mesh(blocks) };
+	m_scene.camera().position = { 16.0, 16.0, 17.0 };
+	auto& indirect{ m_scene.indirect_light() };
+	std::array<ax::IndirectMaterial, 6> materials{};
+	materials[1] = { .colour = { 0.72f, 0.02f, 0.02f }, .kind = ax::IndirectKind::Solid };
+	materials[2] = { .colour = { 0.6f, 0.6f, 0.6f }, .kind = ax::IndirectKind::Solid };
+	materials[4] = { .colour = { 0.15f, 0.15f, 0.15f }, .kind = ax::IndirectKind::Solid, .emission = { 40.0f, 40.0f, 40.0f } };
+	indirect.set_materials(materials);
+	indirect.set_source([chunk](ax::voxel::ChunkCoord coord) -> std::shared_ptr<const ax::voxel::VoxelChunk>
+		{ return coord == ax::voxel::ChunkCoord{ 0, 0, 0 } ? chunk : nullptr; });
+	const auto drawn{ [&](int quality)
+	{
+		env.reflectionQuality = quality;
+		Image image{};
+		// (Frames enough for the volume's chunks to come in.)
+		for (int frame{}; frame < 16; ++frame)
+		{
+			m_voxels.draw(mesh, glm::dmat4{ 1.0 }, glm::vec3{ 0.0f }, glm::vec3{ 32.0f });
+			image = render(frame / 60.0);
+		}
+		return image;
+	} };
+	// The indirect light itself stays off: the reflections keep the voxels for themselves.
+	ASSERT_FALSE(indirect.enabled);
+	const auto screen{ drawn(0) };
+	EXPECT_LT(screen.at(40, 64)[0], screen.at(40, 64)[2] + 10) << "the screen cannot know of the red wall";
+	for (const int quality : { 1, 2, 3 })
+	{
+		const auto traced{ drawn(quality) };
+		save(traced, "traced_reflection_" + std::to_string(quality));
+		const auto red{ traced.at(40, 64) }, glowing{ traced.at(88, 64) };
+		EXPECT_GT(red[0], red[2] + 60) << "quality " << quality << ": " << red[0] << "," << red[1] << "," << red[2];
+		EXPECT_GT(glowing[1], red[1] + 80) << "quality " << quality << ": the glowing half should shine";
+	}
+	env.reflectionQuality = 0;
+}
+
 TEST_F(SceneRendererTest, GlassAndWaterShowWhatIsBehindThem)
 {
 	material_blocks();
