@@ -3,6 +3,7 @@
 #include "axeng/core/windows_include.h"
 
 #include "axeng/core/render3d/scene_renderer.h"
+#include "axeng/core/render3d/heightfield_renderer.h"
 #include "axeng/core/render3d/voxel_renderer.h"
 #include "axeng/core/texture.h"
 
@@ -657,6 +658,64 @@ TEST_F(SceneRendererTest, GpuCullingDrawsTheSameAsCpuCulling)
 	EXPECT_LE(largest, 2);
 	EXPECT_EQ(m_voxels.stats().drawn, cpuDrawn);
 	EXPECT_EQ(m_voxels.stats().culled, 4u);
+}
+
+TEST_F(SceneRendererTest, HeightfieldIsOneSmoothSurface)
+{
+	auto& env{ m_scene.environment() };
+	env.temporalAntiAliasing = false;
+	env.tonemap.autoExposure = false;
+	env.tonemap.bloom = false;
+	env.lightShafts = 0.0f;
+	env.clouds = false;
+	env.shadowDistance = 0.0f;
+	env.sunDirection = glm::normalize(glm::vec3{ 0.6f, 0.6f, 0.2f });
+	env.sunColour = { 2.0f, 2.0f, 2.0f };
+	ax::HeightfieldRenderer heights{};
+	ASSERT_TRUE(heights.init(m_scene));
+	m_scene.add_layer(&heights);
+	using Heights = ax::HeightfieldRenderer;
+	// Two tiles side by side: one long green slope rising to the left, seen from above. It crosses from one to the other.
+	const auto slope{ [](float from)
+	{
+		Heights::Tile tile{};
+		for (int z{}; z < Heights::side; ++z)
+			for (int x{}; x < Heights::side; ++x)
+				tile.vertices.push_back(Heights::pack({ .height = from - static_cast<float>(x) * 0.5f, .normal = glm::normalize(glm::vec3{ 0.5f, 1.0f, 0.0f }),
+					.top = { 0.05f, 0.4f, 0.05f }, .side = { 0.05f, 0.4f, 0.05f } }));
+		tile.low = from - 32.0f;
+		tile.high = from;
+		return tile;
+	} };
+	const auto left{ heights.upload(slope(64.0f)) }, right{ heights.upload(slope(32.0f)) };
+	ASSERT_NE(left, 0u);
+	ASSERT_NE(right, 0u);
+	EXPECT_EQ(heights.upload({}), 0u) << "a tile without its vertices is none";
+	m_scene.camera().position = { 0.0, 150.0, 0.0 };
+	m_scene.camera().pitch = -1.55f;
+	heights.draw(left, { -64.0, 0.0, -32.0 }, 1.0f);
+	heights.draw(right, { 0.0, 0.0, -32.0 }, 1.0f);
+	const auto image{ render() };
+	save(image, "heightfield");
+	int least{ 255 }, most{};
+	for (int x{ 40 }; x < 88; ++x)
+	{
+		const auto pixel{ image.at(x, 64) };
+		EXPECT_GT(pixel[1], pixel[0] + 40) << "not the ground's green at " << x;
+		least = std::min(least, static_cast<int>(pixel[1]));
+		most = std::max(most, static_cast<int>(pixel[1]));
+	}
+	// (Its colour varies a little on purpose; a crack or a facet would stand out.)
+	EXPECT_LT(most - least, 60) << "the slope should be even, over the seam as well";
+	// Gone once released, and its place used again.
+	heights.release(left);
+	EXPECT_EQ(heights.upload(slope(64.0f)), left);
+	heights.release(right);
+	heights.draw(right, { 0.0, 0.0, -32.0 }, 1.0f);
+	const auto empty{ render() };
+	EXPECT_LT(empty.at(80, 64)[1], empty.at(80, 64)[0] + 40) << "a released tile is still drawn";
+	m_scene.remove_layer(&heights);
+	heights.shutdown();
 }
 
 TEST_F(SceneRendererTest, OcclusionCullingLeavesOutOnlyWhatIsHidden)
