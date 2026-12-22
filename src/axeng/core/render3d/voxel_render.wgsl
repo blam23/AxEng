@@ -1659,6 +1659,37 @@ fn fs_voxel_relief_depth(in: VoxelOut)
 	}
 }
 
+// A face as it is lit with SceneEnvironment::softVoxelNormals: its normal turned to point away from the middle of the solid
+// voxels round the point (nearer ones counting more), so it changes smoothly from face to face, as on a smooth body. Only
+// inside the indirect light volume, which knows the voxels.
+fn softened(in: VoxelOut) -> VoxelOut
+{
+	let away = max(abs(in.relative.x), max(abs(in.relative.y), abs(in.relative.z)));
+	let strength = frame.blockLightShape.w * (1.0 - smoothstep(38.0, 47.0, away));
+	if (strength <= 0.0 || frame.indirectOffset.w < 0.5) { return in; }
+	const reach = 2.0;
+	let p = in.relative + frame.indirectOffset.xyz;
+	let first = vec3i(floor(p - reach));
+	var sum = vec3f(0.0);
+	for (var z = 0; z < 5; z++)
+	{
+		for (var y = 0; y < 5; y++)
+		{
+			for (var x = 0; x < 5; x++)
+			{
+				let cell = first + vec3i(x, y, z);
+				let offset = p - (vec3f(cell) + 0.5);
+				let near = 1.0 - dot(offset, offset) / (reach * reach);
+				if (near <= 0.0 || !relief_solid(cell)) { continue; }
+				sum += offset * (near * near);
+			}
+		}
+	}
+	var out = in;
+	if (dot(sum, sum) > 1e-4) { out.normal = normalize(mix(in.normal, normalize(sum), strength * 0.9)); }
+	return out;
+}
+
 // Unit-scale solid opaque faces: no discard, enabling full hardware early-Z rejection on front-to-back terrain draws
 // (and Equal-Z shading after fs_voxel_relief_depth when relief is active).
 @fragment
@@ -1675,7 +1706,8 @@ fn fs_voxel_opaque(in: VoxelOut) -> SceneSurface
 		&& relief_section(in.section);
 	if (!hasRelief || dist >= 125.0)
 	{
-		return shade_voxel_opaque(in, in.normal, surface_opaque(in, in.normal, dist, grad, planeGrad), dist, viewDir);
+		let soft = softened(in);
+		return shade_voxel_opaque(soft, in.normal, surface_opaque(soft, soft.normal, dist, grad, planeGrad), dist, viewDir);
 	}
 	// The marched relief close by, the distant approximation further out. Between them each texel of the face takes one
 	// or the other, the marched relief ever fewer of them. Blending the two instead brightens the band between: blended
@@ -1841,8 +1873,10 @@ fn fs_voxel_cutout_equal(in: VoxelOut) -> SceneSurface
 	let dist = length(in.relative);
 	let viewDir = in.relative / max(dist, 1e-6);
 	let plane = surface_plane(in, in.normal);
-	let s = surface_opaque(in, in.normal, dist, vec4f(dpdx(in.uv), dpdy(in.uv)), vec4f(dpdx(plane), dpdy(plane)));
-	return shade_voxel_opaque(in, in.normal, s, dist, viewDir);
+	let grad = vec4f(dpdx(in.uv), dpdy(in.uv));
+	let planeGrad = vec4f(dpdx(plane), dpdy(plane));
+	let soft = softened(in);
+	return shade_voxel_opaque(soft, in.normal, surface_opaque(soft, soft.normal, dist, grad, planeGrad), dist, viewDir);
 }
 
 // Cut-out faces (leaves, cross plants) without a pre-pass: drops clear texels after solid terrain has populated the

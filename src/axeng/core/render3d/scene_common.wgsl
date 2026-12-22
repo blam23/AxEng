@@ -40,7 +40,7 @@ struct Frame
 	cloudWeather: vec4f,	// xy: the cloud weather map's corner relative to the camera (clouds' space); z: 1 / its span; w: 1 when set
 	precipitationCover: vec4f,	// xy: the precipitation cover's corner relative to the camera (world XZ); z: the camera's world Y; w: 1 when set
 	precipitationSnow: vec4f,	// xy: the snow map's corner relative to the camera (world XZ); z: 1 / its span; w: 1 when set
-	blockLightShape: vec4f,	// x: the block light's hotspot strength, y: the level it starts at, z: blockLightInCascades (SceneEnvironment); w: unused
+	blockLightShape: vec4f,	// x: the block light's hotspot strength, y: the level it starts at, z: blockLightInCascades, w: softVoxelNormals (SceneEnvironment)
 	cloudShape: vec4f,	// x: how far up the deck (a fraction of its thickness) fair-weather clouds' bases sit; yz: the way the weather drifts (world x and z, unit length); w: 1 when the indirect volume holds the voxels round the camera
 	cloudGrid: vec4f,	// xy: the clouds' image's size in pixels; zw: which pixel of every two by two is marched this frame
 };

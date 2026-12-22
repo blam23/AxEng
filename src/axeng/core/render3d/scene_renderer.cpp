@@ -1592,7 +1592,7 @@ namespace ax
 			.precipitationCover = {},
 			.precipitationSnow = {},
 			.blockLightShape = { std::max(env.blockLightHotspot, 0.0f), std::clamp(env.blockLightHotspotFrom, 0.0f, 1.0f),
-				std::clamp(env.blockLightInCascades, 0.0f, 1.0f), 0.0f },
+				std::clamp(env.blockLightInCascades, 0.0f, 1.0f), std::clamp(env.softVoxelNormals, 0.0f, 1.0f) },
 			.cloudShape = { std::clamp(env.cloudFairLift / std::max(env.cloudThickness, 1.0f), 0.0f, 0.9f), cloudHeading.x, cloudHeading.y,
 				m_indirect.voxels_kept() ? 1.0f : 0.0f },
 			// (Opposite corners first, so two frames already cover the picture evenly.)

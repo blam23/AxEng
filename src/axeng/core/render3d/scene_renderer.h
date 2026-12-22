@@ -99,6 +99,9 @@ namespace ax
 		// active (0..1): 0 replaces baked block light completely inside the volume; a positive value blends the two so
 		// lighting transitions smoothly across the volume's edge.
 		float blockLightInCascades{ 0.0f };
+		// How much solid voxels inside the indirect light volume are lit by normals taken from the shape of the voxels round
+		// each point rather than their faces' own (0 not at all .. 1): blocks lit as if they were smooth.
+		float softVoxelNormals{ 0.0f };
 		// Screen-space ambient occlusion: up close in the creases of small detail and between blocks, and on coarse scaled
 		// voxel sections (distant terrain), whose baked occlusion is mostly off.
 		bool ambientOcclusion{ true };

@@ -143,6 +143,9 @@ namespace ax
 		// down its rows.
 		bool set_textures(std::uint32_t width, std::uint32_t height, std::uint32_t layers, std::span<const std::uint8_t> rgba,
 			std::span<const std::uint8_t> material = {});
+		// The colour images as set (a 2D array with mipmaps, the last a texel each: a layer's average), for other layers to
+		// draw with. Replaced by set_textures.
+		const wgpu::TextureView& texture_view() const noexcept { return m_textureView; }
 		// One material per texture layer (layers past the end get the default).
 		void set_materials(std::span<const VoxelMaterial>);
 
