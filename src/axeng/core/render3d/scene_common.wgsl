@@ -42,6 +42,7 @@ struct Frame
 	precipitationSnow: vec4f,	// xy: the snow map's corner relative to the camera (world XZ); z: 1 / its span; w: 1 when set
 	blockLightShape: vec4f,	// x: the block light's hotspot strength, y: the level it starts at, z: blockLightInCascades (SceneEnvironment); w: unused
 	cloudShape: vec4f,	// x: how far up the deck (a fraction of its thickness) fair-weather clouds' bases sit; yz: the way the weather drifts (world x and z, unit length); w: 1 when the indirect volume holds the voxels round the camera
+	cloudGrid: vec4f,	// xy: the clouds' image's size in pixels; zw: which pixel of every two by two is marched this frame
 };
 
 struct PointLight
@@ -301,6 +302,26 @@ fn cloud_depth_floor(ndc: vec2f) -> f32
 	let y = point.y / point.w;
 	if (y >= 0.0) { return 0.0; }
 	return min(reference * y / baseY, 1.0);
+}
+
+// The farthest scene depth (reverse, so the least) under a pixel of the clouds' image: any sky inside a leaf canopy or
+// beside a solid edge keeps it marching the full cloud, instead of flipping between sky and geometry under jitter.
+fn cloud_footprint_depth(sceneDepthTexture: texture_depth_2d, pixel: vec2i) -> f32
+{
+	let fullSize = vec2i(textureDimensions(sceneDepthTexture));
+	let scale = vec2f(fullSize) / frame.cloudGrid.xy;
+	let start = clamp(vec2i(floor(vec2f(pixel) * scale + 1e-3)), vec2i(0), fullSize - 1);
+	let end = clamp(vec2i(ceil(vec2f(pixel + 1) * scale - 1e-3)), start + 1, fullSize);
+	var depth = 1.0;
+	for (var y = start.y; y < end.y; y++)
+	{
+		for (var x = start.x; x < end.x; x++)
+		{
+			depth = min(depth, textureLoad(sceneDepthTexture, vec2i(x, y), 0));
+			if (depth <= 1e-6) { return depth; }
+		}
+	}
+	return depth;
 }
 
 // How much cloud stands over a wrapped cloud-space XZ coordinate (0 none .. 1 a cloud's core), for a coverage (0..1).

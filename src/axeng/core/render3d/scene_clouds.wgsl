@@ -89,6 +89,13 @@ fn cloud_shelf(p: vec3f, darkness: f32) -> f32
 
 fn cloud_column(p: vec3f) -> CloudColumn
 {
+	return cloud_column_at(p, true);
+}
+
+// `underside`: with the shape of the cloud's underside; without it (level, at its middle height) for what is only passed on
+// the way to the sun, above it.
+fn cloud_column_at(p: vec3f, underside: bool) -> CloudColumn
+{
 	let cell = cloud_cell(p);
 	var out: CloudColumn;
 	out.base = cell.x;
@@ -102,7 +109,12 @@ fn cloud_column(p: vec3f) -> CloudColumn
 	var hang = 0.0;
 	let scale = cloud_storm_scale();
 	let near = 1.0 - smoothstep(180.0, 340.0, out.raw);
-	if (out.darkness > 0.08 && near > 0.0)
+	if (!underside)
+	{
+		let wet = smoothstep(0.2, 0.55, out.darkness);
+		hang = (mix(14.0 * wet, 85.0, out.storm) * 0.5 + 36.0 * wet) * scale * near;
+	}
+	else if (out.darkness > 0.08 && near > 0.0)
 	{
 		// The underside: great sagging lobes with lesser ones on them, deep under a storm and slight under plain rain.
 		let xz = (p.xz + frame.cloudStyle.zw) / cloud_shape_span;
@@ -212,7 +224,7 @@ fn cloud_body_density(p: vec3f, column: CloudColumn, detail: f32) -> f32
 // Whole clouds only, for the far steps of the shadow march: no noise.
 fn cloud_density_coarse(p: vec3f) -> f32
 {
-	let column = cloud_column(p);
+	let column = cloud_column_at(p, false);
 	let anvil = cloud_anvil(p, column.raw);
 	if (column.base <= 0.001 || column.above <= 0.0 || column.height >= 1.0) { return anvil; }
 	return max(smoothstep(0.35, 0.85, sqrt(column.base) * cloud_profile(column)) * column.density, anvil);
@@ -289,15 +301,16 @@ fn rain_veils(rayDir: vec3f, sceneDist: f32, deckY: f32, maxDist: f32, dither: f
 			// Streaks hang from the base and lean downwind lower down; heavier near the ground, thinning into the base.
 			let below = max(baseY - p.y, 0.0);
 			let streakXZ = p.xz + frame.cloudStyle.zw + wind * below * 0.35;
-			let streak = cloud_noise2(streakXZ * (1.0 / 32.0) + vec2f(11.3, 4.7), 128) * 0.6 + cloud_noise2(streakXZ * (1.0 / 128.0), 32) * 0.4;
+			// (From the baked noise: r lumps, g soft swells; spans dividing the clouds' period.)
+			let streakAt = streakXZ / 256.0;
+			let streak = textureSampleLevel(cloudShapeNoise, cloudNoiseSampler, vec3f(streakAt.x, 0.43, streakAt.y), 0.0).g;
 			// (Fading into the distance by where the rain is, not where the ray ends.)
 			let fade = smoothstep(near * 0.5, near * 1.5, t) * (1.0 - smoothstep(maxDist * 0.6, maxDist * 0.98, t));
 			let shape = mix(0.35, 1.0, smoothstep(0.3, 0.7, streak)) * smoothstep(0.0, 40.0, below) * fade;
 			let darkness = weather.z;
 			// A storm's rain falls in dark shafts with thinner rain between them; plain rain more evenly.
 			let storm = smoothstep(0.74, 0.88, darkness);
-			let shaft = smoothstep(0.48, 0.72, cloud_noise2(streakXZ * (1.0 / 512.0) + vec2f(3.1, 8.3), 32) * 0.55
-				+ cloud_noise2(streakXZ * (1.0 / 256.0) + vec2f(6.7, 2.9), 64) * 0.45);
+			let shaft = smoothstep(0.48, 0.72, textureSampleLevel(cloudShapeNoise, cloudNoiseSampler, vec3f(streakAt.x * 0.125, 0.19, streakAt.y * 0.125), 0.0).g);
 			let sigma = rain * shape * 0.0035 * mix(mix(0.8, 1.3, shaft), mix(0.35, 3.2, shaft), storm);
 			let stepTrans = exp(-sigma * stepLen);
 			// Grey, in the shadow of the cloud above, and still dark through the haze (it is what shows rain afar).
@@ -385,7 +398,7 @@ fn cloud_sun_energy(p: vec3f, sunDir: vec3f, phases: vec3f, detail: f32) -> f32
 	for (var i = 0; i < 6; i++)
 	{
 		let sp = p + sunDir * (reached + stretch * 0.5);
-		if (i < 4) { optical += cloud_density(sp, cloud_column(sp), select(0.0, detail, i < 2)) * stretch; }
+		if (i < 4) { optical += cloud_density(sp, cloud_column_at(sp, false), select(0.0, detail, i < 2)) * stretch; }
 		else { optical += cloud_density_coarse(sp) * stretch; }
 		reached += stretch;
 		stretch *= 2.0;
@@ -397,25 +410,10 @@ fn cloud_sun_energy(p: vec3f, sunDir: vec3f, phases: vec3f, detail: f32) -> f32
 @fragment
 fn fs_clouds(in: CloudOut) -> CloudTargets
 {
-	// Derivatives in uniform control flow to find the full-res pixel footprint covered by this cloud texel.
-	let uv = vec2f(in.ndc.x * 0.5 + 0.5, 0.5 - in.ndc.y * 0.5);
-	let fullSize = vec2i(textureDimensions(sceneDepth));
-	let scale = vec2f(abs(dpdx(uv.x)), abs(dpdy(uv.y))) * vec2f(fullSize);
-	let pixel = vec2i(in.position.xy);
-	let start = clamp(vec2i(floor(vec2f(pixel) * scale)), vec2i(0), fullSize - 1);
-	let end = clamp(vec2i(ceil(vec2f(pixel + 1) * scale)), start + 1, fullSize);
-	// Minimum reverse-Z depth (= farthest surface) in the footprint: any sky pixel inside a leaf canopy or beside a
-	// solid edge keeps the texel marching the full cloud instead of flipping between sky and geometry under jitter.
-	var depth = 1.0;
-	for (var y = start.y; y < end.y; y++)
-	{
-		for (var x = start.x; x < end.x; x++)
-		{
-			depth = min(depth, textureLoad(sceneDepth, vec2i(x, y), 0));
-			if (depth <= 1e-6) { break; }
-		}
-		if (depth <= 1e-6) { break; }
-	}
+	// One pixel of the clouds' image in every two by two is marched each frame (scene_cloud_resolve.wgsl puts them together).
+	let pixel = min(vec2i(in.position.xy) * 2 + vec2i(frame.cloudGrid.zw), vec2i(frame.cloudGrid.xy) - 1);
+	let pixelNdc = (vec2f(pixel) + 0.5) / frame.cloudGrid.xy * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0);
+	let depth = cloud_footprint_depth(sceneDepth, pixel);
 
 	var out: CloudTargets;
 	out.colour = vec4f(0.0);
@@ -427,7 +425,7 @@ fn fs_clouds(in: CloudOut) -> CloudTargets
 	if (coverage <= 0.001 || thickness <= 0.5) { return out; }
 
 	// Unjittered ray direction so clouds stay locked to the screen grid and reproject cleanly when stationary.
-	let unjitteredNdc = in.ndc - frame.jitter.xy;
+	let unjitteredNdc = pixelNdc - frame.jitter.xy;
 	let farPoint = frame.inverseViewProjection * vec4f(unjitteredNdc, max(depth, 1e-7), 1.0);
 	let endPos = farPoint.xyz / farPoint.w;
 	let rayDir = normalize(endPos);
@@ -442,8 +440,9 @@ fn fs_clouds(in: CloudOut) -> CloudTargets
 	let deckDist = reach / across;
 	// Low-discrepancy golden-ratio temporal dither: consecutive frames stratify opposite halves of each step so
 	// temporal resolve converges in a couple of frames without flickering on small/edge clouds.
-	let spatialNoise = fract(52.9829189 * fract(dot(in.position.xy, vec2f(0.06711056, 0.00583715))));
-	let dither = fract(spatialNoise + 0.61803399 * (frame.time.z % 64.0));
+	let spatialNoise = fract(52.9829189 * fract(dot(vec2f(pixel), vec2f(0.06711056, 0.00583715))));
+	// (By this pixel's own turns, one in four frames: four golden steps at once would nearly alternate between two values.)
+	let dither = fract(spatialNoise + 0.61803399 * floor(frame.time.z * 0.25));
 	let veils = rain_veils(rayDir, sceneDist, baseY, maxDist, dither);
 	out.colour = veils;
 
@@ -495,10 +494,13 @@ fn fs_clouds(in: CloudOut) -> CloudTargets
 	let growth = max(0.045, pow(max(tExit / max(tEnter, 250.0), 1.0), 1.0 / 60.0) - 1.0);
 	var t = tEnter + dither * clamp(tEnter * growth, 14.0, 60.0);
 	var inCloud = 0;
+	// The sun's light is worked out at every other step in cloud (steps are far shorter than what shades them).
+	var sunEnergy = 0.0;
+	var sunKnown = false;
 
 	for (var i = 0; i < 128; i++)
 	{
-		if (t >= tExit || transmittance < 0.01) { break; }
+		if (t >= tExit || transmittance < 0.02) { break; }
 		let stride = max(t * growth, 28.0);
 		let fine = max(t * growth * 0.20, 5.0);
 		let p = rayDir * t;
@@ -513,7 +515,11 @@ fn fs_clouds(in: CloudOut) -> CloudTargets
 			continue;
 		}
 		if (density > 0.002) { inCloud = 6; }
-		else { inCloud = max(inCloud - 1, 0); }
+		else
+		{
+			inCloud = max(inCloud - 1, 0);
+			sunKnown = false;
+		}
 		let stepLen = min(select(stride, fine, inCloud > 0), tExit - t);
 		if (density > 0.002)
 		{
@@ -521,7 +527,9 @@ fn fs_clouds(in: CloudOut) -> CloudTargets
 			// Heavier than the weather the scene is lit for (the environment's darkness), a cloud is darker still: the
 			// sun and sky dim under a storm overhead, but a storm afar is seen under a fair sky.
 			let heavier = max(darkness - frame.cloudStyle.y, 0.0);
-			let direct = frame.sunColour.rgb * cloud_sun_energy(p, sunDir, phases, detail)
+			if (!sunKnown) { sunEnergy = cloud_sun_energy(p, sunDir, phases, detail); }
+			sunKnown = !sunKnown;
+			let direct = frame.sunColour.rgb * sunEnergy
 				* ((1.45 - darkness * 0.45) * (1.0 - heavier * 0.8) * sunLift);
 
 			// The sky lights the tops; hollows and bellies see less of it.
@@ -557,7 +565,7 @@ fn fs_clouds(in: CloudOut) -> CloudTargets
 	}
 
 	// The march stops with a sliver of light left, which the sun's disc is bright enough to show through: none is left.
-	let alpha = 1.0 - max(transmittance - 0.012, 0.0) / 0.988;
+	let alpha = 1.0 - max(transmittance - 0.022, 0.0) / 0.978;
 	var clouds = vec4f(0.0);
 	if (alpha > 0.001)
 	{

@@ -561,8 +561,8 @@ namespace ax
 			// The clouds and light shafts are drawn at half size, then upsampled over the scene.
 			// The clouds are accumulated over frames: drawn into cloudImage, blended with the last result in cloudHistory
 			// (the pair swaps each frame; cloudHistoryIndex is the one written) and upsampled from there.
-			gpu::TrackedTexture cloudImage{}, shaftImage{};
-			wgpu::TextureView cloudImageView{}, shaftImageView{};
+			gpu::TrackedTexture cloudImage{}, cloudImageDepth{}, shaftImage{};
+			wgpu::TextureView cloudImageView{}, cloudImageDepthView{}, shaftImageView{};
 			// The clouds alone at full size, for what is drawn after them but may lie behind them (scene_inputs.wgsl).
 			gpu::TrackedTexture cloudLayer{};
 			wgpu::TextureView cloudLayerView{};
