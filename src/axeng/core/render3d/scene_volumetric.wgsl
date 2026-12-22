@@ -8,7 +8,6 @@
 struct VolumeOut
 {
 	@builtin(position) position: vec4f,
-	@location(0) ndc: vec2f,
 };
 
 @vertex
@@ -18,7 +17,6 @@ fn vs_volume(@builtin(vertex_index) index: u32) -> VolumeOut
 	let ndc = uv * 2.0 - 1.0;
 	var out: VolumeOut;
 	out.position = vec4f(ndc, 0.0, 1.0);
-	out.ndc = ndc;
 	return out;
 }
 
@@ -39,11 +37,14 @@ fn fs_volume(in: VolumeOut) -> @location(0) vec4f
 	let airLight = frame.starParams.w * frame.starParams.w;
 	if (frame.fog.w <= 0.0 || frame.fog.x <= 0.0 || airLight <= 0.001) { return vec4f(0.0); }
 	let depthDims = textureDimensions(sceneDepth);
-	let uv = vec2f(in.ndc.x * 0.5 + 0.5, 0.5 - in.ndc.y * 0.5);
+	// (Drawn into a corner of the image where only some of the grid's pixels are worked out each frame: shaft_stride.)
+	let pixel = vec2f(vec2i(in.position.xy) * shaft_stride() + shaft_turn()) + 0.5;
+	let uv = pixel / frame.cloudGrid.xy;
+	let ndc = vec2f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
 	// Drawn smaller than the scene: the depth of the scene pixel at this pixel's top left.
 	let depth = textureLoad(sceneDepth, min(vec2i(uv * vec2f(depthDims)), vec2i(depthDims) - 1), 0);
 	// Reverse depth: 0 is the sky. Far points use the shadow map's reach.
-	let farPoint = frame.inverseViewProjection * vec4f(in.ndc, max(depth, 1e-7), 1.0);
+	let farPoint = frame.inverseViewProjection * vec4f(ndc, max(depth, 1e-7), 1.0);
 	let end = farPoint.xyz / farPoint.w;
 	let endDist = length(end);
 	let direction = end / max(endDist, 1e-6);

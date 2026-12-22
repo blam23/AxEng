@@ -497,16 +497,19 @@ namespace ax
 
 	void IndirectLight::encode_cascades(wgpu::ComputePassEncoder& pass)
 	{
-		// Half the cascades' probes each frame (a checkerboard, alternating), all of them when the volume has moved (its
-		// probes then stand somewhere else) or nothing was gathered before.
+		// Half the cascades' probes at a time (a checkerboard, alternating), the coarse cascades on one frame and the finest
+		// with what is gathered from it on the next (what a pass reads of another is kept between frames). All of it at once
+		// when the volume has moved (its probes then stand somewhere else) or nothing was gathered before.
 		const bool all{ !m_cascadesValid || m_origin != m_cascadeOrigin };
-		const std::uint32_t half{ all ? 0u : 1u + (m_frame & 1u) };
+		const std::uint32_t update{ m_frame / 2u };
+		const std::uint32_t half{ all ? 0u : 1u + (update & 1u) };
+		const bool coarse{ all || (m_frame & 1u) == 0u }, fine{ all || !coarse };
 		m_cascadesValid = true;
 		m_cascadeOrigin = m_origin;
 		std::array<std::uint8_t, s_param_stride * s_param_slots> slots{};
 		for (std::uint32_t slot{}; slot < s_param_slots; ++slot)
 		{
-			const CascadeParamsGpu params{ .origin = { m_origin, 0 }, .frame = { m_frame, m_frame % 8u, slot, half } };
+			const CascadeParamsGpu params{ .origin = { m_origin, 0 }, .frame = { m_frame, update % 8u, slot, half } };
 			std::memcpy(slots.data() + slot * s_param_stride, &params, sizeof(params));
 		}
 		m_queue.WriteBuffer(m_cascadeParams, 0, slots.data(), slots.size());
@@ -515,11 +518,14 @@ namespace ax
 			const std::uint32_t offset{ static_cast<std::uint32_t>(slot * s_param_stride) };
 			pass.SetBindGroup(1, m_cascadeGroup, 1, &offset);
 		} };
-		// Whether the sun reaches the voxels, an eighth of them (one corner of each 2x2x2 block, a different one each frame).
-		pass.SetPipeline(m_sunPipeline);
-		bind(0);
-		pass.DispatchWorkgroups(static_cast<std::uint32_t>(size.x / 2 / 4), static_cast<std::uint32_t>(size.y / 2 / 4),
-			static_cast<std::uint32_t>(size.z / 2 / 4));
+		// Whether the sun reaches the voxels, an eighth of them (one corner of each 2x2x2 block, a different one each time).
+		if (coarse)
+		{
+			pass.SetPipeline(m_sunPipeline);
+			bind(0);
+			pass.DispatchWorkgroups(static_cast<std::uint32_t>(size.x / 2 / 4), static_cast<std::uint32_t>(size.y / 2 / 4),
+				static_cast<std::uint32_t>(size.z / 2 / 4));
+		}
 		const auto dispatch{ [&](std::uint64_t invocations)
 		{
 			const auto groups{ (invocations + 63) / 64 };
@@ -529,7 +535,7 @@ namespace ax
 		// Which coarser probes each probe sees (once a probe, not for each of its directions).
 		pass.SetPipeline(m_visibilityPipeline);
 		const std::uint64_t share{ half != 0 ? 2u : 1u };
-		for (std::uint32_t i{ 1 }; i + 1 < cascade_count; ++i)
+		for (std::uint32_t i{ 1 }; coarse && i + 1 < cascade_count; ++i)
 		{
 			bind(i);
 			dispatch(cascade_probes(i) / share);
@@ -538,9 +544,11 @@ namespace ax
 		pass.SetPipeline(m_cascadePipeline);
 		for (std::uint32_t i{ cascade_count - 1 }; i >= 1; --i)
 		{
+			if (!(i > 1 ? coarse : fine)) continue;
 			bind(i);
 			dispatch(cascade_probes(i) / share * cascade_dirs(i - 1));
 		}
+		if (!fine) return;
 		// Every voxel (or half of them) gathers from cascade 1.
 		pass.SetPipeline(m_gatherPipeline);
 		bind(s_gather_slot);

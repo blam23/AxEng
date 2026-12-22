@@ -324,6 +324,18 @@ fn cloud_footprint_depth(sceneDepthTexture: texture_depth_2d, pixel: vec2i) -> f
 	return depth;
 }
 
+// The light shafts are worked out on a grid of cloudGrid.xy pixels. Where anti-aliasing averages the frames, only for one
+// pixel of each block of `shaft_stride` a side, another one (`shaft_turn`) each frame.
+fn shaft_stride() -> i32
+{
+	return select(1, 2, frame.time.z > 0.5);
+}
+
+fn shaft_turn() -> vec2i
+{
+	return select(vec2i(0), vec2i(frame.cloudGrid.zw), frame.time.z > 0.5);
+}
+
 // How much cloud stands over a wrapped cloud-space XZ coordinate (0 none .. 1 a cloud's core), for a coverage (0..1).
 // Periodic in 16384 blocks, every octave dividing it evenly.
 fn cloud_base_density(cloudXZ: vec2f, coverage: f32) -> f32

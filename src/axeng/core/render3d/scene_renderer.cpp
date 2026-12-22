@@ -28,8 +28,8 @@ namespace
 	constexpr unsigned char s_cloud_noise_shader[] = {
 #embed "scene_cloud_noise.wgsl"
 	};
-	constexpr unsigned char s_upsample_shader[] = {
-#embed "scene_upsample.wgsl"
+	constexpr unsigned char s_shaft_upsample_shader[] = {
+#embed "scene_shaft_upsample.wgsl"
 	};
 	constexpr unsigned char s_cloud_upsample_shader[] = {
 #embed "scene_cloud_upsample.wgsl"
@@ -607,8 +607,11 @@ namespace ax
 			}
 			const std::array upsampleEntries{ texture_entry(0, fragment, wgpu::TextureSampleType::Depth), texture_entry(1, fragment) };
 			m_upsampleLayout = create_layout(device, "SceneUpsample", upsampleEntries);
-			const auto upsampleLayout{ create_pipeline_layout(device, std::span{ &m_upsampleLayout, 1 }) };
-			const auto upsampleShader{ create_shader(device, text(s_upsample_shader, sizeof(s_upsample_shader)), "SceneUpsample") };
+			const std::array upsampleLayouts{ m_frameLayout, m_upsampleLayout };
+			std::string upsampleSource{ common_shader_source() };
+			upsampleSource.append(text(s_shaft_upsample_shader, sizeof(s_shaft_upsample_shader)));
+			m_shaftUpsamplePipeline = create_fullscreen(device, "SceneShaftUpsample", create_shader(device, upsampleSource, "SceneShaftUpsample"),
+				"vs_shaft_upsample", "fs_shaft_upsample", create_pipeline_layout(device, upsampleLayouts), hdr_format, &additive);
 			{
 				const std::array cloudUpsampleEntries{ texture_entry(0, fragment, wgpu::TextureSampleType::Depth), texture_entry(1, fragment),
 					texture_entry(2, fragment, wgpu::TextureSampleType::UnfilterableFloat), sampler_entry(3, fragment) };
@@ -664,8 +667,6 @@ namespace ax
 				resolveDesc.fragment = &resolveFragment;
 				m_cloudResolvePipeline = device.CreateRenderPipeline(&resolveDesc);
 			}
-			m_shaftUpsamplePipeline = create_fullscreen(device, "SceneShaftUpsample", upsampleShader, "vs_upsample", "fs_upsample",
-				upsampleLayout, hdr_format, &additive);
 		}
 		{
 			std::string source{ common_shader_source() };
@@ -2057,6 +2058,12 @@ namespace ax
 				passDesc.colorAttachments = &colour;
 				passDesc.timestampWrites = timing("GPU ms: 3D light shafts");
 				auto pass{ encoder.BeginRenderPass(&passDesc) };
+				if (taa && view.frameIndex % 1024 != 0)
+				{
+					// A quarter of the pixels each frame, into a corner of the image (shaft_stride in scene_common.wgsl).
+					const auto quarter{ [&](std::uint32_t full) { return (std::max(full / view.divisor, 1u) + 1) / 2; } };
+					pass.SetViewport(0.0f, 0.0f, static_cast<float>(quarter(width)), static_cast<float>(quarter(height)), 0.0f, 1.0f);
+				}
 				pass.SetPipeline(m_volumePipeline);
 				pass.SetBindGroup(0, view.frameGroup);
 				pass.SetBindGroup(1, view.volumeGroup);
@@ -2071,7 +2078,8 @@ namespace ax
 			passDesc.timestampWrites = timing("GPU ms: 3D shaft upsample");
 			auto pass{ encoder.BeginRenderPass(&passDesc) };
 			pass.SetPipeline(m_shaftUpsamplePipeline);
-			pass.SetBindGroup(0, view.shaftUpsampleGroup);
+			pass.SetBindGroup(0, view.frameGroup);
+			pass.SetBindGroup(1, view.shaftUpsampleGroup);
 			pass.Draw(3);
 			pass.End();
 		}
