@@ -25,8 +25,11 @@ namespace
 	constexpr unsigned char s_clouds_shader[] = {
 #embed "scene_clouds.wgsl"
 	};
-	constexpr unsigned char s_upsample_shader[] = {
-#embed "scene_upsample.wgsl"
+	constexpr unsigned char s_cloud_noise_shader[] = {
+#embed "scene_cloud_noise.wgsl"
+	};
+	constexpr unsigned char s_shaft_upsample_shader[] = {
+#embed "scene_shaft_upsample.wgsl"
 	};
 	constexpr unsigned char s_cloud_upsample_shader[] = {
 #embed "scene_cloud_upsample.wgsl"
@@ -112,8 +115,10 @@ namespace
 		glm::vec4 precipitationCover;
 		glm::vec4 precipitationSnow;
 		glm::vec4 blockLightShape;
+		glm::vec4 cloudShape;
+		glm::vec4 cloudGrid;
 	};
-	static_assert(sizeof(FrameGpu) == 10 * 64 + 34 * 16);
+	static_assert(sizeof(FrameGpu) == 10 * 64 + 36 * 16);
 
 	// struct PointLight in scene_common.wgsl.
 	struct PointLightGpu
@@ -188,7 +193,11 @@ namespace
 		float height;
 		float history;
 		float blend;
+		float nearPlane;
+		float uncovering;
+		float unused[2];
 	};
+	static_assert(sizeof(TaaGpu) == 32);
 
 	// struct ExposureSettings in scene_exposure.wgsl.
 	struct ExposureSettingsGpu
@@ -450,7 +459,7 @@ namespace ax
 		{
 			// Lighting is read where surfaces are shaded, and by compute passes lighting the world.
 			constexpr auto lit{ wgpu::ShaderStage::Fragment | wgpu::ShaderStage::Compute };
-			std::array<wgpu::BindGroupLayoutEntry, 15> entries{};
+			std::array<wgpu::BindGroupLayoutEntry, 16> entries{};
 			entries[0] = buffer_entry(0, wgpu::ShaderStage::Vertex | wgpu::ShaderStage::Fragment | wgpu::ShaderStage::Compute,
 				wgpu::BufferBindingType::Uniform);
 			entries[0].buffer.minBindingSize = sizeof(FrameGpu);
@@ -480,6 +489,9 @@ namespace ax
 			entries[12] = sampler_entry(12, anywhere);
 			entries[13] = texture_entry(13, anywhere, wgpu::TextureSampleType::UnfilterableFloat);
 			entries[14] = texture_entry(14, anywhere);
+			entries[15] = texture_entry(15, lit);
+			const std::array cloudSunEntries{ entries[0], entries[4], entries[5], entries[11], entries[12] };
+			m_cloudSunFrameLayout = create_layout(device, "SceneCloudSunFrame", cloudSunEntries);
 			m_frameLayout = create_layout(device, "SceneFrame", entries);
 			const std::array shadowEntries{ entries[0], entries[11], entries[12] };
 			m_shadowFrameLayout = create_layout(device, "SceneShadowFrame", shadowEntries);
@@ -510,7 +522,7 @@ namespace ax
 		const bool indirectReady{ m_indirect.init(device, queue, m_shadowFrameLayout, common_shader_source()) };
 		{
 			const std::array entries{ texture_entry(0, fragment), texture_entry(1, fragment, wgpu::TextureSampleType::Depth),
-				sampler_entry(2, fragment) };
+				sampler_entry(2, fragment), texture_entry(3, fragment) };
 			m_sceneInputsLayout = create_layout(device, "SceneInputs", entries);
 		}
 
@@ -554,6 +566,13 @@ namespace ax
 				pipelineLayout, hdr_format, nullptr);
 
 			{
+				bake_cloud_noise();
+				std::array cloudEntries{ texture_entry(0, fragment, wgpu::TextureSampleType::Depth), texture_entry(1, fragment),
+					texture_entry(2, fragment), sampler_entry(3, fragment) };
+				cloudEntries[1].texture.viewDimension = wgpu::TextureViewDimension::e3D;
+				cloudEntries[2].texture.viewDimension = wgpu::TextureViewDimension::e3D;
+				m_cloudLayout = create_layout(device, "SceneClouds", cloudEntries);
+				const std::array cloudLayouts{ m_frameLayout, m_cloudLayout };
 				std::string cloudSource{ common_shader_source() };
 				cloudSource.append(text(s_clouds_shader, sizeof(s_clouds_shader)));
 				const auto cloudShader{ create_shader(device, cloudSource, "SceneClouds") };
@@ -567,13 +586,16 @@ namespace ax
 				cloudFragment.targets = cloudTargets.data();
 				wgpu::RenderPipelineDescriptor cloudDesc{};
 				cloudDesc.label = "SceneClouds";
-				cloudDesc.layout = pipelineLayout;
+				cloudDesc.layout = create_pipeline_layout(device, cloudLayouts);
 				cloudDesc.vertex.module = cloudShader;
 				cloudDesc.vertex.entryPoint = "vs_clouds";
 				cloudDesc.primitive.topology = wgpu::PrimitiveTopology::TriangleList;
 				cloudDesc.multisample.count = 1;
 				cloudDesc.fragment = &cloudFragment;
 				m_cloudPipeline = device.CreateRenderPipeline(&cloudDesc);
+				const std::array sunLayouts{ m_cloudSunFrameLayout, m_cloudLayout };
+				m_cloudSunPipeline = create_fullscreen(device, "SceneCloudSun", cloudShader, "vs_clouds", "fs_cloud_sun",
+					create_pipeline_layout(device, sunLayouts), wgpu::TextureFormat::R8Unorm, nullptr);
 			}
 
 			{
@@ -585,8 +607,11 @@ namespace ax
 			}
 			const std::array upsampleEntries{ texture_entry(0, fragment, wgpu::TextureSampleType::Depth), texture_entry(1, fragment) };
 			m_upsampleLayout = create_layout(device, "SceneUpsample", upsampleEntries);
-			const auto upsampleLayout{ create_pipeline_layout(device, std::span{ &m_upsampleLayout, 1 }) };
-			const auto upsampleShader{ create_shader(device, text(s_upsample_shader, sizeof(s_upsample_shader)), "SceneUpsample") };
+			const std::array upsampleLayouts{ m_frameLayout, m_upsampleLayout };
+			std::string upsampleSource{ common_shader_source() };
+			upsampleSource.append(text(s_shaft_upsample_shader, sizeof(s_shaft_upsample_shader)));
+			m_shaftUpsamplePipeline = create_fullscreen(device, "SceneShaftUpsample", create_shader(device, upsampleSource, "SceneShaftUpsample"),
+				"vs_shaft_upsample", "fs_shaft_upsample", create_pipeline_layout(device, upsampleLayouts), hdr_format, &additive);
 			{
 				const std::array cloudUpsampleEntries{ texture_entry(0, fragment, wgpu::TextureSampleType::Depth), texture_entry(1, fragment),
 					texture_entry(2, fragment, wgpu::TextureSampleType::UnfilterableFloat), sampler_entry(3, fragment) };
@@ -594,24 +619,54 @@ namespace ax
 				const std::array cloudUpsampleLayouts{ m_frameLayout, m_cloudUpsampleLayout };
 				std::string cloudUpsampleSource{ common_shader_source() };
 				cloudUpsampleSource.append(text(s_cloud_upsample_shader, sizeof(s_cloud_upsample_shader)));
-				m_cloudUpsamplePipeline = create_fullscreen(device, "SceneCloudUpsample",
-					create_shader(device, cloudUpsampleSource, "SceneCloudUpsample"), "vs_cloud_upsample", "fs_cloud_upsample",
-					create_pipeline_layout(device, cloudUpsampleLayouts), hdr_format, &premultiplied);
+				const auto cloudUpsampleShader{ create_shader(device, cloudUpsampleSource, "SceneCloudUpsample") };
+				// Over the scene, and unblended into the clouds' own layer.
+				std::array<wgpu::ColorTargetState, 2> upsampleTargets{};
+				upsampleTargets[0].format = hdr_format;
+				upsampleTargets[0].blend = &premultiplied;
+				upsampleTargets[1].format = cloud_format;
+				wgpu::FragmentState upsampleFragment{};
+				upsampleFragment.module = cloudUpsampleShader;
+				upsampleFragment.entryPoint = "fs_cloud_upsample";
+				upsampleFragment.targetCount = upsampleTargets.size();
+				upsampleFragment.targets = upsampleTargets.data();
+				wgpu::RenderPipelineDescriptor upsampleDesc{};
+				upsampleDesc.label = "SceneCloudUpsample";
+				upsampleDesc.layout = create_pipeline_layout(device, cloudUpsampleLayouts);
+				upsampleDesc.vertex.module = cloudUpsampleShader;
+				upsampleDesc.vertex.entryPoint = "vs_cloud_upsample";
+				upsampleDesc.primitive.topology = wgpu::PrimitiveTopology::TriangleList;
+				upsampleDesc.multisample.count = 1;
+				upsampleDesc.fragment = &upsampleFragment;
+				m_cloudUpsamplePipeline = device.CreateRenderPipeline(&upsampleDesc);
 			}
 			{
 				const std::array resolveEntries{ texture_entry(0, fragment), texture_entry(1, fragment),
 					texture_entry(2, fragment, wgpu::TextureSampleType::UnfilterableFloat),
-					texture_entry(3, fragment, wgpu::TextureSampleType::UnfilterableFloat) };
+					texture_entry(3, fragment, wgpu::TextureSampleType::UnfilterableFloat), texture_entry(4, fragment, wgpu::TextureSampleType::Depth) };
 				m_cloudResolveLayout = create_layout(device, "SceneCloudResolve", resolveEntries);
 				const std::array resolveLayouts{ m_frameLayout, m_cloudResolveLayout };
 				std::string resolveSource{ common_shader_source() };
 				resolveSource.append(text(s_cloud_resolve_shader, sizeof(s_cloud_resolve_shader)));
-				m_cloudResolvePipeline = create_fullscreen(device, "SceneCloudResolve",
-					create_shader(device, resolveSource, "SceneCloudResolve"), "vs_resolve", "fs_resolve",
-					create_pipeline_layout(device, resolveLayouts), cloud_format, nullptr);
+				const auto resolveShader{ create_shader(device, resolveSource, "SceneCloudResolve") };
+				std::array<wgpu::ColorTargetState, 2> resolveTargets{};
+				resolveTargets[0].format = cloud_format;
+				resolveTargets[1].format = wgpu::TextureFormat::R32Float;
+				wgpu::FragmentState resolveFragment{};
+				resolveFragment.module = resolveShader;
+				resolveFragment.entryPoint = "fs_resolve";
+				resolveFragment.targetCount = resolveTargets.size();
+				resolveFragment.targets = resolveTargets.data();
+				wgpu::RenderPipelineDescriptor resolveDesc{};
+				resolveDesc.label = "SceneCloudResolve";
+				resolveDesc.layout = create_pipeline_layout(device, resolveLayouts);
+				resolveDesc.vertex.module = resolveShader;
+				resolveDesc.vertex.entryPoint = "vs_resolve";
+				resolveDesc.primitive.topology = wgpu::PrimitiveTopology::TriangleList;
+				resolveDesc.multisample.count = 1;
+				resolveDesc.fragment = &resolveFragment;
+				m_cloudResolvePipeline = device.CreateRenderPipeline(&resolveDesc);
 			}
-			m_shaftUpsamplePipeline = create_fullscreen(device, "SceneShaftUpsample", upsampleShader, "vs_upsample", "fs_upsample",
-				upsampleLayout, hdr_format, &additive);
 		}
 		{
 			std::string source{ common_shader_source() };
@@ -674,7 +729,7 @@ namespace ax
 				sampler_entry(4, fragment), buffer_entry(5, fragment, wgpu::BufferBindingType::Uniform) };
 			m_taaLayout = create_layout(device, "SceneTaa", entries);
 			m_taaPipeline = create_fullscreen(device, "SceneTaa", create_shader(device, text(s_taa_shader, sizeof(s_taa_shader)), "SceneTaa"),
-				"vs_taa", "fs_taa", create_pipeline_layout(device, std::span{ &m_taaLayout, 1 }), hdr_format, nullptr);
+				"vs_taa", "fs_taa", create_pipeline_layout(device, std::span{ &m_taaLayout, 1 }), history_format, nullptr);
 		}
 		{
 			const std::array entries{ texture_entry(0, fragment), sampler_entry(1, fragment) };
@@ -725,6 +780,53 @@ namespace ax
 		return indirectReady && m_frameLayout != nullptr && m_skyPipeline != nullptr && m_cloudPipeline != nullptr
 			&& m_precipPipeline != nullptr && m_splashPipeline != nullptr && m_lightningPipeline != nullptr && m_tonemapShader != nullptr
 			&& create_view(m_main, shadow_resolution, "Scene", true);
+	}
+
+	void SceneRenderer::bake_cloud_noise()
+	{
+		constexpr auto format{ wgpu::TextureFormat::RGBA8Unorm };
+		wgpu::BindGroupLayoutEntry entry{};
+		entry.binding = 0;
+		entry.visibility = wgpu::ShaderStage::Compute;
+		entry.storageTexture.access = wgpu::StorageTextureAccess::WriteOnly;
+		entry.storageTexture.format = format;
+		entry.storageTexture.viewDimension = wgpu::TextureViewDimension::e3D;
+		const auto groupLayout{ create_layout(m_device, "SceneCloudNoise", std::span{ &entry, 1 }) };
+		const auto layout{ create_pipeline_layout(m_device, std::span{ &groupLayout, 1 }) };
+		const auto shader{ create_shader(m_device, text(s_cloud_noise_shader, sizeof(s_cloud_noise_shader)), "SceneCloudNoise") };
+		const auto encoder{ m_device.CreateCommandEncoder() };
+		const auto bake{ [&](const char* label, const char* entryPoint, std::uint32_t texels, gpu::TrackedTexture& texture, wgpu::TextureView& view)
+		{
+			wgpu::TextureDescriptor desc{};
+			desc.label = label;
+			desc.dimension = wgpu::TextureDimension::e3D;
+			desc.size = { texels, texels, texels };
+			desc.format = format;
+			desc.usage = wgpu::TextureUsage::StorageBinding | wgpu::TextureUsage::TextureBinding;
+			texture = gpu::create_texture(m_device, desc, "Scene3D");
+			view = texture.CreateView();
+			wgpu::ComputePipelineDescriptor pipelineDesc{};
+			pipelineDesc.label = label;
+			pipelineDesc.layout = layout;
+			pipelineDesc.compute.module = shader;
+			pipelineDesc.compute.entryPoint = entryPoint;
+			auto pass{ encoder.BeginComputePass() };
+			pass.SetPipeline(m_device.CreateComputePipeline(&pipelineDesc));
+			pass.SetBindGroup(0, create_group(m_device, groupLayout, std::array{ bind(0, view) }));
+			pass.DispatchWorkgroups(texels / 4, texels / 4, texels / 4);
+			pass.End();
+		} };
+		bake("SceneCloudShapeNoise", "cs_shape", cloud_shape_texels, m_cloudShapeNoise, m_cloudShapeNoiseView);
+		bake("SceneCloudDetailNoise", "cs_detail", cloud_detail_texels, m_cloudDetailNoise, m_cloudDetailNoiseView);
+		const auto commands{ encoder.Finish() };
+		m_queue.Submit(1, &commands);
+
+		wgpu::SamplerDescriptor samplerDesc{};
+		samplerDesc.label = "SceneCloudNoise";
+		samplerDesc.addressModeU = samplerDesc.addressModeV = samplerDesc.addressModeW = wgpu::AddressMode::Repeat;
+		samplerDesc.magFilter = wgpu::FilterMode::Linear;
+		samplerDesc.minFilter = wgpu::FilterMode::Linear;
+		m_cloudNoiseSampler = m_device.CreateSampler(&samplerDesc);
 	}
 
 	void SceneRenderer::set_cloud_weather(const CloudWeatherMap& map)
@@ -893,12 +995,17 @@ namespace ax
 		view.cloudShadow = create_target(m_device, "SceneCloudShadow", cloud_shadow_texels, cloud_shadow_texels, cloud_shadow_format,
 			wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::TextureBinding);
 		view.cloudShadowView = view.cloudShadow.CreateView();
+		view.cloudSun = create_target(m_device, "SceneCloudSun", cloud_sun_texels, cloud_sun_texels, wgpu::TextureFormat::R8Unorm,
+			wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::TextureBinding);
+		view.cloudSunView = view.cloudSun.CreateView();
 
 		const std::array entries{ bind(0, view.frameBuffer, sizeof(FrameGpu)), bind(1, view.shadowView), bind(2, m_shadowSampler),
 			bind(3, view.pointLightBuffer, sizeof(PointLightGpu) * max_point_lights), bind(4, view.cloudShadowView), bind(5, m_linearSampler),
 			bind(6, view.shadowTintView), bind(7, view.pointShadowView), bind(8, view.pointShadowMatrices, sizeof(glm::mat4) * pointLayers),
 			bind(9, m_indirect.state(), m_indirect.state_bytes()), bind(10, m_indirect.voxels_view()), bind(11, m_cloudWeatherView),
-			bind(12, m_linearSampler), bind(13, m_precipCoverView), bind(14, m_precipSnowView) };
+			bind(12, m_linearSampler), bind(13, m_precipCoverView), bind(14, m_precipSnowView), bind(15, view.cloudSunView) };
+		view.cloudSunFrameGroup = create_group(m_device, m_cloudSunFrameLayout,
+			std::array{ entries[0], entries[4], entries[5], entries[11], entries[12] });
 		view.frameGroup = create_group(m_device, m_frameLayout, entries);
 		const std::array shadowEntries{ entries[0], entries[11], entries[12] };
 		view.shadowFrameGroup = create_group(m_device, m_shadowFrameLayout, shadowEntries);
@@ -1048,13 +1155,19 @@ namespace ax
 		view.sceneColourView = view.sceneColour.CreateView();
 		for (std::size_t index{}; index < 2; ++index)
 		{
-			view.history[index] = create_target(m_device, "SceneHistory", width, height, hdr_format, attach);
+			view.history[index] = create_target(m_device, "SceneHistory", width, height, history_format, attach);
 			view.historyViews[index] = view.history[index].CreateView();
 		}
 
 		const auto halfWidth{ std::max(width / divisor, 1u) }, halfHeight{ std::max(height / divisor, 1u) };
-		view.cloudImage = create_target(m_device, "SceneCloudImage", halfWidth, halfHeight, cloud_format, attach);
+		// (A quarter of the clouds' pixels are marched each frame, see scene_cloud_resolve.wgsl.)
+		view.cloudImage = create_target(m_device, "SceneCloudImage", (halfWidth + 1) / 2, (halfHeight + 1) / 2, cloud_format, attach);
 		view.cloudImageView = view.cloudImage.CreateView();
+		view.cloudImageDepth = create_target(m_device, "SceneCloudImageDepth", (halfWidth + 1) / 2, (halfHeight + 1) / 2,
+			wgpu::TextureFormat::R32Float, attach);
+		view.cloudImageDepthView = view.cloudImageDepth.CreateView();
+		view.cloudLayer = create_target(m_device, "SceneCloudLayer", width, height, cloud_format, attach);
+		view.cloudLayerView = view.cloudLayer.CreateView();
 		view.shaftImage = create_target(m_device, "SceneShaftImage", halfWidth, halfHeight, hdr_format, attach);
 		view.shaftImageView = view.shaftImage.CreateView();
 		for (std::size_t index{}; index < 2; ++index)
@@ -1069,7 +1182,7 @@ namespace ax
 		{
 			view.cloudResolveGroups[index] = create_group(m_device, m_cloudResolveLayout,
 				std::array{ bind(0, view.cloudImageView), bind(1, view.cloudHistoryViews[1 - index]),
-					bind(2, view.cloudDepthHistoryViews[1 - index]), bind(3, view.cloudDepthHistoryViews[index]) });
+					bind(2, view.cloudDepthHistoryViews[1 - index]), bind(3, view.cloudImageDepthView), bind(4, view.depthView) });
 			view.cloudUpsampleGroups[index] = create_group(m_device, m_cloudUpsampleLayout,
 				std::array{ bind(0, view.depthView), bind(1, view.cloudHistoryViews[index]), bind(2, view.cloudDepthHistoryViews[index]),
 					bind(3, m_linearSampler) });
@@ -1077,8 +1190,11 @@ namespace ax
 		view.cloudHistoryValid = false;
 		view.shaftUpsampleGroup = create_group(m_device, m_upsampleLayout, std::array{ bind(0, view.depthView), bind(1, view.shaftImageView) });
 		view.volumeGroup = create_group(m_device, m_volumeLayout, std::array{ bind(0, view.depthView) });
+		view.cloudGroup = create_group(m_device, m_cloudLayout, std::array{ bind(0, view.depthView), bind(1, m_cloudShapeNoiseView),
+			bind(2, m_cloudDetailNoiseView), bind(3, m_cloudNoiseSampler) });
 		view.sceneInputsGroup = create_group(m_device, m_sceneInputsLayout,
-			std::array{ bind(0, view.sceneColourView), bind(1, view.depthView), bind(2, m_linearSampler) });
+			std::array{ bind(0, view.sceneColourView), bind(1, view.depthView), bind(2, m_linearSampler),
+				bind(3, view.cloudLayerView) });
 		view.reflectGroup = create_group(m_device, m_reflectLayout, std::array{ bind(0, view.surfaceView), bind(1, view.motionView) });
 		for (std::size_t index{}; index < 2; ++index)
 			view.taaGroups[index] = create_group(m_device, m_taaLayout, std::array{ bind(0, view.hdrView), bind(1, view.historyViews[1 - index]),
@@ -1412,16 +1528,22 @@ namespace ax
 		constexpr double wrap_span{ 65536.0 };
 		const glm::dvec3 wrapped{ camera.position - glm::round(camera.position / wrap_span) * wrap_span };
 		const glm::vec3 moved{ camera.position - view.previousPosition };
-		constexpr double cloud_period{ 4096.0 };
+		view.stillFrames = glm::length(moved) > 1e-4f ? 0 : view.stillFrames + 1;
+		constexpr double cloud_period{ 16384.0 };
 		const bool cloudsOn{ env.clouds && env.cloudCoverage > 0.001f && !env.cameraInVolume };
 		if (!cloudsOn)
 			view.cloudHistoryValid = false;
 		const double cloudOriginX{ wrap_period(camera.position.x - static_cast<double>(env.cloudOffset.x), cloud_period) };
 		const double cloudOriginZ{ wrap_period(camera.position.z - static_cast<double>(env.cloudOffset.y), cloud_period) };
+		const float headingLength{ glm::length(env.cloudHeading) };
+		const glm::vec2 cloudHeading{ headingLength > 1e-6f ? env.cloudHeading / headingLength : glm::vec2{ 1.0f, 0.0f } };
 		const float precip{ env.cameraInVolume ? 0.0f : std::clamp(env.precipitation, 0.0f, 1.0f) };
 		const float lightning{ std::max(env.lightningIntensity, 0.0f) };
 		if (viewIndex == 0)
+		{
+			m_indirect.keepVoxels = env.reflections && env.reflectionQuality > 0;
 			m_indirect.update(camera.position);
+		}
 		const bool indirectActive{ m_indirect.active() };
 		const auto indirectOrigin{ m_indirect.origin() };
 		FrameGpu frameData{
@@ -1441,7 +1563,8 @@ namespace ax
 			.time = { static_cast<float>(std::fmod(time, 3600.0)), static_cast<float>(delta), taa ? static_cast<float>(view.frameIndex % 1024) : 0.0f, 0.0f },
 			.camera = { moved, camera.nearPlane },
 			.wrapped = { glm::vec3{ wrapped }, env.cameraInVolume ? 1.0f : 0.0f },
-			.lighting = { env.blockLight, env.darkestSkyLight, env.reflections ? 1.0f : 0.0f, env.reflectionRoughness },
+			.lighting = { env.blockLight, env.darkestSkyLight, env.reflections ? 1.0f + static_cast<float>(std::clamp(env.reflectionQuality, 0, 3)) : 0.0f,
+				env.reflectionRoughness },
 			.jitter = { camera.jitter, static_cast<float>(lights.size()), cloudsOn && view.cloudHistoryValid ? 1.0f : 0.0f },
 			.shadowMatrices = {},
 			.shadowSplits = splits,
@@ -1470,6 +1593,11 @@ namespace ax
 			.precipitationSnow = {},
 			.blockLightShape = { std::max(env.blockLightHotspot, 0.0f), std::clamp(env.blockLightHotspotFrom, 0.0f, 1.0f),
 				std::clamp(env.blockLightInCascades, 0.0f, 1.0f), 0.0f },
+			.cloudShape = { std::clamp(env.cloudFairLift / std::max(env.cloudThickness, 1.0f), 0.0f, 0.9f), cloudHeading.x, cloudHeading.y,
+				m_indirect.voxels_kept() ? 1.0f : 0.0f },
+			// (Opposite corners first, so two frames already cover the picture evenly.)
+			.cloudGrid = { static_cast<float>(std::max(width / view.divisor, 1u)), static_cast<float>(std::max(height / view.divisor, 1u)),
+				view.frameIndex % 4 == 1 || view.frameIndex % 4 == 2 ? 1.0f : 0.0f, view.frameIndex % 4 == 1 || view.frameIndex % 4 == 3 ? 1.0f : 0.0f },
 		};
 		if (m_precipSnowActive)
 			frameData.precipitationSnow = { glm::vec2{ m_precipSnowOrigin - glm::dvec2{ camera.position.x, camera.position.z } },
@@ -1530,6 +1658,20 @@ namespace ax
 			pass.SetBindGroup(0, view.shadowFrameGroup);
 			pass.Draw(3);
 			pass.End();
+			// Then how much sun gets through them.
+			if (env.cloudShadowStrength > 0.001f)
+			{
+				const auto sunTarget{ attachment(view.cloudSunView, true, { 1.0, 1.0, 1.0, 1.0 }) };
+				passDesc.label = "SceneCloudSun";
+				passDesc.colorAttachments = &sunTarget;
+				passDesc.timestampWrites = timing("GPU ms: 3D cloud sun");
+				auto sunPass{ encoder.BeginRenderPass(&passDesc) };
+				sunPass.SetPipeline(m_cloudSunPipeline);
+				sunPass.SetBindGroup(0, view.cloudSunFrameGroup);
+				sunPass.SetBindGroup(1, view.cloudGroup);
+				sunPass.Draw(3);
+				sunPass.End();
+			}
 		}
 
 		// The sun's shadow map, a cascade at a time (cleared even without shadows, so sampling finds it lit). The older
@@ -1729,13 +1871,33 @@ namespace ax
 		view.lastShadowCamera = camera.position;
 		view.lastShadowsValid = shadows;
 
+		const bool depthFirst{ std::ranges::any_of(m_layers, [&](const auto* layer) { return layer->has_depth(frame); }) };
+		if (depthFirst)
+		{
+			ZoneScopedN("SceneRenderer::depth-pass");
+			wgpu::RenderPassDepthStencilAttachment depth{};
+			depth.view = view.depthView;
+			depth.depthLoadOp = wgpu::LoadOp::Clear;
+			depth.depthStoreOp = wgpu::StoreOp::Store;
+			depth.depthClearValue = 0.0f;
+			wgpu::RenderPassDescriptor passDesc{};
+			passDesc.label = "Scene3DDepth";
+			passDesc.depthStencilAttachment = &depth;
+			passDesc.timestampWrites = timing("GPU ms: 3D depth");
+			auto pass{ encoder.BeginRenderPass(&passDesc) };
+			for (auto* layer : m_layers)
+				layer->draw_depth(pass, frame);
+			pass.End();
+			for (auto* layer : m_layers)
+				layer->after_depth(encoder, frame, view.depthView);
+		}
 		{
 			ZoneScopedN("SceneRenderer::opaque-pass");
 			const std::array colours{ attachment(view.hdrView, true), attachment(view.surfaceView, true, { 0.5, 0.5, 1.0, 0.0 }),
 				attachment(view.motionView, true, { 0.0, 0.0, 1.0, 0.0 }) };
 			wgpu::RenderPassDepthStencilAttachment depth{};
 			depth.view = view.depthView;
-			depth.depthLoadOp = wgpu::LoadOp::Clear;
+			depth.depthLoadOp = depthFirst ? wgpu::LoadOp::Load : wgpu::LoadOp::Clear;
 			depth.depthStoreOp = wgpu::StoreOp::Store;
 			depth.depthClearValue = 0.0f;
 			wgpu::RenderPassDescriptor passDesc{};
@@ -1777,7 +1939,7 @@ namespace ax
 			const auto written{ view.cloudHistoryIndex };
 			{
 				const std::array cloudAttachments{ attachment(view.cloudImageView, true, { 0.0, 0.0, 0.0, 0.0 }),
-					attachment(view.cloudDepthHistoryViews[written], true, { 0.0, 0.0, 0.0, 0.0 }) };
+					attachment(view.cloudImageDepthView, true, { 0.0, 0.0, 0.0, 0.0 }) };
 				wgpu::RenderPassDescriptor passDesc{};
 				passDesc.label = "SceneClouds";
 				passDesc.colorAttachmentCount = cloudAttachments.size();
@@ -1786,17 +1948,18 @@ namespace ax
 				auto pass{ encoder.BeginRenderPass(&passDesc) };
 				pass.SetPipeline(m_cloudPipeline);
 				pass.SetBindGroup(0, view.frameGroup);
-				pass.SetBindGroup(1, view.volumeGroup);
+				pass.SetBindGroup(1, view.cloudGroup);
 				pass.Draw(3);
 				pass.End();
 			}
 			// Blend with last frame's clouds into the other history image.
 			{
-				const auto resolved{ attachment(view.cloudHistoryViews[written], true, { 0.0, 0.0, 0.0, 0.0 }) };
+				const std::array resolved{ attachment(view.cloudHistoryViews[written], true, { 0.0, 0.0, 0.0, 0.0 }),
+					attachment(view.cloudDepthHistoryViews[written], true, { 0.0, 0.0, 0.0, 0.0 }) };
 				wgpu::RenderPassDescriptor passDesc{};
 				passDesc.label = "SceneCloudResolve";
-				passDesc.colorAttachmentCount = 1;
-				passDesc.colorAttachments = &resolved;
+				passDesc.colorAttachmentCount = resolved.size();
+				passDesc.colorAttachments = resolved.data();
 				passDesc.timestampWrites = timing("GPU ms: 3D cloud resolve");
 				auto pass{ encoder.BeginRenderPass(&passDesc) };
 				pass.SetPipeline(m_cloudResolvePipeline);
@@ -1807,11 +1970,11 @@ namespace ax
 			}
 			view.cloudHistoryIndex = 1 - written;
 			view.cloudHistoryValid = true;
-			const auto colour{ attachment(view.hdrView, false) };
+			const std::array colours{ attachment(view.hdrView, false), attachment(view.cloudLayerView, true, { 0.0, 0.0, 0.0, 0.0 }) };
 			wgpu::RenderPassDescriptor passDesc{};
 			passDesc.label = "SceneCloudUpsample";
-			passDesc.colorAttachmentCount = 1;
-			passDesc.colorAttachments = &colour;
+			passDesc.colorAttachmentCount = colours.size();
+			passDesc.colorAttachments = colours.data();
 			passDesc.timestampWrites = timing("GPU ms: 3D cloud upsample");
 			auto pass{ encoder.BeginRenderPass(&passDesc) };
 			pass.SetPipeline(m_cloudUpsamplePipeline);
@@ -1915,6 +2078,12 @@ namespace ax
 				passDesc.colorAttachments = &colour;
 				passDesc.timestampWrites = timing("GPU ms: 3D light shafts");
 				auto pass{ encoder.BeginRenderPass(&passDesc) };
+				if (taa && view.frameIndex % 1024 != 0)
+				{
+					// A quarter of the pixels each frame, into a corner of the image (shaft_stride in scene_common.wgsl).
+					const auto quarter{ [&](std::uint32_t full) { return (std::max(full / view.divisor, 1u) + 1) / 2; } };
+					pass.SetViewport(0.0f, 0.0f, static_cast<float>(quarter(width)), static_cast<float>(quarter(height)), 0.0f, 1.0f);
+				}
 				pass.SetPipeline(m_volumePipeline);
 				pass.SetBindGroup(0, view.frameGroup);
 				pass.SetBindGroup(1, view.volumeGroup);
@@ -1929,7 +2098,8 @@ namespace ax
 			passDesc.timestampWrites = timing("GPU ms: 3D shaft upsample");
 			auto pass{ encoder.BeginRenderPass(&passDesc) };
 			pass.SetPipeline(m_shaftUpsamplePipeline);
-			pass.SetBindGroup(0, view.shaftUpsampleGroup);
+			pass.SetBindGroup(0, view.frameGroup);
+			pass.SetBindGroup(1, view.shaftUpsampleGroup);
 			pass.Draw(3);
 			pass.End();
 		}
@@ -1954,7 +2124,8 @@ namespace ax
 		{
 			const auto index{ view.historyIndex };
 			const TaaGpu data{ .width = static_cast<float>(view.width), .height = static_cast<float>(view.height),
-				.history = view.historyValid ? 1.0f : 0.0f, .blend = s_taa_blend };
+				.history = view.historyValid ? 1.0f : 0.0f, .blend = s_taa_blend,
+				.nearPlane = m_camera.nearPlane, .uncovering = view.stillFrames < 8 ? 1.0f : 0.0f, .unused = {} };
 			m_queue.WriteBuffer(view.taaBuffer, 0, &data, sizeof(data));
 			const auto colour{ attachment(view.historyViews[index], true) };
 			wgpu::RenderPassDescriptor passDesc{};

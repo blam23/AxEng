@@ -102,8 +102,12 @@ namespace ax
 		// Screen-space ambient occlusion: up close in the creases of small detail and between blocks, and on coarse scaled
 		// voxel sections (distant terrain), whose baked occlusion is mostly off.
 		bool ambientOcclusion{ true };
-		// Screen-space reflections, on surfaces smoother than `reflectionRoughness`.
+		// Reflections, on surfaces smoother than `reflectionRoughness`: of what is on the screen or, with a quality above 0,
+		// of the voxels round the camera too, whether on the screen or not (traced through IndirectLight's volume, which
+		// needs its chunk source): 1 only where the screen has nothing and not far, 2 always, 3 further, and scattered on
+		// rough surfaces.
 		bool reflections{ true };
+		int reflectionQuality{ 0 };
 		float reflectionRoughness{ 0.6f };
 		// Temporal anti-aliasing: the projection is jittered and frames are blended with the reprojected history.
 		bool temporalAntiAliasing{ true };
@@ -126,6 +130,12 @@ namespace ax
 		float cloudDensity{ 1.0f };
 		float cloudBase{ 240.0f };
 		float cloudThickness{ 90.0f };
+		// How many blocks above cloudBase the flat bases of light, fair-weather clouds sit (heavy, dark ones sink to
+		// cloudBase itself), for a deck that spans every kind of cloud.
+		float cloudFairLift{ 0.0f };
+		// The way the weather drifts (world x and z; need not be unit length): storms carry their shelf cloud on that side
+		// and their anvil blows out over it.
+		glm::vec2 cloudHeading{ 1.0f, 0.0f };
 		// Shadow cast by clouds onto surfaces and light shafts (0 none .. 1 full).
 		float cloudShadowStrength{ 0.75f };
 		// How dark and heavy the cloud undersides are (0 bright cumulus .. 1 dark storm clouds).
@@ -293,7 +303,8 @@ namespace ax
 		// Group 0 in shadow passes (SceneRenderer::shadow_frame_layout): the frame uniforms without the shadow map, which
 		// is being drawn. Compute pipelines use it too.
 		const wgpu::BindGroup& shadowFrameGroup;
-		// Group 2 of translucent pipelines (SceneRenderer::scene_inputs_layout): the opaque scene's colour and depth.
+		// Group 2 of translucent pipelines (SceneRenderer::scene_inputs_layout): the opaque scene's colour and depth,
+		// and the clouds over it.
 		const wgpu::BindGroup& sceneInputsGroup;
 		// Where this view's camera was last frame (for motion vectors): its position now if there was no last frame.
 		glm::dvec3 previousCameraPosition;
@@ -331,6 +342,13 @@ namespace ax
 		// (coloured glass). The fragment returns the light let through (rgb, multiplied into the map's) and its depth in
 		// the cascade (alpha, the least kept): what lies beyond that depth from the sun is lit in the product's colour.
 		virtual void draw_shadow_tint(wgpu::RenderPassEncoder&, const SceneFrame&, const ShadowCascade&) {}
+		// Whether the layer has a depth pre-pass this frame (asked after prepare). If any has, a pass with depth alone
+		// (depth_format, cleared, Greater) comes before the opaque pass, which then goes on from its depth.
+		virtual bool has_depth(const SceneFrame&) const { return false; }
+		// In that pass.
+		virtual void draw_depth(wgpu::RenderPassEncoder&, const SceneFrame&) {}
+		// After it, before the opaque pass: compute work with the depth drawn (finding what it hides).
+		virtual void after_depth(wgpu::CommandEncoder&, const SceneFrame&, const wgpu::TextureView& /*depth*/) {}
 		// In the opaque pass: geometry writing depth and SceneRenderer::opaque_targets() (struct SceneSurface).
 		virtual void draw_opaque(wgpu::RenderPassEncoder&, const SceneFrame&) {}
 		// In the translucent pass, after the opaque scene, its reflections and sky are drawn and copied: blended geometry
@@ -371,6 +389,8 @@ namespace ax
 	{
 	public:
 		static constexpr wgpu::TextureFormat hdr_format{ wgpu::TextureFormat::RG11B10Ufloat };
+		// Anti-aliasing's history: blended a little at a time into itself, hdr_format's few bits would drift in hue.
+		static constexpr wgpu::TextureFormat history_format{ wgpu::TextureFormat::RGBA16Float };
 		static constexpr wgpu::TextureFormat cloud_format{ wgpu::TextureFormat::RGBA16Float };
 		static constexpr wgpu::TextureFormat surface_format{ wgpu::TextureFormat::RGBA8Unorm };
 		static constexpr wgpu::TextureFormat motion_format{ wgpu::TextureFormat::RGBA16Float };
@@ -538,13 +558,21 @@ namespace ax
 			// The clouds' density over a grid round the camera, for the shadows they cast (see scene_cloud_shadow.wgsl).
 			gpu::TrackedTexture cloudShadow{};
 			wgpu::TextureView cloudShadowView{};
+			// How much sunlight gets through the clouds (fs_cloud_sun in scene_clouds.wgsl), and the frame group to draw it
+			// with (without itself).
+			gpu::TrackedTexture cloudSun{};
+			wgpu::TextureView cloudSunView{};
+			wgpu::BindGroup cloudSunFrameGroup{};
 			gpu::TrackedTexture hdr{}, depth{}, surface{}, motion{}, sceneColour{};
 			wgpu::TextureView hdrView{}, depthView{}, surfaceView{}, motionView{}, sceneColourView{};
 			// The clouds and light shafts are drawn at half size, then upsampled over the scene.
 			// The clouds are accumulated over frames: drawn into cloudImage, blended with the last result in cloudHistory
 			// (the pair swaps each frame; cloudHistoryIndex is the one written) and upsampled from there.
-			gpu::TrackedTexture cloudImage{}, shaftImage{};
-			wgpu::TextureView cloudImageView{}, shaftImageView{};
+			gpu::TrackedTexture cloudImage{}, cloudImageDepth{}, shaftImage{};
+			wgpu::TextureView cloudImageView{}, cloudImageDepthView{}, shaftImageView{};
+			// The clouds alone at full size, for what is drawn after them but may lie behind them (scene_inputs.wgsl).
+			gpu::TrackedTexture cloudLayer{};
+			wgpu::TextureView cloudLayerView{};
 			// Each history texel's scene depth is kept beside it, so a texel is only blended with history drawn at a
 			// matching depth (not the geometry's next to it, which cuts the clouds short).
 			std::array<gpu::TrackedTexture, 2> cloudHistory{}, cloudDepthHistory{};
@@ -557,7 +585,7 @@ namespace ax
 			std::array<wgpu::TextureView, 2> historyViews{};
 			std::vector<gpu::TrackedTexture> bloom{};
 			std::vector<wgpu::TextureView> bloomViews{};
-			wgpu::BindGroup volumeGroup{}, sceneInputsGroup{}, reflectGroup{};
+			wgpu::BindGroup volumeGroup{}, cloudGroup{}, sceneInputsGroup{}, reflectGroup{};
 			std::array<wgpu::BindGroup, 2> taaGroups{};
 			std::vector<wgpu::BindGroup> bloomDownGroups{}, bloomUpGroups{};
 			// Indexed by source (0 the HDR colour, 1 and 2 the history images).
@@ -568,6 +596,8 @@ namespace ax
 			glm::mat4 previousViewProjection{ 1.0f };
 			glm::dvec3 previousPosition{};
 			bool hasPrevious{ false };
+			// How many frames the camera has stayed where it is.
+			std::uint32_t stillFrames{};
 			bool historyValid{ false };
 			std::uint32_t historyIndex{};
 			std::uint64_t frameIndex{};
@@ -621,6 +651,18 @@ namespace ax
 		wgpu::RenderPipeline m_skyPipeline{};
 		// Volumetric clouds: a full-screen raymarch blended over the sky and depth-occluded by geometry.
 		wgpu::RenderPipeline m_cloudPipeline{};
+		wgpu::BindGroupLayout m_cloudLayout{};
+		// Draws the clouds' sun map (keep in step with cloud_sun_texels in scene_common.wgsl).
+		static constexpr std::uint32_t cloud_sun_texels{ 512 };
+		wgpu::RenderPipeline m_cloudSunPipeline{};
+		wgpu::BindGroupLayout m_cloudSunFrameLayout{};
+		// The tiling 3D noise that sculpts them, baked once (scene_cloud_noise.wgsl).
+		static constexpr std::uint32_t cloud_shape_texels{ 128 };
+		static constexpr std::uint32_t cloud_detail_texels{ 64 };
+		gpu::TrackedTexture m_cloudShapeNoise{}, m_cloudDetailNoise{};
+		wgpu::TextureView m_cloudShapeNoiseView{}, m_cloudDetailNoiseView{};
+		wgpu::Sampler m_cloudNoiseSampler{};
+		void bake_cloud_noise();
 		// 3D precipitation (rain/snow), 3D rain splashes and lightning bolts, depth-tested against the opaque scene.
 		wgpu::RenderPipeline m_precipPipeline{}, m_splashPipeline{}, m_lightningPipeline{};
 		// Light shafts: a full-screen pass over the scene's depth, adding scattered sunlight.

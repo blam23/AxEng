@@ -17,7 +17,7 @@ struct Frame
 	time: vec4f,	// seconds (wrapping hourly), seconds since the last frame, frame number, unused
 	camera: vec4f,	// xyz: the camera's movement since last frame (now - then); w: near plane
 	wrapped: vec4f,	// xyz: the camera position wrapped to +-32768, centred on zero (for world-anchored patterns); w: 1 with the camera inside a body
-	lighting: vec4f,	// block light intensity, darkest sky light factor, reflections on (1) or off, reflection roughness cut-off
+	lighting: vec4f,	// block light intensity, darkest sky light factor, reflections (0 off, 1 screen space, 2..4 traced, better and better), reflection roughness cut-off
 	jitter: vec4f,	// xy: this frame's jitter in clip units; z: point light count; w: unused
 	shadowMatrices: array<mat4x4f, 6>,	// camera-relative to clip space: each cascade, newer sun then older
 	shadowSplits: vec4f,	// each cascade's far distance, then the shadow strength (0: none)
@@ -41,6 +41,8 @@ struct Frame
 	precipitationCover: vec4f,	// xy: the precipitation cover's corner relative to the camera (world XZ); z: the camera's world Y; w: 1 when set
 	precipitationSnow: vec4f,	// xy: the snow map's corner relative to the camera (world XZ); z: 1 / its span; w: 1 when set
 	blockLightShape: vec4f,	// x: the block light's hotspot strength, y: the level it starts at, z: blockLightInCascades (SceneEnvironment); w: unused
+	cloudShape: vec4f,	// x: how far up the deck (a fraction of its thickness) fair-weather clouds' bases sit; yz: the way the weather drifts (world x and z, unit length); w: 1 when the indirect volume holds the voxels round the camera
+	cloudGrid: vec4f,	// xy: the clouds' image's size in pixels; zw: which pixel of every two by two is marched this frame
 };
 
 struct PointLight
@@ -72,6 +74,8 @@ struct PointLight
 @group(0) @binding(13) var precipitationCoverMap: texture_2d<f32>;
 // How much of the precipitation is snow from place to place (PrecipitationSnowMap), in world XZ.
 @group(0) @binding(14) var precipitationSnowMap: texture_2d<f32>;
+// How much sunlight gets through the clouds, over a grid on the deck's bottom (cloud_sunlight).
+@group(0) @binding(15) var cloudSunMap: texture_2d<f32>;
 
 const pi = 3.14159265;
 
@@ -172,7 +176,7 @@ fn shadow_slot(p: vec3f, slot: u32, taps: u32) -> f32
 	return shadow_filter(uv, slot, depth);
 }
 
-// Tileable 2D value noise for clouds, periodic in `period` cells (power of two) so the 4096-block domain wraps seamlessly.
+// Tileable 2D value noise for clouds, periodic in `period` cells (power of two) so the 16384-block domain wraps seamlessly.
 fn cloud_hash2(cell: vec2i, period: i32) -> f32
 {
 	let mask = u32(period - 1);
@@ -254,28 +258,102 @@ fn precipitation_at(relativeXZ: vec2f) -> vec2f
 	return vec2f(clamp(amount, 0.0, 1.0), clamp(snow, 0.0, 1.0));
 }
 
-// How far up the deck the clouds reach for this weather (1 the whole deck): with a weather map the deck spans every
-// kind of cloud, and fair-weather clouds still reach well up into towering cumulus while storms tower to the very top.
-fn cloud_top_scale(weather: vec4f) -> f32
+// Where the clouds' flat bases sit, as a fraction of the deck's thickness, for how dark the weather there is: fair-weather
+// clouds ride above the deck's bottom (SceneEnvironment::cloudFairLift), heavy ones sink to it.
+fn cloud_lift(darkness: f32) -> f32
 {
-	if (frame.cloudWeather.w < 0.5) { return 1.0; }
-	return mix(0.75, 1.0, smoothstep(0.5, 0.95, weather.x));
+	return frame.cloudShape.x * (1.0 - smoothstep(0.1, 0.6, darkness));
 }
 
-// 2D base cloud density at a wrapped cloud-space XZ coordinate (period 4096 blocks), for a coverage (0..1).
+// How tall the cloud over a place stands, as a fraction of the deck above its base: puffs and low banks where the cover is
+// thin, a few great towers over fair ground, layers of rain cloud, and storms that fill the deck. `base` is
+// cloud_base_density there and `weather` cloud_weather.
+fn cloud_top(cloudXZ: vec2f, base: f32, weather: vec4f) -> f32
+{
+	let towering = cloud_noise2(cloudXZ * (1.0 / 2048.0) + vec2f(3.7, 1.3), 8) * 0.62
+		+ cloud_noise2(cloudXZ * (1.0 / 512.0) + vec2f(13.7, 29.3), 32) * 0.38;
+	let lumps = cloud_noise2(cloudXZ * (1.0 / 256.0) + vec2f(4.1, 17.9), 64);
+	let core = smoothstep(0.0, 0.85, base);
+	let low = min((60.0 + 260.0 * core * mix(0.55, 1.35, lumps)) / frame.cloudParams.w, 1.0);
+	let tower = smoothstep(0.44, 0.66, towering) * core * mix(0.62, 1.0, lumps);
+	let storm = smoothstep(0.72, 0.90, weather.z);
+	let wet = smoothstep(0.75, 0.95, weather.x);
+	let layered = wet * mix(0.15, 0.40, core * lumps);
+	let towers = storm * mix(0.45, 0.98, core * mix(0.40, 1.0, lumps));
+	return clamp(mix(low, 1.0, max(tower * (1.0 - wet * 0.6), max(layered, towers))), 0.02, 1.0);
+}
+
+// How much the deck curves down with distance so it meets the horizon, seen from below or inside it. Seen from above there
+// is none: the march only covers the flat slab, so a curved deck would drop out of it from the distance inwards.
+fn cloud_curve() -> f32
+{
+	return 0.0000045 * smoothstep(-300.0, 0.0, frame.cloudParams.z + frame.cloudParams.w);
+}
+
+// The scene depth past which the clouds on a pixel's ray no longer change: where the ray leaves the deck downwards (0, the
+// sky, where it does not). What lies behind the deck, near or far or nothing at all, has the same clouds in front of it, so
+// depths are held to at least this before they are compared.
+fn cloud_depth_floor(ndc: vec2f) -> f32
+{
+	let baseY = frame.cloudParams.z;
+	if (baseY >= 0.0) { return 0.0; }
+	const reference = 0.01;
+	let point = frame.inverseViewProjection * vec4f(ndc, reference, 1.0);
+	let y = point.y / point.w;
+	if (y >= 0.0) { return 0.0; }
+	return min(reference * y / baseY, 1.0);
+}
+
+// The farthest scene depth (reverse, so the least) under a pixel of the clouds' image: any sky inside a leaf canopy or
+// beside a solid edge keeps it marching the full cloud, instead of flipping between sky and geometry under jitter.
+fn cloud_footprint_depth(sceneDepthTexture: texture_depth_2d, pixel: vec2i) -> f32
+{
+	let fullSize = vec2i(textureDimensions(sceneDepthTexture));
+	let scale = vec2f(fullSize) / frame.cloudGrid.xy;
+	let start = clamp(vec2i(floor(vec2f(pixel) * scale + 1e-3)), vec2i(0), fullSize - 1);
+	let end = clamp(vec2i(ceil(vec2f(pixel + 1) * scale - 1e-3)), start + 1, fullSize);
+	var depth = 1.0;
+	for (var y = start.y; y < end.y; y++)
+	{
+		for (var x = start.x; x < end.x; x++)
+		{
+			depth = min(depth, textureLoad(sceneDepthTexture, vec2i(x, y), 0));
+			if (depth <= 1e-6) { return depth; }
+		}
+	}
+	return depth;
+}
+
+// The light shafts are worked out on a grid of cloudGrid.xy pixels. Where anti-aliasing averages the frames, only for one
+// pixel of each block of `shaft_stride` a side, another one (`shaft_turn`) each frame.
+fn shaft_stride() -> i32
+{
+	return select(1, 2, frame.time.z > 0.5);
+}
+
+fn shaft_turn() -> vec2i
+{
+	return select(vec2i(0), vec2i(frame.cloudGrid.zw), frame.time.z > 0.5);
+}
+
+// How much cloud stands over a wrapped cloud-space XZ coordinate (0 none .. 1 a cloud's core), for a coverage (0..1).
+// Periodic in 16384 blocks, every octave dividing it evenly.
 fn cloud_base_density(cloudXZ: vec2f, coverage: f32) -> f32
 {
 	if (coverage <= 0.001) { return 0.0; }
-	// Four octaves, every one dividing 4096 blocks evenly (256, 128, 64, 32).
-	let n0 = cloud_noise2(cloudXZ * (1.0 / 256.0), 16);
-	let n1 = cloud_noise2(cloudXZ * (1.0 / 128.0) + vec2f(5.3, 1.7), 32);
-	let n2 = cloud_noise2(cloudXZ * (1.0 / 64.0) + vec2f(2.1, 8.9), 64);
-	let n3 = cloud_noise2(cloudXZ * (1.0 / 32.0) + vec2f(7.4, 3.2), 128);
-	// Billowy combination: broad weather banks shaped with cumulus clumps.
-	let fbm = n0 * 0.50 + n1 * 0.28 + n2 * 0.15 + n3 * 0.07;
-	let threshold = mix(0.66, 0.18, coverage);
-	let shaped = clamp((fbm - threshold) / max(1.0 - threshold, 0.16), 0.0, 1.0);
-	return shaped;
+	// Bent by a broad swirl, so the noise's grid does not show in the clouds' outlines.
+	let swirl = vec2f(cloud_noise2(cloudXZ * (1.0 / 512.0) + vec2f(17.3, 5.9), 32),
+		cloud_noise2(cloudXZ * (1.0 / 512.0) + vec2f(2.7, 23.1), 32)) - 0.5;
+	let p = cloudXZ + swirl * 380.0;
+	// Broad banks with wide clear sky between them, down to single clouds.
+	let n0 = cloud_noise2(p * (1.0 / 2048.0) + vec2f(1.9, 6.3), 8);
+	let n1 = cloud_noise2(p * (1.0 / 1024.0) + vec2f(5.3, 1.7), 16);
+	let n2 = cloud_noise2(p * (1.0 / 512.0) + vec2f(2.1, 8.9), 32);
+	let n3 = cloud_noise2(p * (1.0 / 256.0) + vec2f(7.4, 3.2), 64);
+	let n4 = cloud_noise2(p * (1.0 / 128.0) + vec2f(9.3, 2.7), 128);
+	let fbm = n0 * 0.25 + n1 * 0.25 + n2 * 0.27 + n3 * 0.15 + n4 * 0.08;
+	let threshold = mix(0.78, 0.18, coverage);
+	return clamp((fbm - threshold) / 0.28, 0.0, 1.0);
 }
 
 // How much cloud is overhead at a camera-relative XZ (0 a clear gap .. 1 solid cloud), from the deck's footprint, so
@@ -287,144 +365,40 @@ fn cloud_overhead(relativeXZ: vec2f) -> f32
 	return smoothstep(0.05, 0.28, cloud_base_density(relativeXZ + frame.cloudStyle.zw, weather.x));
 }
 
-// Fast C0-continuous 2x2x2 tileable 3D Worley billow noise (1 at puff centres, 0 at ridges), periodic in `periodXZ` (power of two).
-fn cloud_hash3(cell: vec3i, periodXZ: i32) -> vec3f
-{
-	let mask = u32(periodXZ - 1);
-	let wx = bitcast<u32>(cell.x) & mask;
-	let wz = bitcast<u32>(cell.z) & mask;
-	let wy = bitcast<u32>(cell.y) & 255u;
-	var h = wx * 374761393u + wy * 668265263u + wz * 2147483647u + u32(periodXZ) * 1442695041u;
-	h = (h ^ (h >> 13u)) * 1274126177u;
-	h = h ^ (h >> 16u);
-	return vec3f(f32(h & 1023u), f32((h >> 10u) & 1023u), f32((h >> 20u) & 1023u)) * (1.0 / 1023.0);
-}
-
-fn cloud_worley3(p: vec3f, periodXZ: i32) -> f32
-{
-	let base = vec3i(floor(p - 0.5));
-	var minD2 = 4.0;
-	for (var dz = 0; dz <= 1; dz++)
-	{
-		for (var dy = 0; dy <= 1; dy++)
-		{
-			for (var dx = 0; dx <= 1; dx++)
-			{
-				let cell = base + vec3i(dx, dy, dz);
-				// Feature point in [0.15, 0.85]^3: less grid-aligned while still guaranteeing the closest point is in 2x2x2.
-				let pt = vec3f(cell) + 0.15 + 0.7 * cloud_hash3(cell, periodXZ);
-				let d = pt - p;
-				minD2 = min(minD2, dot(d, d));
-			}
-		}
-	}
-	return clamp(1.0 - sqrt(minD2) * 1.18, 0.0, 1.0);
-}
-
-// 3D volumetric cloud density from a precomputed 2D base density `base` (e.g. from cloudShadowMap) and normalised
-// height hNorm in [0, 1]. `detailWeight` (0..1) scales fine edge erosion; `density` and `topScale` are the local
-// weather's (cloud_weather, cloud_top_scale).
-fn cloud_density_from_base(base: f32, cloudXZ: vec2f, hNorm: f32, detailWeight: f32, density: f32, topScale: f32) -> f32
-{
-	if (hNorm <= 0.0 || hNorm >= 1.0 || base <= 0.001) { return 0.0; }
-
-	// Broad cloud-type field (512-block cells) + medium turret peaks (128-block cells) so each cloud has uneven,
-	// multi-peaked domes at varying heights instead of a flat tabletop.
-	let typeField = cloud_noise2(cloudXZ * (1.0 / 512.0) + vec2f(13.7, 29.3), 8);
-	let peakField = cloud_noise2(cloudXZ * (1.0 / 128.0) + vec2f(4.1, 17.9), 32);
-	let turret = smoothstep(0.28, 0.82, typeField * 0.72 + peakField * 0.28);
-
-	// Heavy rain/storm decks (high density) keep a solid continuous overcast base underneath without turning the
-	// storm's outer sides and upper towers into sheer smooth walls: `stratusFill` only fills the low underside where
-	// `base` is established, leaving the outer flanks and tall upper cumulonimbus fully sculpted.
-	let overcast = smoothstep(1.25, 1.70, density);
-	let stratusFill = overcast * (1.0 - smoothstep(0.12, 0.36, hNorm)) * smoothstep(0.12, 0.42, base);
-
-	// Gently undulating base that curves up near a cloud's outer edge (low and solid inside an overcast deck).
-	let baseWarp = cloud_noise2(cloudXZ * (1.0 / 64.0) + vec2f(9.3, 2.7), 64);
-	let baseStart = ((1.0 - base) * 0.08 + baseWarp * 0.04) * (1.0 - overcast * smoothstep(0.15, 0.45, base) * 0.85);
-	let bottomFade = smoothstep(baseStart, baseStart + 0.085, hNorm);
-	if (bottomFade <= 0.001) { return 0.0; }
-
-	// Domed/pyramidal height profile: height always slopes down smoothly to thin edges as `base` drops off (no sheer
-	// vertical cliff walls at storm boundaries), rising to tall multi-peaked domes in dense cores.
-	let core = pow(base, mix(1.05, 0.90, overcast));
-	let lowCap = mix(0.20, 0.62, core) * mix(0.80, 1.15, peakField);
-	let tallCap = mix(0.24, 1.0, core) * mix(0.85, 1.12, peakField);
-	let stormLift = mix(turret, max(turret, 0.65), overcast);
-	let topHeight = min(mix(lowCap, tallCap, stormLift) * topScale, 1.0);
-	if (hNorm >= topHeight) { return 0.0; }
-
-	// Smooth rounded cumulus dome profile with natural tapering on the sides (including storm flanks).
-	let hFrac = clamp((hNorm - baseStart) / max(topHeight - baseStart, 0.05), 0.0, 1.0);
-	let domeFade = 1.0 - smoothstep(0.26, 1.0, hFrac * hFrac);
-	let taper = mix(1.0, 0.58, smoothstep(0.14, 0.90, hFrac));
-	let anvil = smoothstep(0.74, 0.94, hNorm) * max(smoothstep(0.72, 0.92, typeField), overcast * 0.8)
-		* smoothstep(0.48, 0.82, base) * 0.22;
-	let shape = clamp(base * taper + anvil, 0.0, 1.0) * bottomFade * domeFade;
-	if (shape <= 0.001) { return 0.0; }
-
-	// Gentle wind shear leans tall turrets organically with altitude.
-	let shearedXZ = cloudXZ + vec2f(hNorm * 38.0, hNorm * 18.0);
-	let yBlocks = hNorm * frame.cloudParams.w;
-
-	// Giant 128-block 3D Worley spheres (4096/128 = 32) break up any boxy/vertical walls into big round cumulus lobes,
-	// layered with 64-block macro domes and 32-block medium puffs.
-	let wGiant = cloud_worley3(vec3f(shearedXZ.x * (1.0 / 128.0) + 1.3, yBlocks * (1.0 / 128.0) + 0.7, shearedXZ.y * (1.0 / 128.0) + 2.9), 32);
-	let wMacro = cloud_worley3(vec3f(shearedXZ.x * (1.0 / 64.0), yBlocks * (1.0 / 64.0), shearedXZ.y * (1.0 / 64.0)), 64);
-	let wMed = cloud_worley3(vec3f(shearedXZ.x * (1.0 / 32.0) + 3.1, yBlocks * (1.0 / 32.0) + 1.7, shearedXZ.y * (1.0 / 32.0) + 5.9), 128);
-	let billow = wGiant * 0.48 + wMacro * 0.34 + wMed * 0.18;
-	// Full 3D billowing on all cloud sides and upper storm towers; gentler erosion only in the low overcast stratus base.
-	let edgeFactor = 1.0 - shape * mix(0.42, 0.65, stratusFill);
-	let baseGuard = mix(0.72, 1.0, smoothstep(baseStart, baseStart + 0.16, hNorm));
-	var eroded = shape - (1.0 - billow) * mix(0.52, 0.20, stratusFill) * edgeFactor * baseGuard;
-	if (eroded <= 0.0) { return 0.0; }
-
-	if (detailWeight > 0.01)
-	{
-		// Fine 16-block cauliflower curls sculpted monotonically toward the outer edge of the domes (gentle enough
-		// not to pinch thin fringes into isolated marbles).
-		let skinMask = smoothstep(0.45, 0.02, eroded);
-		if (skinMask > 0.01)
-		{
-			let warp = (wMed - 0.5) * 0.35;
-			let wFine = cloud_worley3(vec3f(shearedXZ.x * (1.0 / 16.0) + 7.3 + warp,
-				yBlocks * (1.0 / 16.0) + 2.9 - warp, shearedXZ.y * (1.0 / 16.0) + 11.1 + warp), 256);
-			eroded -= (1.0 - wFine) * 0.13 * skinMask * detailWeight;
-			if (eroded <= 0.0) { return 0.0; }
-		}
-	}
-
-	// Crisp opaque cumulus silhouettes with full solid volume inside.
-	let crisp = clamp(eroded * mix(2.3, 4.0, detailWeight), 0.0, 1.0);
-	return crisp * density;
-}
-
-fn cloud_density_3d_weighted(cloudXZ: vec2f, hNorm: f32, detailWeight: f32) -> f32
-{
-	if (hNorm <= 0.0 || hNorm >= 1.0) { return 0.0; }
-	let weather = cloud_weather(cloudXZ - frame.cloudStyle.zw);
-	let base = cloud_base_density(cloudXZ, weather.x);
-	return cloud_density_from_base(base, cloudXZ, hNorm, detailWeight, weather.y, cloud_top_scale(weather));
-}
-
-fn cloud_density_3d_ex(cloudXZ: vec2f, hNorm: f32, detailed: bool) -> f32
-{
-	return cloud_density_3d_weighted(cloudXZ, hNorm, select(0.0, 1.0, detailed));
-}
-
-fn cloud_density_3d(cloudXZ: vec2f, hNorm: f32) -> f32
-{
-	return cloud_density_3d_ex(cloudXZ, hNorm, true);
-}
-
-// The cloud shadow map's size in cells and each cell's size in blocks; it covers about 6,000 blocks round the camera. Its
-// origin is snapped to whole cells in the clouds' space, so the cells stay put as the camera moves.
+// The cloud shadow map's size in cells and each cell's size in blocks; it reaches about 6,000 blocks each way from the
+// camera. Its origin is snapped to whole cells in the clouds' space, so the cells stay put as the camera moves.
 const cloud_shadow_texels = 1024.0;
-const cloud_shadow_cell = 6.0;
+const cloud_shadow_cell = 12.0;
 fn cloud_shadow_origin() -> vec2f
 {
 	return floor(frame.cloudStyle.zw / cloud_shadow_cell) * cloud_shadow_cell;
+}
+
+// The clouds' sun map (fs_cloud_sun in scene_clouds.wgsl): for each cell of a grid on the deck's bottom, how much sunlight
+// gets there through the clouds, marched towards the sun. Laid out as the cloud shadow map, over the same ground.
+const cloud_sun_texels = 512.0;
+const cloud_sun_cell = 24.0;
+fn cloud_sun_origin() -> vec2f
+{
+	return floor(frame.cloudStyle.zw / cloud_sun_cell) * cloud_sun_cell;
+}
+
+// Towards the sun, never so level that the map's rays run on for ever.
+fn cloud_sun_direction() -> vec3f
+{
+	let sun = frame.sunDirection.xyz;
+	return normalize(vec3f(sun.x, max(sun.y, 0.12), sun.z));
+}
+
+// How much sunlight comes through the clouds to a camera-relative point below them (1 all).
+fn cloud_sunlight(relative: vec3f) -> f32
+{
+	let sun = cloud_sun_direction();
+	let hit = relative.xz + sun.xz * (max(frame.cloudParams.z - relative.y, 0.0) / sun.y) + frame.cloudStyle.zw;
+	let uv = (hit - cloud_sun_origin()) / (cloud_sun_cell * cloud_sun_texels) + 0.5;
+	let edge = max(abs(uv.x - 0.5), abs(uv.y - 0.5));
+	if (edge >= 0.5) { return 1.0; }
+	return mix(textureSampleLevel(cloudSunMap, cloudShadowSampler, uv, 0.0).r, 1.0, smoothstep(0.44, 0.5, edge));
 }
 
 // Fraction of direct sunlight passing through the cloud deck onto a camera-relative point (1 lit, <1 shadowed).
@@ -437,17 +411,9 @@ fn cloud_shadow(relative: vec3f) -> f32
 	let thickness = frame.cloudParams.w;
 	let topY = baseY + thickness;
 	if (relative.y >= topY) { return 1.0; }
-	let midY = baseY + thickness * 0.35;
-	let sun = frame.sunDirection.xyz;
-	let t = max(midY - relative.y, 0.0) / max(sun.y, 0.14);
-	let hitXZ = relative.xz + sun.xz * t + frame.cloudStyle.zw;
-	let cloudUv = (hitXZ - cloud_shadow_origin()) / (cloud_shadow_cell * cloud_shadow_texels) + 0.5;
-	let d = textureSampleLevel(cloudShadowMap, cloudShadowSampler, cloudUv, 0.0).r;
-	// Fade shadow smoothly if the surface rises into the cloud layer.
-	let belowFactor = clamp((topY - relative.y) / max(thickness * 0.5, 1.0), 0.0, 1.0);
-	let trans = exp(-d * 2.4);
-	let shadowed = mix(0.20, 1.0, trans);
-	return mix(1.0, shadowed, shadowStrength * belowFactor);
+	// Fade shadow smoothly if the surface rises into the cloud layer, and as the sun sets.
+	let belowFactor = clamp((topY - relative.y) / max(thickness * 0.5, 1.0), 0.0, 1.0) * smoothstep(0.02, 0.10, frame.sunDirection.y);
+	return mix(1.0, cloud_sunlight(relative), shadowStrength * belowFactor);
 }
 
 // Triple-lobe Henyey-Greenstein phase function: razor-bright forward silver lining around the sun, warm mid-angle
@@ -483,8 +449,10 @@ fn cloud_reflection(origin: vec3f, rayDir: vec3f) -> vec4f
 	let mapOrigin = cloud_shadow_origin();
 	let curveA = dot(rayDir.xz, rayDir.xz) * 0.0000045;
 
-	const heights = array<f32, 2>(0.22, 0.65);
-	const sliceWeights = array<f32, 2>(0.50, 0.50);
+	// (Low in the clouds and well up them, wherever their bases sit in the deck.)
+	let lift = cloud_lift(frame.cloudStyle.y);
+	let body = min(thickness * (1.0 - lift), 240.0);
+	let heights = array<f32, 2>(lift + 0.22 * body / thickness, lift + 0.65 * body / thickness);
 
 	var transmittance = 1.0;
 	var scattered = vec3f(0.0);
@@ -508,16 +476,17 @@ fn cloud_reflection(origin: vec3f, rayDir: vec3f) -> vec4f
 		let densityScale = max(cell.g, 0.01);
 		let darkness = cell.b;
 		let base = clamp(rawD / densityScale, 0.0, 1.0);
-		let topHeight = mix(0.38, 1.0, sqrt(base)) * cell.a;
-		let topFade = 1.0 - smoothstep(topHeight * 0.55, topHeight, h);
+		let topHeight = lift + cell.a * (1.0 - lift);
+		let topFade = 1.0 - smoothstep(mix(lift, topHeight, 0.45), topHeight, h);
 		let d = max(base * topFade - 0.12, 0.0) * 1.55 * densityScale;
 		if (d <= 0.002) { continue; }
 
 		// Self-shadowing towards the sun from a single offset lookup in the cloud density map.
-		let sunShift = sunDir.xz * (thickness * (1.0 - h) * 0.45 / max(sunDir.y, 0.25));
+		let inBody = clamp((h - lift) * thickness / body, 0.0, 1.0);
+		let sunShift = sunDir.xz * (body * (1.0 - inBody) * 0.45 / max(sunDir.y, 0.25));
 		let sunUv = clamp((noiseXZ + sunShift - mapOrigin) / mapSpan + 0.5, vec2f(0.0), vec2f(1.0));
 		let sunD = textureSampleLevel(cloudShadowMap, cloudShadowSampler, sunUv, 0.0).r;
-		let optical = (sunD * 0.75 + rawD * 0.25) * thickness * 0.055;
+		let optical = (sunD * 0.75 + rawD * 0.25) * body * 0.055;
 		let direct = exp(-optical) * (0.55 + phaseVal * 2.6);
 		let scatter2 = exp(-optical * 0.28) * 0.32 * (0.7 + phaseVal * 0.7);
 		let scatter3 = exp(-optical * 0.07) * 0.10;
@@ -529,8 +498,8 @@ fn cloud_reflection(origin: vec3f, rayDir: vec3f) -> vec4f
 		let ambientBottom = (frame.skyZenith.rgb * 0.16 + frame.groundColour.rgb * 0.14 + frame.ambient.rgb * 0.28) * (1.0 - darkness * 0.72) * (1.0 - heavier * 0.6);
 		let twilight = twilight_glow(rayDir) * (0.5 - darkness * 0.4);
 
-		let skyAo = exp(-rawD * 0.85 * (1.0 - h)) * mix(0.45, 1.0, smoothstep(0.0, 0.75, h));
-		let ambient = mix(ambientBottom, ambientTop, smoothstep(0.0, 0.85, h)) * mix(0.45, 1.0, skyAo)
+		let skyAo = exp(-rawD * 0.85 * (1.0 - inBody)) * mix(0.45, 1.0, smoothstep(0.0, 0.75, inBody));
+		let ambient = mix(ambientBottom, ambientTop, smoothstep(0.0, 0.85, inBody)) * mix(0.45, 1.0, skyAo)
 			+ twilight * mix(0.5, 1.0, skyAo);
 		var sampleLight = directLight * sunEnergy * sunLift + ambient;
 		if (lightningGlow > 0.001)
@@ -540,7 +509,7 @@ fn cloud_reflection(origin: vec3f, rayDir: vec3f) -> vec4f
 			sampleLight += vec3f(0.55, 0.72, 1.0) * glow;
 		}
 
-		let stepLen = (thickness * sliceWeights[i]) / max(rayDir.y, 0.12);
+		let stepLen = (body * 0.5) / max(rayDir.y, 0.12);
 		let stepTrans = exp(-d * 0.11 * min(stepLen, 160.0));
 		scattered += transmittance * sampleLight * (1.0 - stepTrans);
 		transmittance *= stepTrans;
@@ -818,6 +787,12 @@ const indirect_size = vec3i(128, 128, 128);
 fn indirect_wrap(world: vec3i) -> vec3i
 {
 	return vec3i(world.x & 127, world.y & 127, world.z & 127);
+}
+
+// Whether nothing at all is in the brick of 4x4x4 voxels round a world voxel (IndirectLight keeps that in level 2).
+fn indirect_brick_empty(world: vec3i) -> bool
+{
+	return textureLoad(indirectVoxels, indirect_wrap(world) >> vec3u(2u), 2).a <= 0.0;
 }
 
 fn indirect_index(wrapped: vec3i) -> u32

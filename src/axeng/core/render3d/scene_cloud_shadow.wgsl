@@ -22,5 +22,6 @@ fn fs_cloud_shadow(in: CloudShadowOut) -> @location(0) vec4f
 	let noise = cloud_shadow_origin() + (in.position.xy - cloud_shadow_texels * 0.5) * cloud_shadow_cell;
 	// The local weather comes along, so what reads the map need not look it up again.
 	let weather = cloud_weather(noise - frame.cloudStyle.zw);
-	return vec4f(cloud_base_density(noise, weather.x) * weather.y, weather.y, weather.z, cloud_top_scale(weather));
+	let base = cloud_base_density(noise, weather.x);
+	return vec4f(base * weather.y, weather.y, weather.z, cloud_top(noise, base, weather));
 }

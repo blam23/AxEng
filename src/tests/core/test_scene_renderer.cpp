@@ -526,6 +526,68 @@ TEST_F(SceneRendererTest, ReflectionsShowABlockInAMirror)
 	EXPECT_GT(reflected[0], reflected[2] + 30) << reflected[0] << "," << reflected[1] << "," << reflected[2];
 }
 
+TEST_F(SceneRendererTest, TracedReflectionsShowWhatIsBehindTheCamera)
+{
+	// A mirror wall ahead; behind the camera a red wall with a glowing block in it. The screen holds neither.
+	material_blocks();
+	auto& env{ m_scene.environment() };
+	env.temporalAntiAliasing = false;
+	env.lightShafts = 0.0f;
+	env.clouds = false;
+	env.tonemap.autoExposure = false;
+	env.tonemap.bloom = false;
+	env.sunDirection = glm::normalize(glm::vec3{ 0.1f, 0.6f, -0.8f });	// (onto the red wall)
+	env.sunColour = { 2.5f, 2.5f, 2.5f };
+	std::vector<std::pair<glm::ivec3, ax::voxel::BlockId>> blocks{};
+	const auto chunk{ std::make_shared<ax::voxel::VoxelChunk>() };
+	for (int y{ 4 }; y < 28; ++y)
+		for (int x{ 4 }; x < 28; ++x)
+		{
+			blocks.push_back({ { x, y, 8 }, 2 });
+			blocks.push_back({ { x, y, 26 }, static_cast<ax::voxel::BlockId>(x < 16 ? 1 : 4) });
+		}
+	for (const auto& [at, id] : blocks) chunk->set(at.x, at.y, at.z, id);
+	// Plants all the way across between them (only the volume has them): far thinner than their voxels, so no ray meets one.
+	for (int y{ 4 }; y < 28; ++y)
+		for (int x{ 4 }; x < 28; ++x) chunk->set(x, y, 22, 5);
+	const auto mesh{ material_mesh(blocks) };
+	m_scene.camera().position = { 16.0, 16.0, 17.0 };
+	auto& indirect{ m_scene.indirect_light() };
+	std::array<ax::IndirectMaterial, 6> materials{};
+	materials[5] = { .colour = { 0.004f, 0.004f, 0.9f }, .kind = ax::IndirectKind::Tint, .cover = 0.0f };
+	materials[1] = { .colour = { 0.72f, 0.02f, 0.02f }, .kind = ax::IndirectKind::Solid };
+	materials[2] = { .colour = { 0.6f, 0.6f, 0.6f }, .kind = ax::IndirectKind::Solid };
+	materials[4] = { .colour = { 0.15f, 0.15f, 0.15f }, .kind = ax::IndirectKind::Solid, .emission = { 40.0f, 40.0f, 40.0f } };
+	indirect.set_materials(materials);
+	indirect.set_source([chunk](ax::voxel::ChunkCoord coord) -> std::shared_ptr<const ax::voxel::VoxelChunk>
+		{ return coord == ax::voxel::ChunkCoord{ 0, 0, 0 } ? chunk : nullptr; });
+	const auto drawn{ [&](int quality)
+	{
+		env.reflectionQuality = quality;
+		Image image{};
+		// (Frames enough for the volume's chunks to come in.)
+		for (int frame{}; frame < 16; ++frame)
+		{
+			m_voxels.draw(mesh, glm::dmat4{ 1.0 }, glm::vec3{ 0.0f }, glm::vec3{ 32.0f });
+			image = render(frame / 60.0);
+		}
+		return image;
+	} };
+	// The indirect light itself stays off: the reflections keep the voxels for themselves.
+	ASSERT_FALSE(indirect.enabled);
+	const auto screen{ drawn(0) };
+	EXPECT_LT(screen.at(40, 64)[0], screen.at(40, 64)[2] + 10) << "the screen cannot know of the red wall";
+	for (const int quality : { 1, 2, 3 })
+	{
+		const auto traced{ drawn(quality) };
+		save(traced, "traced_reflection_" + std::to_string(quality));
+		const auto red{ traced.at(40, 64) }, glowing{ traced.at(88, 64) };
+		EXPECT_GT(red[0], red[2] + 60) << "quality " << quality << ": " << red[0] << "," << red[1] << "," << red[2];
+		EXPECT_GT(glowing[1], red[1] + 80) << "quality " << quality << ": the glowing half should shine";
+	}
+	env.reflectionQuality = 0;
+}
+
 TEST_F(SceneRendererTest, GlassAndWaterShowWhatIsBehindThem)
 {
 	material_blocks();
@@ -595,6 +657,53 @@ TEST_F(SceneRendererTest, GpuCullingDrawsTheSameAsCpuCulling)
 	EXPECT_LE(largest, 2);
 	EXPECT_EQ(m_voxels.stats().drawn, cpuDrawn);
 	EXPECT_EQ(m_voxels.stats().culled, 4u);
+}
+
+TEST_F(SceneRendererTest, OcclusionCullingLeavesOutOnlyWhatIsHidden)
+{
+	if (!m_voxels.gpu_culling_available()) GTEST_SKIP() << "The device cannot cull on the GPU";
+	material_blocks();
+	auto& env{ m_scene.environment() };
+	env.temporalAntiAliasing = false;
+	std::vector<std::pair<glm::ivec3, ax::voxel::BlockId>> blocks{};
+	for (int y{}; y < 8; ++y)
+		for (int x{}; x < 8; ++x)
+			if (x != 6 || y != 4) blocks.push_back({ { x, y, 0 }, 1 });	// (a gap to look through)
+	const auto wall{ material_mesh(blocks) };
+	const auto block{ material_mesh(std::vector<std::pair<glm::ivec3, ax::voxel::BlockId>>{ { { 0, 0, 0 }, 2 } }) };
+	const auto drawn{ [&](bool culled, const glm::dvec3& eye)
+	{
+		m_voxels.set_occlusion_culling(culled);
+		m_scene.camera().position = eye;
+		Image image{};
+		// (The GPU's counts come back a few frames late.)
+		for (int frame{}; frame < 6; ++frame)
+		{
+			m_voxels.draw(wall, glm::translate(glm::dmat4{ 1.0 }, glm::dvec3{ -4.0, -4.0, -8.0 }), glm::vec3{ 0.0f }, glm::vec3{ 8.0f, 8.0f, 1.0f });
+			// A field of blocks behind it: most are hidden, some show past its edges, over it and through the gap.
+			for (int z{}; z < 4; ++z)
+				for (int y{ -4 }; y <= 4; ++y)
+					for (int x{ -4 }; x <= 4; ++x)
+						m_voxels.draw(block, glm::translate(glm::dmat4{ 1.0 }, glm::dvec3{ x * 2.5, y * 2.5, -12.0 - z * 4.0 }), glm::vec3{ 0.0f },
+							glm::vec3{ 1.0f });
+			image = render();
+			s_instance.ProcessEvents();
+			s_device.Tick();
+		}
+		return image;
+	} };
+	for (const auto& eye : { glm::dvec3{ 0.0 }, glm::dvec3{ 3.0, 2.0, 1.0 }, glm::dvec3{ -5.0, 4.5, -3.0 } })
+	{
+		const auto all{ drawn(false, eye) };
+		EXPECT_EQ(m_voxels.stats().quadsHidden, 0u);
+		const auto culled{ drawn(true, eye) };
+		// (How many depends on how much of the field is in view from there.)
+		EXPECT_GT(m_voxels.stats().quadsHidden, 6u * 15u) << "many of the blocks are behind the wall";
+		int largest{};
+		for (std::size_t index{}; index < all.rgba.size(); ++index) largest = std::max(largest, std::abs(all.rgba[index] - culled.rgba[index]));
+		EXPECT_LE(largest, 2) << "something in sight was left out";
+	}
+	m_voxels.set_occlusion_culling(true);
 }
 
 TEST_F(SceneRendererTest, InsetsKeepTheirOwnHistoryAndSurviveResizing)
@@ -943,6 +1052,141 @@ TEST_F(SceneRendererTest, VolumetricCloudsRenderInSkyAndCastShadows)
 	EXPECT_GE(aboveClouds.at(64, 64)[0], litBlock.at(64, 64)[0] - 4) << "surfaces above the cloud deck stay sunlit";
 }
 
+TEST_F(SceneRendererTest, DistantBlocksSmallerThanAPixelDoNotFlicker)
+{
+	material_blocks();
+	auto& env{ m_scene.environment() };
+	env.temporalAntiAliasing = true;
+	env.tonemap.autoExposure = false;
+	env.tonemap.bloom = false;
+	env.lightShafts = 0.0f;
+	env.reflections = false;
+	env.shadowDistance = 0.0f;
+	env.cloudCoverage = 0.0f;
+	env.sunDirection = glm::normalize(glm::vec3{ 0.3f, 0.7f, 0.5f });
+	env.sunColour = { 2.5f, 2.4f, 2.2f };
+	// Steps of scattered blocks of two kinds, each well under a pixel at this distance, with the sky between.
+	std::vector<std::pair<glm::ivec3, ax::voxel::BlockId>> blocks{};
+	for (int y{}; y < 32; ++y)
+		for (int x{}; x < 32; ++x)
+		{
+			const unsigned roll{ (static_cast<unsigned>(x) * 73856093u ^ static_cast<unsigned>(y) * 19349663u) >> 4 };
+			if (roll % 3 != 0) blocks.push_back({ { x, y, 0 }, static_cast<ax::voxel::BlockId>(roll % 2 + 1) });
+		}
+	const auto mesh{ material_mesh(blocks) };
+	m_scene.camera().position = { 0.0, 0.0, 0.0 };
+	const auto frame{ [&](int index)
+	{
+		for (int side{ -6 }; side < 6; ++side)
+			for (int up{ -4 }; up < 4; ++up)
+				m_voxels.draw(mesh, glm::translate(glm::dmat4{ 1.0 }, glm::dvec3{ side * 32.0, up * 32.0, -700.0 }), glm::vec3{ 0.0f },
+					glm::vec3{ 32.0f, 32.0f, 1.0f });
+		return render(index / 60.0);
+	} };
+	for (int index{}; index < 90; ++index) (void)frame(index);
+	auto last{ frame(90) };
+	int jumps{};
+	for (int index{ 91 }; index < 107; ++index)
+	{
+		const auto now{ frame(index) };
+		for (int y{}; y < 128; ++y)
+			for (int x{}; x < 128; ++x)
+				if (std::abs(now.at(x, y)[1] - last.at(x, y)[1]) > 12) ++jumps;
+		last = now;
+	}
+	EXPECT_LT(jumps, 40) << "still, distant pixels jump from frame to frame";
+	// Averaged, not tinted: over the whole picture each colour is as bright as without anti-aliasing.
+	const auto mean{ [](const Image& image, int channel)
+	{
+		double sum{};
+		for (int y{}; y < 128; ++y)
+			for (int x{}; x < 128; ++x) sum += image.at(x, y)[channel];
+		return sum / (128.0 * 128.0);
+	} };
+	env.temporalAntiAliasing = false;
+	const auto plain{ frame(107) };
+	for (int channel{}; channel < 3; ++channel) EXPECT_NEAR(mean(last, channel), mean(plain, channel), 4.0) << "channel " << channel;
+}
+
+TEST_F(SceneRendererTest, SomethingNearLeavesNoGhostOverTheDistance)
+{
+	material_blocks();
+	auto& env{ m_scene.environment() };
+	env.temporalAntiAliasing = true;
+	env.tonemap.autoExposure = false;
+	env.tonemap.bloom = false;
+	env.lightShafts = 0.0f;
+	env.reflections = false;
+	env.shadowDistance = 0.0f;
+	env.cloudCoverage = 0.0f;
+	env.sunDirection = glm::normalize(glm::vec3{ 0.3f, 0.7f, 0.5f });
+	env.sunColour = { 2.5f, 2.4f, 2.2f };
+	std::vector<std::pair<glm::ivec3, ax::voxel::BlockId>> blocks{};
+	for (int y{}; y < 32; ++y)
+		for (int x{}; x < 32; ++x) blocks.push_back({ { x, y, 0 }, ax::voxel::BlockId{ 1 } });
+	const auto wall{ material_mesh(blocks) };
+	const auto block{ material_mesh(std::vector<std::pair<glm::ivec3, ax::voxel::BlockId>>{ { { 0, 0, 0 }, ax::voxel::BlockId{ 2 } } }) };
+	m_scene.camera().position = { 0.0, 0.0, 0.0 };
+	int index{};
+	const auto frame{ [&](bool covered)
+	{
+		for (int side{ -6 }; side < 6; ++side)
+			for (int up{ -4 }; up < 4; ++up)
+				m_voxels.draw(wall, glm::translate(glm::dmat4{ 1.0 }, glm::dvec3{ side * 32.0, up * 32.0, -700.0 }), glm::vec3{ 0.0f },
+					glm::vec3{ 32.0f, 32.0f, 1.0f });
+		if (covered)
+			m_voxels.draw(block, glm::translate(glm::dmat4{ 1.0 }, glm::dvec3{ -0.5, -0.5, -4.0 }), glm::vec3{ 0.0f }, glm::vec3{ 1.0f });
+		return render(index++ / 60.0);
+	} };
+	Image before{};
+	for (int i{}; i < 60; ++i) before = frame(false);
+	Image over{};
+	for (int i{}; i < 30; ++i) over = frame(true);
+	const auto difference{ [](const Image& a, const Image& b)
+	{
+		int most{};
+		for (int y{ 58 }; y < 70; ++y)
+			for (int x{ 58 }; x < 70; ++x)
+				for (int channel{}; channel < 3; ++channel) most = std::max(most, std::abs(a.at(x, y)[channel] - b.at(x, y)[channel]));
+		return most;
+	} };
+	ASSERT_GT(difference(over, before), 25) << "the block should stand out from the wall behind it";
+	Image after{};
+	for (int i{}; i < 3; ++i) after = frame(false);
+	EXPECT_LT(difference(after, before), 8) << "the block is still seen after it has gone";
+}
+
+TEST_F(SceneRendererTest, BrokenCloudShadesSomePlacesAndNotOthers)
+{
+	auto& env{ m_scene.environment() };
+	env.temporalAntiAliasing = false;
+	env.tonemap.autoExposure = false;
+	env.tonemap.bloom = false;
+	env.lightShafts = 0.0f;
+	env.shadowDistance = 0.0f;
+	env.sunDirection = glm::normalize(glm::vec3{ 0.3f, 1.0f, 0.2f });
+	env.sunColour = { 2.5f, 2.5f, 2.5f };
+	env.cloudCoverage = 0.55f;
+	env.cloudDensity = 1.0f;
+	env.cloudBase = 300.0f;
+	env.cloudThickness = 800.0f;
+	env.cloudShadowStrength = 1.0f;
+	const auto mesh{ red_block() };
+	m_scene.camera().pitch = -1.45f;
+	// The top of a block, looked down on from close by, at places far apart.
+	int darkest{ 255 }, brightest{ 0 };
+	for (int place{}; place < 24; ++place)
+	{
+		const double x{ place * 230.0 };
+		m_scene.camera().position = { x + 0.5, 4.0, 0.5 };
+		m_voxels.draw(mesh, glm::translate(glm::dmat4{ 1.0 }, glm::dvec3{ x, 0.0, 0.0 }), glm::vec3{ 0.0f }, glm::vec3{ 1.0f });
+		const int red{ render(0.0).at(64, 64)[0] };
+		darkest = std::min(darkest, red);
+		brightest = std::max(brightest, red);
+	}
+	EXPECT_GT(brightest, darkest + 50) << "cloud shadows should stand out (darkest " << darkest << ", brightest " << brightest << ")";
+}
+
 TEST_F(SceneRendererTest, CloudWeatherMapVariesTheSkyFromPlaceToPlace)
 {
 	auto& env{ m_scene.environment() };
@@ -1201,6 +1445,115 @@ TEST_F(SceneRendererTest, WaterReflectsClouds)
 				cloudySum += cloudyWater.at(x, y)[c];
 			}
 	EXPECT_GT(cloudySum, clearSum + 5000) << "water should reflect sunlit clouds overhead (clear=" << clearSum << ", cloudy=" << cloudySum << ")";
+}
+
+TEST_F(SceneRendererTest, CloudsCoverWaterAndReflectionsBelowThem)
+{
+	material_blocks();
+	auto& env{ m_scene.environment() };
+	env.temporalAntiAliasing = false;
+	env.tonemap.autoExposure = false;
+	env.tonemap.bloom = false;
+	env.lightShafts = 0.0f;
+	env.shadowDistance = 0.0f;
+	env.sunDirection = glm::normalize(glm::vec3{ 0.2f, 0.85f, 0.4f });
+	env.sunColour = { 1.4f, 1.35f, 1.25f };
+	env.cloudShadowStrength = 0.0f;
+	env.cloudBase = 40.0f;
+	env.cloudThickness = 100.0f;
+	env.cloudDensity = 2.0f;
+
+	// A red floor far below the deck, bare or under water, and a mirror with red pillars standing on it.
+	std::vector<std::pair<glm::ivec3, ax::voxel::BlockId>> bare{}, wet{}, mirror{};
+	for (int z{}; z < 32; ++z)
+		for (int x{}; x < 32; ++x)
+		{
+			bare.push_back({ { x, 0, z }, 1 });
+			wet.push_back({ { x, 0, z }, 1 });
+			wet.push_back({ { x, 1, z }, 5 });
+			mirror.push_back({ { x, 0, z }, 2 });
+			if (z % 8 == 0)
+				for (int y{ 1 }; y < 5; ++y) mirror.push_back({ { x, y, z }, 1 });
+		}
+	const auto bareMesh{ material_mesh(bare) }, wetMesh{ material_mesh(wet) }, mirrorMesh{ material_mesh(mirror) };
+	const auto at{ glm::translate(glm::dmat4{ 1.0 }, glm::dvec3{ -160.0, -20.0, -300.0 }) * glm::scale(glm::dmat4{ 1.0 }, glm::dvec3{ 10.0 }) };
+	m_scene.camera().position = { 0.0, 170.0, 0.0 };
+	m_scene.camera().pitch = -0.85f;
+
+	const auto draw{ [&](ax::VoxelMeshId mesh, float coverage)
+	{
+		env.cloudCoverage = coverage;
+		Image image{};
+		// (Frames enough for the accumulated clouds to settle.)
+		for (int frame{}; frame < 40; ++frame)
+		{
+			m_voxels.draw(mesh, at, glm::vec3{ 0.0f }, glm::vec3{ 32.0f });
+			image = render(0.0);
+		}
+		return image;
+	} };
+	const auto difference{ [](const Image& a, const Image& b)
+	{
+		long long sum{};
+		for (int y{ 32 }; y < 96; ++y)
+			for (int x{ 32 }; x < 96; ++x)
+				for (int c{}; c < 3; ++c) sum += std::abs(a.at(x, y)[c] - b.at(x, y)[c]);
+		return static_cast<double>(sum) / (64.0 * 64.0 * 3.0);
+	} };
+
+	// Without clouds the water shows; from above a solid deck it must not.
+	EXPECT_GT(difference(draw(bareMesh, 0.0f), draw(wetMesh, 0.0f)), 10.0);
+	const auto coveredWater{ draw(wetMesh, 1.0f) };
+	save(coveredWater, "clouds_over_water");
+	EXPECT_LT(difference(draw(bareMesh, 1.0f), coveredWater), 2.0) << "water below the clouds shows through them";
+
+	// The same for what the mirror reflects (under a dark sky, so reflected cloud would stand out against it).
+	env.skyZenith = env.skyHorizon = glm::vec3{ 0.002f };
+	env.reflections = false;
+	const auto plainClear{ draw(mirrorMesh, 0.0f) }, plainCovered{ draw(mirrorMesh, 1.0f) };
+	env.reflections = true;
+	EXPECT_GT(difference(plainClear, draw(mirrorMesh, 0.0f)), 4.0);
+	EXPECT_LT(difference(plainCovered, draw(mirrorMesh, 1.0f)), 1.0) << "reflections below the clouds show through them";
+}
+
+TEST_F(SceneRendererTest, CloudsCoverGroundWithGapsBelowThem)
+{
+	material_blocks();
+	auto& env{ m_scene.environment() };
+	env.temporalAntiAliasing = false;
+	env.tonemap.autoExposure = false;
+	env.tonemap.bloom = false;
+	env.lightShafts = 0.0f;
+	env.shadowDistance = 0.0f;
+	env.sunDirection = glm::normalize(glm::vec3{ 0.2f, 0.85f, 0.4f });
+	env.sunColour = { 1.4f, 1.35f, 1.25f };
+	env.cloudShadowStrength = 0.0f;
+	env.cloudCoverage = 1.0f;
+	env.cloudBase = 40.0f;
+	env.cloudThickness = 100.0f;
+	env.cloudDensity = 2.0f;
+
+	// Red blocks with a gap to the sky beside each, a few pixels across, far below a solid deck.
+	std::vector<std::pair<glm::ivec3, ax::voxel::BlockId>> blocks{};
+	for (int z{}; z < 32; ++z)
+		for (int x{}; x < 32; ++x)
+			if ((x + z) % 2 == 0) blocks.push_back({ { x, 0, z }, 1 });
+	const auto mesh{ material_mesh(blocks) };
+	const auto at{ glm::translate(glm::dmat4{ 1.0 }, glm::dvec3{ -80.0, -20.0, -230.0 }) * glm::scale(glm::dmat4{ 1.0 }, glm::dvec3{ 5.0 }) };
+	m_scene.camera().position = { 0.0, 170.0, 0.0 };
+	m_scene.camera().pitch = -0.85f;
+	Image covered{};
+	for (int frame{}; frame < 40; ++frame)
+	{
+		m_voxels.draw(mesh, at, glm::vec3{ 0.0f }, glm::vec3{ 32.0f });
+		covered = render(0.0);
+	}
+	save(covered, "clouds_over_gaps");
+	int red{};
+	for (int y{ 32 }; y < 96; ++y)
+		for (int x{ 32 }; x < 96; ++x)
+			if (covered.at(x, y)[0] > covered.at(x, y)[1] + 25) ++red;
+	EXPECT_EQ(red, 0) << "ground beside gaps shows through the clouds";
 }
 
 TEST_F(SceneRendererTest, ScreenEffectDrawsTheFrameThroughItsShader)

@@ -8,7 +8,6 @@
 struct VolumeOut
 {
 	@builtin(position) position: vec4f,
-	@location(0) ndc: vec2f,
 };
 
 @vertex
@@ -18,7 +17,6 @@ fn vs_volume(@builtin(vertex_index) index: u32) -> VolumeOut
 	let ndc = uv * 2.0 - 1.0;
 	var out: VolumeOut;
 	out.position = vec4f(ndc, 0.0, 1.0);
-	out.ndc = ndc;
 	return out;
 }
 
@@ -39,11 +37,14 @@ fn fs_volume(in: VolumeOut) -> @location(0) vec4f
 	let airLight = frame.starParams.w * frame.starParams.w;
 	if (frame.fog.w <= 0.0 || frame.fog.x <= 0.0 || airLight <= 0.001) { return vec4f(0.0); }
 	let depthDims = textureDimensions(sceneDepth);
-	let uv = vec2f(in.ndc.x * 0.5 + 0.5, 0.5 - in.ndc.y * 0.5);
+	// (Drawn into a corner of the image where only some of the grid's pixels are worked out each frame: shaft_stride.)
+	let pixel = vec2f(vec2i(in.position.xy) * shaft_stride() + shaft_turn()) + 0.5;
+	let uv = pixel / frame.cloudGrid.xy;
+	let ndc = vec2f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
 	// Drawn smaller than the scene: the depth of the scene pixel at this pixel's top left.
 	let depth = textureLoad(sceneDepth, min(vec2i(uv * vec2f(depthDims)), vec2i(depthDims) - 1), 0);
 	// Reverse depth: 0 is the sky. Far points use the shadow map's reach.
-	let farPoint = frame.inverseViewProjection * vec4f(in.ndc, max(depth, 1e-7), 1.0);
+	let farPoint = frame.inverseViewProjection * vec4f(ndc, max(depth, 1e-7), 1.0);
 	let end = farPoint.xyz / farPoint.w;
 	let endDist = length(end);
 	let direction = end / max(endDist, 1e-6);
@@ -56,13 +57,16 @@ fn fs_volume(in: VolumeOut) -> @location(0) vec4f
 	let skyAtten = select(1.0, 0.55, depth <= 1e-6);
 	let cloudsActive = frame.cloudParams.x > 0.01 && frame.cloudStyle.x > 0.01;
 
+	// With anti-aliasing the samples fall elsewhere every frame and are averaged over many: half as many will do.
+	let averaged = frame.time.z > 0.5;
+
 	var shafts = vec3f(0.0);
 
 	// 1. 3D shadow-map volumetric march: true 3D light/shadow shafts through nearby trees, foliage, buildings and clouds.
 	let strength = frame.shadowSplits.w;
 	if (strength > 0.0 && span > 0.5)
 	{
-		const steps = 28;
+		let steps = select(28, 14, averaged);
 		let blend = frame.shadowTexels.w;
 		var lit = 0.0;
 		for (var i = 0; i < steps; i++)
@@ -88,28 +92,28 @@ fn fs_volume(in: VolumeOut) -> @location(0) vec4f
 	}
 
 	// 2. Long-range 3D cloud crepuscular rays: diagonal sunlight shafts streaming down from gaps in the cloud deck
-	//    to the terrain and water, sampling cloudShadowMap directly for full shadow-vs-gap contrast.
+	//    to the terrain and water, from the clouds' sun map (cloud_sunlight).
 	if (cloudsActive && frame.sunDirection.y > 0.02)
 	{
-		let baseY = frame.cloudParams.z;
+		// (Up to the clouds' undersides here: fair-weather clouds sit some way up the deck.)
+		let baseY = frame.cloudParams.z + frame.cloudParams.w * cloud_lift(frame.cloudStyle.y);
 		let sunDir = frame.sunDirection.xyz;
-		let mapSpan = cloud_shadow_cell * cloud_shadow_texels;
-		let mapOrigin = cloud_shadow_origin();
-		var cloudMax = 1600.0;
+		const shaftReach = 2600.0;
+		var cloudMax = shaftReach;
 		if (depth <= 1e-6)
 		{
 			if (direction.y > 0.01 && baseY > 0.0)
 			{
-				cloudMax = min(baseY / direction.y, 1600.0);
+				cloudMax = min(baseY / direction.y, shaftReach);
 			}
 		}
 		else
 		{
-			cloudMax = min(endDist, 1600.0);
+			cloudMax = min(endDist, shaftReach);
 		}
 		if (cloudMax > 24.0)
 		{
-			const cloudSteps = 20;
+			let cloudSteps = select(28, 14, averaged);
 			let stepLen = cloudMax / f32(cloudSteps);
 			var cloudLit = 0.0;
 			var weightSum = 0.0;
@@ -117,16 +121,11 @@ fn fs_volume(in: VolumeOut) -> @location(0) vec4f
 			{
 				let dist = (f32(i) + noise) * stepLen;
 				let p = direction * dist;
-				if (p.y >= baseY + frame.cloudParams.w * 0.35) { break; }
-				let tCloud = max(baseY - p.y, 0.0) / max(sunDir.y, 0.10);
-				let hitXZ = p.xz + sunDir.xz * tCloud + frame.cloudStyle.zw;
-				let cloudUv = (hitXZ - mapOrigin) / mapSpan + 0.5;
-				let d = textureSampleLevel(cloudShadowMap, cloudShadowSampler, cloudUv, 0.0).r;
-				// Crisp shadow-vs-gap contrast: thick clouds block the shaft completely, breaks let full sun through.
-				let cloudVis = exp(-d * 4.2);
+				if (p.y >= baseY + 20.0) { break; }
+				let cloudVis = smoothstep(0.25, 0.75, cloud_sunlight(p));
 				// Gentle atmospheric density falloff so shafts remain visible all the way up to the cloud base.
 				let airDensity = exp(-0.0028 * max(p.y - frame.fog.z, 0.0));
-				let distFade = 1.0 - smoothstep(1000.0, 1600.0, dist);
+				let distFade = 1.0 - smoothstep(shaftReach * 0.6, shaftReach, dist);
 				let w = airDensity * distFade;
 				cloudLit += cloudVis * w;
 				weightSum += w;
@@ -134,12 +133,17 @@ fn fs_volume(in: VolumeOut) -> @location(0) vec4f
 			if (weightSum > 0.0)
 			{
 				let avgLit = cloudLit / weightSum;
-				let spanScale = smoothstep(24.0, 420.0, cloudMax);
-				let cloudPhase = min(mix(0.18, phase(cosSun, 0.65), 0.78), 0.85);
+				// (It takes a long way through the air to see them: hardly any over the ground close by.)
+				let spanScale = 1.0 - exp(-max(cloudMax - 80.0, 0.0) / 1100.0);
+				// Strongest towards the sun, but still there to the side of it.
+				let cloudPhase = 0.22 + 0.8 * min(phase(cosSun, 0.50), 0.38);
+				// A shaft stands out against shade: air that is sunlit all the way is only haze.
+				let beam = pow(avgLit, 1.3) * mix(0.10, 1.0, smoothstep(0.0, 0.60, 1.0 - avgLit));
 				let lowSun = 1.0 + 0.85 * smoothstep(0.45, 0.04, sunDir.y);
 				let overcastMod = smoothstep(0.08, 0.35, frame.cloudParams.x) * (1.0 - 0.5 * smoothstep(0.85, 1.0, frame.cloudParams.x));
-				let cloudStrength = frame.fog.w * frame.cloudStyle.x * spanScale * cloudPhase * lowSun * overcastMod * 0.28;
-				shafts += frame.sunColour.rgb * (avgLit * cloudStrength);
+				let cloudStrength = frame.fog.w * frame.cloudStyle.x * spanScale * cloudPhase * lowSun * overcastMod * 0.50;
+				// (Less over the ground, whose colours it would wash out, than against the sky and clouds.)
+				shafts += frame.sunColour.rgb * (beam * cloudStrength * select(0.55, 1.0, depth <= 1e-6));
 			}
 		}
 	}
@@ -160,7 +164,7 @@ fn fs_volume(in: VolumeOut) -> @location(0) vec4f
 				var deltaUv = sunUv - uv;
 				let deltaLen = length(deltaUv);
 				if (deltaLen > 0.90) { deltaUv *= 0.90 / deltaLen; }
-				const ssSteps = 32;
+				let ssSteps = select(32, 16, averaged);
 				let stepUv = deltaUv / f32(ssSteps);
 				var sampleUv = uv + stepUv * noise;
 				var accum = 0.0;

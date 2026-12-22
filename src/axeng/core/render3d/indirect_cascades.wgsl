@@ -140,6 +140,12 @@ fn rc_voxel(cell: vec3i) -> vec4f
 	return textureLoad(indirectVoxelTex, indirect_wrap(params.origin.xyz + cell), 0);
 }
 
+// Whether nothing is in the brick of 4x4x4 voxels round a voxel (IndirectLight keeps that in the texture's level 2).
+fn rc_brick_empty(cell: vec3i) -> bool
+{
+	return textureLoad(indirectVoxelTex, indirect_wrap(params.origin.xyz + cell) >> vec3u(2u), 2).a <= 0.0;
+}
+
 fn rc_outside(cell: vec3i) -> bool
 {
 	return any(cell < vec3i(0)) || any(cell >= indirect_size);
@@ -213,23 +219,52 @@ fn rc_trace(origin: vec3f, dir: vec3f, t0: f32, t1: f32) -> Segment
 	let inv = select(vec3f(1e9), 1.0 / abs(dir), abs(dir) > vec3f(1e-6));
 	var tMax = select(start - vec3f(cell), vec3f(cell + vec3i(1)) - start, dir > vec3f(0.0)) * inv;
 	let length = t1 - t0;
+	// Long rays cross empty bricks of voxels in one stride (short ones would only look for them in vain).
+	let leaps = length > 6.0;
+	var brick = cell >> vec3u(2u);
+	var clear = leaps && rc_brick_empty(cell);
 	for (var i = 0; i < 160; i++)
 	{
 		var a = 0u;
-		if (tMax.y < tMax[a]) { a = 1u; }
-		if (tMax.z < tMax[a]) { a = 2u; }
-		if (tMax[a] >= length) { break; }
-		let front = cell;
-		cell[a] += step[a];
-		tMax[a] += inv[a];
+		if (clear)
+		{
+			let least = brick * 4;
+			let leave = select(start - vec3f(least), vec3f(least + vec3i(4)) - start, dir > vec3f(0.0)) * inv;
+			if (leave.y < leave[a]) { a = 1u; }
+			if (leave.z < leave[a]) { a = 2u; }
+			if (leave[a] >= length) { break; }
+			cell = clamp(vec3i(floor(start + dir * leave[a])), least, least + vec3i(3));
+			cell[a] = select(least[a] - 1, least[a] + 4, dir[a] > 0.0);
+			tMax = select(start - vec3f(cell), vec3f(cell + vec3i(1)) - start, dir > vec3f(0.0)) * inv;
+		}
+		else
+		{
+			if (tMax.y < tMax[a]) { a = 1u; }
+			if (tMax.z < tMax[a]) { a = 2u; }
+			if (tMax[a] >= length) { break; }
+			cell[a] += step[a];
+			tMax[a] += inv[a];
+		}
 		if (rc_outside(cell))
 		{
 			out.light = glow + rc_sky(dir) * through;
 			return out;
 		}
+		if (leaps)
+		{
+			let within = cell >> vec3u(2u);
+			if (any(within != brick))
+			{
+				brick = within;
+				clear = rc_brick_empty(cell);
+				if (clear) { continue; }
+			}
+		}
 		let v = rc_voxel(cell);
 		if (v.a > 0.75)
 		{
+			var front = cell;
+			front[a] -= step[a];
 			var n = vec3f(0.0);
 			n[a] = -f32(step[a]);
 			out.light = glow + rc_surface(cell, front, n, v.rgb) * through;
@@ -512,14 +547,38 @@ fn cs_sun(@builtin(global_invocation_id) gid: vec3u)
 		let step = vec3i(select(vec3i(-1), vec3i(1), sun > vec3f(0.0)));
 		let inv = select(vec3f(1e9), 1.0 / abs(sun), abs(sun) > vec3f(1e-6));
 		var tMax = 0.5 * inv;
+		let start = vec3f(local) + 0.5;
+		var brick = cell >> vec3u(2u);
+		var clear = rc_brick_empty(cell);
 		for (var i = 0; i < 160; i++)
 		{
 			var a = 0u;
-			if (tMax.y < tMax[a]) { a = 1u; }
-			if (tMax.z < tMax[a]) { a = 2u; }
-			cell[a] += step[a];
-			tMax[a] += inv[a];
+			if (clear)
+			{
+				// Across an empty brick in one stride.
+				let least = brick * 4;
+				let leave = select(start - vec3f(least), vec3f(least + vec3i(4)) - start, sun > vec3f(0.0)) * inv;
+				if (leave.y < leave[a]) { a = 1u; }
+				if (leave.z < leave[a]) { a = 2u; }
+				cell = clamp(vec3i(floor(start + sun * leave[a])), least, least + vec3i(3));
+				cell[a] = select(least[a] - 1, least[a] + 4, sun[a] > 0.0);
+				tMax = select(start - vec3f(cell), vec3f(cell + vec3i(1)) - start, sun > vec3f(0.0)) * inv;
+			}
+			else
+			{
+				if (tMax.y < tMax[a]) { a = 1u; }
+				if (tMax.z < tMax[a]) { a = 2u; }
+				cell[a] += step[a];
+				tMax[a] += inv[a];
+			}
 			if (rc_outside(cell)) { break; }
+			let within = cell >> vec3u(2u);
+			if (any(within != brick))
+			{
+				brick = within;
+				clear = rc_brick_empty(cell);
+				if (clear) { continue; }
+			}
 			let v = rc_voxel(cell);
 			if (v.a > 0.75)
 			{

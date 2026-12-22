@@ -26,7 +26,8 @@ struct Material
 
 struct VoxelOut
 {
-	@builtin(position) position: vec4f,
+	// (Invariant: vs_voxel_depth_batched has to come to the very same depths.)
+	@builtin(position) @invariant position: vec4f,
 	@location(0) relative: vec3f,
 	@location(1) @interpolate(flat) normal: vec3f,
 	@location(2) uv: vec2f,
@@ -125,6 +126,36 @@ fn vs_voxel_batched(@builtin(vertex_index) vertex: u32) -> VoxelOut
 	out = expand(at.y, at.x);
 	out.position = vec4f(out.current.xy - frame.jitter.xy * out.current.w, out.current.zw);
 	return out;
+}
+
+// The positions of vs_voxel_batched alone, for the depth pre-pass of solid faces out of relief's reach: worked out in the
+// same steps, as the shading pass then draws where the depth is equal. (Solid faces do not sway or cross.)
+@vertex
+fn vs_voxel_depth_batched(@builtin(vertex_index) vertex: u32) -> @builtin(position) @invariant vec4f
+{
+	let at = batched(vertex);
+	if (at.x == no_section) { return vec4f(0.0, 0.0, 2.0, 1.0); }
+	let quad = quads[sections[at.x].quadOffset + at.y / 6u];
+	let lo = quad.x;
+	let hi = quad.y;
+	let size = quad_size(lo);
+	let face = (lo >> 28u) & 7u;
+	let ambient = hi & 255u;
+	let axis = face / 2u;
+	let positive = (face & 1u) == 0u;
+	let flip = (ambient & 3u) + ((ambient >> 4u) & 3u) < ((ambient >> 2u) & 3u) + ((ambient >> 6u) & 3u);
+	var slot = at.y % 6u;
+	if (!positive) { slot = array<u32, 6>(0u, 2u, 1u, 3u, 5u, 4u)[slot]; }
+	let cornerIndex = select(splitA[slot], splitB[slot], flip);
+	let corner = corners[cornerIndex];
+	var local = vec3f(f32(lo & 63u), f32((lo >> 6u) & 63u), f32((lo >> 12u) & 63u));
+	local[axis] += select(0.0, 1.0, positive);
+	local[(axis + 1u) % 3u] += corner.x * size.x;
+	local[(axis + 2u) % 3u] += corner.y * size.y;
+	local.y -= corner_inset(lo, hi, cornerIndex);
+	let relative = sections[at.x].model * vec4f(local, 1.0);
+	let current = frame.unjitteredViewProjection * relative;
+	return vec4f(current.xy - frame.jitter.xy * current.w, current.zw);
 }
 
 struct ShadowCutoutOut
@@ -1617,7 +1648,7 @@ fn relief_distant(in: VoxelOut, material: Material, dist: f32, uvGrad: vec4f) ->
 // Depth-only relief pre-pass (used with ColorWriteMask::None): discards pixels carved away by open beveled edges so
 // the following fs_voxel_opaque pass can run with Equal-Z, no discard, and full hardware early-Z rejection.
 @fragment
-fn fs_voxel_relief_depth(in: VoxelOut) -> SceneSurface
+fn fs_voxel_relief_depth(in: VoxelOut)
 {
 	let dist = length(in.relative);
 	let material = materials[in.layer];
@@ -1626,8 +1657,6 @@ fn fs_voxel_relief_depth(in: VoxelOut) -> SceneSurface
 	{
 		if (!relief_hit(in, material)) { discard; }
 	}
-	var out: SceneSurface;
-	return out;
 }
 
 // Unit-scale solid opaque faces: no discard, enabling full hardware early-Z rejection on front-to-back terrain draws
@@ -1777,7 +1806,8 @@ fn rect_depth(r: vec4f, p: vec2f) -> f32
 }
 
 // Scaled (coarse LoD) solid opaque faces: single coarse mip fetch, hardware early-Z (except for meshes dithering across
-// a crossfade band, see VoxelRenderer::DrawFade).
+// a crossfade band, see VoxelRenderer::DrawFade). No pre-pass of their own: they hide little of each other, and drawing
+// them twice costs more than it saves.
 @fragment
 fn fs_voxel_scaled(in: VoxelOut) -> SceneSurface
 {
@@ -1797,7 +1827,26 @@ fn fs_voxel_scaled(in: VoxelOut) -> SceneSurface
 	return shade_voxel_scaled(in, s, lodFactor);
 }
 
-// Cut-out faces (leaves, cross plants): drops clear texels after solid terrain has populated the depth buffer.
+// Depth-only pre-pass of cut-out faces: only drops their clear texels, by the same sample fs_voxel_cutout shades with.
+@fragment
+fn fs_voxel_cutout_depth(in: VoxelOut)
+{
+	if (textureSampleGrad(blockTextures, blockSampler, in.uv, in.layer, dpdx(in.uv), dpdy(in.uv)).a < 0.5) { discard; }
+}
+
+// Cut-out faces after their pre-pass: whatever is left at its depth is solid.
+@fragment
+fn fs_voxel_cutout_equal(in: VoxelOut) -> SceneSurface
+{
+	let dist = length(in.relative);
+	let viewDir = in.relative / max(dist, 1e-6);
+	let plane = surface_plane(in, in.normal);
+	let s = surface_opaque(in, in.normal, dist, vec4f(dpdx(in.uv), dpdy(in.uv)), vec4f(dpdx(plane), dpdy(plane)));
+	return shade_voxel_opaque(in, in.normal, s, dist, viewDir);
+}
+
+// Cut-out faces (leaves, cross plants) without a pre-pass: drops clear texels after solid terrain has populated the
+// depth buffer.
 @fragment
 fn fs_voxel_cutout(in: VoxelOut) -> SceneSurface
 {
@@ -1860,8 +1909,11 @@ fn fs_voxel_translucent(in: VoxelOut) -> @location(0) vec4f
 	// Where the surface and the scene behind it are on screen.
 	let uv = in.position.xy * frame.screen.zw;
 	let surfaceW = 1.0 / max(in.position.w, 1e-7);
-	let straight = scene_colour(uv);
 	let behindW = scene_distance(uv);
+	// The clouds in front of the surface are taken off the scene behind it here, and put over the result at the end.
+	let cloudShare = cloud_share_before(in.relative, behindW / surfaceW);
+	let cloudsInFront = clouds_before(uv, cloudShare);
+	let straight = scene_colour_behind(uv, cloudShare);
 	// The depth of the body behind the surface, along the view (bounded where it looks out at the sky).
 	var depth = min(distance * max(behindW / surfaceW - 1.0, 0.0), 64.0);
 	if (behind) { depth = min(distance, 64.0); }
@@ -1889,7 +1941,7 @@ fn fs_voxel_translucent(in: VoxelOut) -> @location(0) vec4f
 	var refracted = straight;
 	if (material.clear.y > 0.0 && any(refractedUv != uv))
 	{
-		refracted = scene_colour(refractedUv);
+		refracted = scene_colour_behind(refractedUv, cloudShare);
 	}
 	var bodyDepth = min(distance * max(refractedW / surfaceW - 1.0, 0.0), 64.0);
 	if (behind) { bodyDepth = depth; }
@@ -1965,9 +2017,7 @@ fn fs_voxel_translucent(in: VoxelOut) -> @location(0) vec4f
 	if (frame.lighting.z > 0.5 && !behind)
 	{
 		// Water mirrors far islands too; other translucent surfaces (glass) only what is near.
-		var hit: vec4f;
-		if (volume) { hit = trace_reflection_far(in.relative + geometric * 0.05, r); }
-		else { hit = trace_reflection(in.relative + geometric * 0.05, r); }
+		let hit = reflect_scene(in.relative + geometric * 0.05, geometric, r, volume, cloudShare, fresnel);
 		reflection = mix(reflection, max(hit.rgb, vec3f(0.0)), hit.a);
 	}
 	let foamMatte = 1.0 - clamp(foamAmount + s.splash * 0.55, 0.0, 1.0) * 0.85;
@@ -1991,5 +2041,6 @@ fn fs_voxel_translucent(in: VoxelOut) -> @location(0) vec4f
 	// out, so a target holding exactly the copied scene ends up as `colour`.
 	let through = (1.0 - edge) + edge * (1.0 - reflectAmount) * (1.0 - cover) * clamp(luminance(transmittance), 0.0, 1.0)
 		* fogT;
-	return vec4f(colour - straight * through, through);
+	// (The target already holds the clouds in front, of which `through` is kept: the rest of them goes back on.)
+	return vec4f((colour - straight * through) * (1.0 - cloudsInFront.a) + cloudsInFront.rgb * (1.0 - through), through);
 }

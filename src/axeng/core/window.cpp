@@ -3577,7 +3577,9 @@ bool ax::Window::run_wgpu_render_pass(double delta, std::future<wgpu::SurfaceTex
 			{
 				ZoneScopedN("Window::device-tick");
 #ifndef __EMSCRIPTEN__
-				m_device.Tick();
+				// (This ticks the device as well. Its tick alone runs read-backs' callbacks only when it is the first to notice
+				// that work has finished; other calls in a frame often are before it, which left them waiting for seconds.)
+				m_instance.ProcessEvents();
 #endif
 			}
 		}

@@ -45,6 +45,9 @@ namespace ax
 		// Light the block gives off (with cascades only): a solid block's faces' radiance, or what a see-through block adds
 		// to a ray crossing it (glowing plants).
 		glm::vec3 emission{ 0.0f };
+		// For a tinted voxel, how solid it looks in a traced reflection (near 0 clear glass, which still tints .. 1 as good
+		// as solid, as leaves). Exactly 0 leaves it out of them: something thin (a plant), which would look a voxel wide.
+		float cover{ 0.5f };
 	};
 
 	class IndirectLight
@@ -64,6 +67,8 @@ namespace ax
 
 		// Off, surfaces get the plain ambient light and nothing is traced.
 		bool enabled{ false };
+		// Keep the volume's voxels up to date even while the light is off (for traced reflections).
+		bool keepVoxels{ false };
 		// Radiance cascades (on) or a few random rays from an eighth of the voxels a frame (off).
 		bool cascades{ true };
 		// Rays traced from each updated voxel, each frame (without cascades).
@@ -86,6 +91,8 @@ namespace ax
 		// The volume's least corner in world voxels.
 		glm::ivec3 origin() const noexcept { return m_origin; }
 		bool active() const noexcept { return enabled && m_device != nullptr && m_source != nullptr; }
+		// Whether the volume holds the voxels round the camera.
+		bool voxels_kept() const noexcept { return (enabled || keepVoxels) && m_device != nullptr && m_source != nullptr; }
 		const wgpu::Buffer& state() const noexcept { return m_state; }
 		const wgpu::TextureView& voxels_view() const noexcept { return m_voxelsView; }
 		std::uint64_t state_bytes() const noexcept { return std::uint64_t{ voxel_count } * 16; }
