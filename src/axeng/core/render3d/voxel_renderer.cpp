@@ -521,6 +521,8 @@ namespace ax
 
 	bool VoxelRenderer::grow_pool(std::uint64_t minimumQuads)
 	{
+		// (Not initialised: there is nowhere to upload to.)
+		if (m_device == nullptr) return false;
 		auto capacity{ std::max(m_poolCapacity * 2, s_initial_pool_quads) };
 		while (capacity < minimumQuads) capacity *= 2;
 		wgpu::Limits limits{};
