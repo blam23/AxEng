@@ -126,6 +126,12 @@ namespace ax
 		float cloudDensity{ 1.0f };
 		float cloudBase{ 240.0f };
 		float cloudThickness{ 90.0f };
+		// How many blocks above cloudBase the flat bases of light, fair-weather clouds sit (heavy, dark ones sink to
+		// cloudBase itself), for a deck that spans every kind of cloud.
+		float cloudFairLift{ 0.0f };
+		// The way the weather drifts (world x and z; need not be unit length): storms carry their shelf cloud on that side
+		// and their anvil blows out over it.
+		glm::vec2 cloudHeading{ 1.0f, 0.0f };
 		// Shadow cast by clouds onto surfaces and light shafts (0 none .. 1 full).
 		float cloudShadowStrength{ 0.75f };
 		// How dark and heavy the cloud undersides are (0 bright cumulus .. 1 dark storm clouds).
@@ -372,6 +378,8 @@ namespace ax
 	{
 	public:
 		static constexpr wgpu::TextureFormat hdr_format{ wgpu::TextureFormat::RG11B10Ufloat };
+		// Anti-aliasing's history: blended a little at a time into itself, hdr_format's few bits would drift in hue.
+		static constexpr wgpu::TextureFormat history_format{ wgpu::TextureFormat::RGBA16Float };
 		static constexpr wgpu::TextureFormat cloud_format{ wgpu::TextureFormat::RGBA16Float };
 		static constexpr wgpu::TextureFormat surface_format{ wgpu::TextureFormat::RGBA8Unorm };
 		static constexpr wgpu::TextureFormat motion_format{ wgpu::TextureFormat::RGBA16Float };
@@ -539,6 +547,11 @@ namespace ax
 			// The clouds' density over a grid round the camera, for the shadows they cast (see scene_cloud_shadow.wgsl).
 			gpu::TrackedTexture cloudShadow{};
 			wgpu::TextureView cloudShadowView{};
+			// How much sunlight gets through the clouds (fs_cloud_sun in scene_clouds.wgsl), and the frame group to draw it
+			// with (without itself).
+			gpu::TrackedTexture cloudSun{};
+			wgpu::TextureView cloudSunView{};
+			wgpu::BindGroup cloudSunFrameGroup{};
 			gpu::TrackedTexture hdr{}, depth{}, surface{}, motion{}, sceneColour{};
 			wgpu::TextureView hdrView{}, depthView{}, surfaceView{}, motionView{}, sceneColourView{};
 			// The clouds and light shafts are drawn at half size, then upsampled over the scene.
@@ -561,7 +574,7 @@ namespace ax
 			std::array<wgpu::TextureView, 2> historyViews{};
 			std::vector<gpu::TrackedTexture> bloom{};
 			std::vector<wgpu::TextureView> bloomViews{};
-			wgpu::BindGroup volumeGroup{}, sceneInputsGroup{}, reflectGroup{};
+			wgpu::BindGroup volumeGroup{}, cloudGroup{}, sceneInputsGroup{}, reflectGroup{};
 			std::array<wgpu::BindGroup, 2> taaGroups{};
 			std::vector<wgpu::BindGroup> bloomDownGroups{}, bloomUpGroups{};
 			// Indexed by source (0 the HDR colour, 1 and 2 the history images).
@@ -625,6 +638,18 @@ namespace ax
 		wgpu::RenderPipeline m_skyPipeline{};
 		// Volumetric clouds: a full-screen raymarch blended over the sky and depth-occluded by geometry.
 		wgpu::RenderPipeline m_cloudPipeline{};
+		wgpu::BindGroupLayout m_cloudLayout{};
+		// Draws the clouds' sun map (keep in step with cloud_sun_texels in scene_common.wgsl).
+		static constexpr std::uint32_t cloud_sun_texels{ 512 };
+		wgpu::RenderPipeline m_cloudSunPipeline{};
+		wgpu::BindGroupLayout m_cloudSunFrameLayout{};
+		// The tiling 3D noise that sculpts them, baked once (scene_cloud_noise.wgsl).
+		static constexpr std::uint32_t cloud_shape_texels{ 128 };
+		static constexpr std::uint32_t cloud_detail_texels{ 64 };
+		gpu::TrackedTexture m_cloudShapeNoise{}, m_cloudDetailNoise{};
+		wgpu::TextureView m_cloudShapeNoiseView{}, m_cloudDetailNoiseView{};
+		wgpu::Sampler m_cloudNoiseSampler{};
+		void bake_cloud_noise();
 		// 3D precipitation (rain/snow), 3D rain splashes and lightning bolts, depth-tested against the opaque scene.
 		wgpu::RenderPipeline m_precipPipeline{}, m_splashPipeline{}, m_lightningPipeline{};
 		// Light shafts: a full-screen pass over the scene's depth, adding scattered sunlight.

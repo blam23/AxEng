@@ -943,6 +943,93 @@ TEST_F(SceneRendererTest, VolumetricCloudsRenderInSkyAndCastShadows)
 	EXPECT_GE(aboveClouds.at(64, 64)[0], litBlock.at(64, 64)[0] - 4) << "surfaces above the cloud deck stay sunlit";
 }
 
+TEST_F(SceneRendererTest, DistantBlocksSmallerThanAPixelDoNotFlicker)
+{
+	material_blocks();
+	auto& env{ m_scene.environment() };
+	env.temporalAntiAliasing = true;
+	env.tonemap.autoExposure = false;
+	env.tonemap.bloom = false;
+	env.lightShafts = 0.0f;
+	env.reflections = false;
+	env.shadowDistance = 0.0f;
+	env.cloudCoverage = 0.0f;
+	env.sunDirection = glm::normalize(glm::vec3{ 0.3f, 0.7f, 0.5f });
+	env.sunColour = { 2.5f, 2.4f, 2.2f };
+	// Steps of scattered blocks of two kinds, each well under a pixel at this distance, with the sky between.
+	std::vector<std::pair<glm::ivec3, ax::voxel::BlockId>> blocks{};
+	for (int y{}; y < 32; ++y)
+		for (int x{}; x < 32; ++x)
+		{
+			const unsigned roll{ (static_cast<unsigned>(x) * 73856093u ^ static_cast<unsigned>(y) * 19349663u) >> 4 };
+			if (roll % 3 != 0) blocks.push_back({ { x, y, 0 }, static_cast<ax::voxel::BlockId>(roll % 2 + 1) });
+		}
+	const auto mesh{ material_mesh(blocks) };
+	m_scene.camera().position = { 0.0, 0.0, 0.0 };
+	const auto frame{ [&](int index)
+	{
+		for (int side{ -6 }; side < 6; ++side)
+			for (int up{ -4 }; up < 4; ++up)
+				m_voxels.draw(mesh, glm::translate(glm::dmat4{ 1.0 }, glm::dvec3{ side * 32.0, up * 32.0, -700.0 }), glm::vec3{ 0.0f },
+					glm::vec3{ 32.0f, 32.0f, 1.0f });
+		return render(index / 60.0);
+	} };
+	for (int index{}; index < 90; ++index) (void)frame(index);
+	auto last{ frame(90) };
+	int jumps{};
+	for (int index{ 91 }; index < 107; ++index)
+	{
+		const auto now{ frame(index) };
+		for (int y{}; y < 128; ++y)
+			for (int x{}; x < 128; ++x)
+				if (std::abs(now.at(x, y)[1] - last.at(x, y)[1]) > 12) ++jumps;
+		last = now;
+	}
+	EXPECT_LT(jumps, 40) << "still, distant pixels jump from frame to frame";
+	// Averaged, not tinted: over the whole picture each colour is as bright as without anti-aliasing.
+	const auto mean{ [](const Image& image, int channel)
+	{
+		double sum{};
+		for (int y{}; y < 128; ++y)
+			for (int x{}; x < 128; ++x) sum += image.at(x, y)[channel];
+		return sum / (128.0 * 128.0);
+	} };
+	env.temporalAntiAliasing = false;
+	const auto plain{ frame(107) };
+	for (int channel{}; channel < 3; ++channel) EXPECT_NEAR(mean(last, channel), mean(plain, channel), 4.0) << "channel " << channel;
+}
+
+TEST_F(SceneRendererTest, BrokenCloudShadesSomePlacesAndNotOthers)
+{
+	auto& env{ m_scene.environment() };
+	env.temporalAntiAliasing = false;
+	env.tonemap.autoExposure = false;
+	env.tonemap.bloom = false;
+	env.lightShafts = 0.0f;
+	env.shadowDistance = 0.0f;
+	env.sunDirection = glm::normalize(glm::vec3{ 0.3f, 1.0f, 0.2f });
+	env.sunColour = { 2.5f, 2.5f, 2.5f };
+	env.cloudCoverage = 0.55f;
+	env.cloudDensity = 1.0f;
+	env.cloudBase = 300.0f;
+	env.cloudThickness = 800.0f;
+	env.cloudShadowStrength = 1.0f;
+	const auto mesh{ red_block() };
+	m_scene.camera().pitch = -1.45f;
+	// The top of a block, looked down on from close by, at places far apart.
+	int darkest{ 255 }, brightest{ 0 };
+	for (int place{}; place < 24; ++place)
+	{
+		const double x{ place * 230.0 };
+		m_scene.camera().position = { x + 0.5, 4.0, 0.5 };
+		m_voxels.draw(mesh, glm::translate(glm::dmat4{ 1.0 }, glm::dvec3{ x, 0.0, 0.0 }), glm::vec3{ 0.0f }, glm::vec3{ 1.0f });
+		const int red{ render(0.0).at(64, 64)[0] };
+		darkest = std::min(darkest, red);
+		brightest = std::max(brightest, red);
+	}
+	EXPECT_GT(brightest, darkest + 50) << "cloud shadows should stand out (darkest " << darkest << ", brightest " << brightest << ")";
+}
+
 TEST_F(SceneRendererTest, CloudWeatherMapVariesTheSkyFromPlaceToPlace)
 {
 	auto& env{ m_scene.environment() };

@@ -88,28 +88,28 @@ fn fs_volume(in: VolumeOut) -> @location(0) vec4f
 	}
 
 	// 2. Long-range 3D cloud crepuscular rays: diagonal sunlight shafts streaming down from gaps in the cloud deck
-	//    to the terrain and water, sampling cloudShadowMap directly for full shadow-vs-gap contrast.
+	//    to the terrain and water, from the clouds' sun map (cloud_sunlight).
 	if (cloudsActive && frame.sunDirection.y > 0.02)
 	{
-		let baseY = frame.cloudParams.z;
+		// (Up to the clouds' undersides here: fair-weather clouds sit some way up the deck.)
+		let baseY = frame.cloudParams.z + frame.cloudParams.w * cloud_lift(frame.cloudStyle.y);
 		let sunDir = frame.sunDirection.xyz;
-		let mapSpan = cloud_shadow_cell * cloud_shadow_texels;
-		let mapOrigin = cloud_shadow_origin();
-		var cloudMax = 1600.0;
+		const shaftReach = 2600.0;
+		var cloudMax = shaftReach;
 		if (depth <= 1e-6)
 		{
 			if (direction.y > 0.01 && baseY > 0.0)
 			{
-				cloudMax = min(baseY / direction.y, 1600.0);
+				cloudMax = min(baseY / direction.y, shaftReach);
 			}
 		}
 		else
 		{
-			cloudMax = min(endDist, 1600.0);
+			cloudMax = min(endDist, shaftReach);
 		}
 		if (cloudMax > 24.0)
 		{
-			const cloudSteps = 20;
+			const cloudSteps = 28;
 			let stepLen = cloudMax / f32(cloudSteps);
 			var cloudLit = 0.0;
 			var weightSum = 0.0;
@@ -117,16 +117,11 @@ fn fs_volume(in: VolumeOut) -> @location(0) vec4f
 			{
 				let dist = (f32(i) + noise) * stepLen;
 				let p = direction * dist;
-				if (p.y >= baseY + frame.cloudParams.w * 0.35) { break; }
-				let tCloud = max(baseY - p.y, 0.0) / max(sunDir.y, 0.10);
-				let hitXZ = p.xz + sunDir.xz * tCloud + frame.cloudStyle.zw;
-				let cloudUv = (hitXZ - mapOrigin) / mapSpan + 0.5;
-				let d = textureSampleLevel(cloudShadowMap, cloudShadowSampler, cloudUv, 0.0).r;
-				// Crisp shadow-vs-gap contrast: thick clouds block the shaft completely, breaks let full sun through.
-				let cloudVis = exp(-d * 4.2);
+				if (p.y >= baseY + 20.0) { break; }
+				let cloudVis = smoothstep(0.25, 0.75, cloud_sunlight(p));
 				// Gentle atmospheric density falloff so shafts remain visible all the way up to the cloud base.
 				let airDensity = exp(-0.0028 * max(p.y - frame.fog.z, 0.0));
-				let distFade = 1.0 - smoothstep(1000.0, 1600.0, dist);
+				let distFade = 1.0 - smoothstep(shaftReach * 0.6, shaftReach, dist);
 				let w = airDensity * distFade;
 				cloudLit += cloudVis * w;
 				weightSum += w;
@@ -134,12 +129,17 @@ fn fs_volume(in: VolumeOut) -> @location(0) vec4f
 			if (weightSum > 0.0)
 			{
 				let avgLit = cloudLit / weightSum;
-				let spanScale = smoothstep(24.0, 420.0, cloudMax);
-				let cloudPhase = min(mix(0.18, phase(cosSun, 0.65), 0.78), 0.85);
+				// (It takes a long way through the air to see them: hardly any over the ground close by.)
+				let spanScale = 1.0 - exp(-max(cloudMax - 80.0, 0.0) / 1100.0);
+				// Strongest towards the sun, but still there to the side of it.
+				let cloudPhase = 0.22 + 0.8 * min(phase(cosSun, 0.50), 0.38);
+				// A shaft stands out against shade: air that is sunlit all the way is only haze.
+				let beam = pow(avgLit, 1.3) * mix(0.10, 1.0, smoothstep(0.0, 0.60, 1.0 - avgLit));
 				let lowSun = 1.0 + 0.85 * smoothstep(0.45, 0.04, sunDir.y);
 				let overcastMod = smoothstep(0.08, 0.35, frame.cloudParams.x) * (1.0 - 0.5 * smoothstep(0.85, 1.0, frame.cloudParams.x));
-				let cloudStrength = frame.fog.w * frame.cloudStyle.x * spanScale * cloudPhase * lowSun * overcastMod * 0.28;
-				shafts += frame.sunColour.rgb * (avgLit * cloudStrength);
+				let cloudStrength = frame.fog.w * frame.cloudStyle.x * spanScale * cloudPhase * lowSun * overcastMod * 0.50;
+				// (Less over the ground, whose colours it would wash out, than against the sky and clouds.)
+				shafts += frame.sunColour.rgb * (beam * cloudStrength * select(0.55, 1.0, depth <= 1e-6));
 			}
 		}
 	}

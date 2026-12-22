@@ -7,6 +7,7 @@ struct Taa
 	size: vec2f,	// the view's size in pixels
 	history: f32,	// 1 when the history holds last frame, 0 to start afresh
 	blend: f32,	// the share of this frame for a still pixel
+	nearPlane: f32,	// in blocks: a pixel's distance is this over its (reverse) depth
 };
 
 @group(0) @binding(0) var current: texture_2d<f32>;
@@ -120,7 +121,12 @@ fn fs_taa(in: TaaOut) -> @location(0) vec4f
 	// Moving pixels keep a tighter box and more of this frame, so moving things do not trail; still pixels allow a
 	// wider neighbourhood box so thin distant edges converge without shimmering under jitter.
 	let speed = length(velocity * taa.size);
-	let gamma = mix(1.85, 0.80, clamp(speed / 3.0, 0.0, 1.0));
+	// Far off, blocks are smaller than a pixel, and each jittered frame hits other ones: their history looks stale beside
+	// every single frame, though it is just what they average to. So there it is trusted much further, unless it moves.
+	// (Not the sky, whose clouds and lightning do change.)
+	let distant = select(0.0, smoothstep(120.0, 450.0, taa.nearPlane / max(nearest, 1e-9)), nearest > 0.0);
+	let trust = distant * (1.0 - smoothstep(0.25, 1.5, speed));
+	let gamma = mix(mix(1.85, 0.80, clamp(speed / 3.0, 0.0, 1.0)), 6.0, trust);
 	let lo = mean - sigma * gamma;
 	let hi = mean + sigma * gamma;
 	var history = to_ycocg(compress(sample_history(previousUv)));
@@ -129,7 +135,10 @@ fn fs_taa(in: TaaOut) -> @location(0) vec4f
 	// The box is never thinner than the colour targets' rounding (RG11B10 floats keep 5 or 6 bits of mantissa, so
 	// grey wanders a little in hue): otherwise a grey neighbourhood, with no spread in chroma, would clip history that
 	// differs only by that rounding all the way to this frame's mean, and still edges would flicker under jitter.
-	let extent = max(hi - mean, vec3f(max(mean.x, 0.0) / 32.0 + 1e-4));
+	// Far off it is a good share of the brightness: a frame that happens to hit one kind of block all round a pixel has no
+	// spread at all. (Still a limit, so a flash of light or something new in view shows at once.)
+	let least = vec3f(max(mean.x, 0.0) / 32.0 + 1e-4) + vec3f(0.60, 0.25, 0.25) * (max(mean.x, 0.0) * trust);
+	let extent = max(hi - mean, least);
 	let scale = max(abs(offset.x) / extent.x, max(abs(offset.y) / extent.y, abs(offset.z) / extent.z));
 	if (scale > 1.0) { history = mean + offset / scale; }
 
