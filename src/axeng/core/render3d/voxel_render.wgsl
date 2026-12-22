@@ -1630,6 +1630,12 @@ fn fs_voxel_relief_depth(in: VoxelOut) -> SceneSurface
 	return out;
 }
 
+// The same pre-pass out of relief's reach: nothing is cut away, so only the depth counts.
+@fragment
+fn fs_voxel_depth()
+{
+}
+
 // Unit-scale solid opaque faces: no discard, enabling full hardware early-Z rejection on front-to-back terrain draws
 // (and Equal-Z shading after fs_voxel_relief_depth when relief is active).
 @fragment
@@ -1777,7 +1783,8 @@ fn rect_depth(r: vec4f, p: vec2f) -> f32
 }
 
 // Scaled (coarse LoD) solid opaque faces: single coarse mip fetch, hardware early-Z (except for meshes dithering across
-// a crossfade band, see VoxelRenderer::DrawFade).
+// a crossfade band, see VoxelRenderer::DrawFade). No pre-pass of their own: they hide little of each other, and drawing
+// them twice costs more than it saves.
 @fragment
 fn fs_voxel_scaled(in: VoxelOut) -> SceneSurface
 {
@@ -1797,7 +1804,26 @@ fn fs_voxel_scaled(in: VoxelOut) -> SceneSurface
 	return shade_voxel_scaled(in, s, lodFactor);
 }
 
-// Cut-out faces (leaves, cross plants): drops clear texels after solid terrain has populated the depth buffer.
+// Depth-only pre-pass of cut-out faces: only drops their clear texels, by the same sample fs_voxel_cutout shades with.
+@fragment
+fn fs_voxel_cutout_depth(in: VoxelOut)
+{
+	if (textureSampleGrad(blockTextures, blockSampler, in.uv, in.layer, dpdx(in.uv), dpdy(in.uv)).a < 0.5) { discard; }
+}
+
+// Cut-out faces after their pre-pass: whatever is left at its depth is solid.
+@fragment
+fn fs_voxel_cutout_equal(in: VoxelOut) -> SceneSurface
+{
+	let dist = length(in.relative);
+	let viewDir = in.relative / max(dist, 1e-6);
+	let plane = surface_plane(in, in.normal);
+	let s = surface_opaque(in, in.normal, dist, vec4f(dpdx(in.uv), dpdy(in.uv)), vec4f(dpdx(plane), dpdy(plane)));
+	return shade_voxel_opaque(in, in.normal, s, dist, viewDir);
+}
+
+// Cut-out faces (leaves, cross plants) without a pre-pass: drops clear texels after solid terrain has populated the
+// depth buffer.
 @fragment
 fn fs_voxel_cutout(in: VoxelOut) -> SceneSurface
 {

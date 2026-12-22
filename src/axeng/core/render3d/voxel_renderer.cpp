@@ -46,7 +46,8 @@ namespace
 	{
 		std::uint32_t count;
 		std::uint32_t stride;
-		std::uint32_t pad[2];
+		float reliefReach;
+		std::uint32_t pad;
 	};
 	// struct DrawArgs in voxel_cull.wgsl (a DrawIndirect's arguments).
 	struct DrawArgsGpu
@@ -56,8 +57,9 @@ namespace
 		std::uint32_t firstVertex;
 		std::uint32_t firstInstance;
 	};
-	// The culling's lists: solid opaque, cutout opaque, 3 solid shadow cascades, then 3 cutout shadow cascades.
-	constexpr std::uint32_t s_lists{ 2 + ax::SceneRenderer::shadow_cascades * 2 };
+	// The culling's lists (see voxel_cull.wgsl): solid opaque, cutout opaque, 3 solid shadow cascades, 2 cutout ones, scaled
+	// solid opaque, solid opaque out of relief's reach, and cutout opaque further off.
+	constexpr std::uint32_t s_scaled_list{ 7 }, s_plain_list{ 8 }, s_far_cutout_list{ 9 }, s_lists{ 10 };
 	constexpr std::uint32_t s_batch_quads{ 64 };
 
 	constexpr std::uint64_t s_initial_pool_quads{ 1u << 18 };	// 2 MiB
@@ -265,7 +267,18 @@ namespace ax
 				desc.fragment = &depthFragment;
 				desc.label = "VoxelsReliefDepthBatched";
 				m_reliefDepthBatchedPipeline = m_device.CreateRenderPipeline(&desc);
+				depthFragment.entryPoint = "fs_voxel_depth";
+				desc.label = "VoxelsDepthBatched";
+				m_depthBatchedPipeline = m_device.CreateRenderPipeline(&desc);
+				depthFragment.entryPoint = "fs_voxel_cutout_depth";
+				desc.label = "VoxelsCutoutDepthBatched";
+				m_cutoutDepthBatchedPipeline = m_device.CreateRenderPipeline(&desc);
 				desc.fragment = &fragmentState;
+				desc.depthStencil = &equalDepth;
+				fragmentState.entryPoint = "fs_voxel_cutout_equal";
+				desc.label = "VoxelsCutoutBatched";
+				m_cutoutBatchedPipeline = m_device.CreateRenderPipeline(&desc);
+				desc.depthStencil = &depth;
 			}
 			fragmentState.entryPoint = "fs_voxel_scaled";
 			desc.label = "VoxelsScaledBatched";
@@ -274,9 +287,9 @@ namespace ax
 			desc.label = "VoxelsCutout";
 			desc.vertex.entryPoint = "vs_voxel";
 			m_cutoutPipeline = m_device.CreateRenderPipeline(&desc);
-			desc.label = "VoxelsCutoutBatched";
+			desc.label = "VoxelsFarCutoutBatched";
 			desc.vertex.entryPoint = "vs_voxel_batched";
-			m_cutoutBatchedPipeline = m_device.CreateRenderPipeline(&desc);
+			m_farCutoutBatchedPipeline = m_device.CreateRenderPipeline(&desc);
 		}
 		{
 			const std::array<wgpu::BindGroupLayout, 3> layouts{ scene.frame_layout(), m_layout, scene.scene_inputs_layout() };
@@ -425,8 +438,9 @@ namespace ax
 				readback.buffer = gpu::create_buffer(m_device, readDesc, "Voxels");
 			}
 			m_gpuCullingAvailable = m_cullPipeline != nullptr && m_opaqueBatchedPipeline != nullptr
-				&& m_reliefDepthBatchedPipeline != nullptr && m_opaqueReliefBatchedPipeline != nullptr
+				&& m_reliefDepthBatchedPipeline != nullptr && m_depthBatchedPipeline != nullptr &&m_opaqueReliefBatchedPipeline != nullptr
 				&& m_scaledBatchedPipeline != nullptr && m_cutoutBatchedPipeline != nullptr
+				&& m_cutoutDepthBatchedPipeline != nullptr && m_farCutoutBatchedPipeline != nullptr
 				&& m_shadowSolidBatchedPipeline != nullptr && m_shadowBatchedPipeline != nullptr;
 		}
 
@@ -503,11 +517,15 @@ namespace ax
 		for (const auto& material : materials) data.push_back(to_gpu(material, materials.size()));
 		m_paneLayers.assign(materials.size(), false);
 		m_hasRelief = false;
+		float reach{};
 		for (std::size_t layer{}; layer < materials.size(); ++layer)
 		{
 			m_paneLayers[layer] = materials[layer].absorption == glm::vec3{ 0.0f };
 			if (materials[layer].relief > 0.0f || materials[layer].bevel > 0.0f) m_hasRelief = true;
+			reach = std::max(reach, materials[layer].reliefDistance);
 		}
+		// relief_far in voxel_render.wgsl, and a little over. (A layer may take another's relief, at its own distance.)
+		m_reliefReach = m_hasRelief ? reach * 1.8f + 1.0f : 0.0f;
 		// Layers past the end (and an empty list) read the default.
 		for (int spare{}; spare < 64; ++spare) data.push_back(to_gpu(VoxelMaterial{}));
 		wgpu::BufferDescriptor desc{};
@@ -1266,7 +1284,8 @@ namespace ax
 				draws[list] = { .vertexCount = 0, .instanceCount = 1,
 					.firstVertex = static_cast<std::uint32_t>(list * v.batchCapacity * s_batch_quads * 6), .firstInstance = 0 };
 			m_queue.WriteBuffer(v.draws, 0, draws.data(), sizeof(draws));
-			const CullGpu params{ .count = v.sectionCount, .stride = static_cast<std::uint32_t>(v.batchCapacity), .pad = {} };
+			const CullGpu params{ .count = v.sectionCount, .stride = static_cast<std::uint32_t>(v.batchCapacity),
+				.reliefReach = m_reliefReach, .pad = {} };
 			m_queue.WriteBuffer(v.cullParams, 0, &params, sizeof(params));
 			if (frame.view == 0) encoder.ClearBuffer(m_counters);
 			wgpu::ComputePassDescriptor passDesc{};
@@ -1369,22 +1388,26 @@ namespace ax
 		// full hardware early-Z), then alpha-tested cutouts.
 		if (v.gpu)
 		{
-			if (m_hasRelief)
-			{
-				pass.SetPipeline(m_reliefDepthBatchedPipeline);
-				pass.DrawIndirect(v.draws, 0);
-				pass.SetPipeline(m_opaqueReliefBatchedPipeline);
-				pass.DrawIndirect(v.draws, 0);
-			}
-			else
-			{
-				pass.SetPipeline(m_opaqueBatchedPipeline);
-				pass.DrawIndirect(v.draws, 0);
-			}
+			constexpr std::uint64_t plain{ s_plain_list * sizeof(DrawArgsGpu) };
+			constexpr std::uint64_t scaled{ s_scaled_list * sizeof(DrawArgsGpu) };
+			constexpr std::uint64_t cutout{ sizeof(DrawArgsGpu) };
+			// The depth of all but the coarse distance and far cutouts first, what may cut pixels away with as little shader as decides that;
+			// then each pixel is shaded once, and the distance only where it shows.
+			pass.SetPipeline(m_hasRelief ? m_reliefDepthBatchedPipeline : m_depthBatchedPipeline);
+			pass.DrawIndirect(v.draws, 0);
+			pass.SetPipeline(m_depthBatchedPipeline);
+			pass.DrawIndirect(v.draws, plain);
+			pass.SetPipeline(m_cutoutDepthBatchedPipeline);
+			pass.DrawIndirect(v.draws, cutout);
+			pass.SetPipeline(m_opaqueReliefBatchedPipeline);
+			pass.DrawIndirect(v.draws, 0);
+			pass.DrawIndirect(v.draws, plain);
 			pass.SetPipeline(m_scaledBatchedPipeline);
-			pass.DrawIndirect(v.draws, 7 * sizeof(DrawArgsGpu));
+			pass.DrawIndirect(v.draws, scaled);
 			pass.SetPipeline(m_cutoutBatchedPipeline);
-			pass.DrawIndirect(v.draws, sizeof(DrawArgsGpu));
+			pass.DrawIndirect(v.draws, cutout);
+			pass.SetPipeline(m_farCutoutBatchedPipeline);
+			pass.DrawIndirect(v.draws, s_far_cutout_list * sizeof(DrawArgsGpu));
 		}
 		else
 		{

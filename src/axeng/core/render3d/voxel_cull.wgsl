@@ -7,8 +7,8 @@ struct Cull
 {
 	count: u32,	// sections
 	stride: u32,	// batch entries each list has room for
-	pad0: u32,
-	pad1: u32,
+	reliefReach: f32,	// how far (blocks) any material's relief is marched (0: none has any)
+	pad: u32,
 };
 
 struct DrawArgs
@@ -28,12 +28,16 @@ struct Counters
 };
 
 const batch_quads = 64u;
+// Cutouts within this many blocks get a depth pre-pass: close by they hide much of each other and each pixel is dear;
+// further off they are many small triangles hiding little, not worth drawing twice.
+const cutout_near = 48.0;
 
 @group(1) @binding(0) var<storage, read> cullSections: array<Section>;
 @group(1) @binding(1) var<uniform> cull: Cull;
 // Draw lists: 0 unit-scale solid opaque, 1 cutout opaque, 2..4 solid shadow cascades, 5..6 cutout shadow cascades 0..1,
-// 7 scaled (coarse LoD) solid opaque.
-@group(1) @binding(2) var<storage, read_write> draws: array<DrawArgs, 8>;
+// 7 scaled (coarse LoD) solid opaque, 8 unit-scale solid opaque beyond the reach of any relief (no pixel of it is cut
+// away, so its depth can be drawn without a fragment shader), 9 cutout opaque further than cutout_near.
+@group(1) @binding(2) var<storage, read_write> draws: array<DrawArgs, 10>;
 // Each list's batches (section, first quad, end of its run of quads), one list after another, `stride` apart.
 @group(1) @binding(3) var<storage, read_write> lists: array<vec4u>;
 @group(1) @binding(4) var<storage, read_write> counters: Counters;
@@ -163,15 +167,18 @@ fn cs_cull(@builtin(global_invocation_id) id: vec3u)
 		if (s.opaque > 0u)
 		{
 			// The camera is at the origin; where it is in the section's space says which faces it can see.
-			// Unit-scale solid groups (0..5) go to list 0; scaled (coarse LoD) solid groups go to list 7; cutouts to list 1.
+			// Unit-scale solid groups (0..5) go to list 0, or 8 out of relief's reach; scaled (coarse LoD) solid groups go to
+			// list 7; cutouts to list 1 near by and 9 further off.
 			let local = -(inverse_linear(s.model) * s.model[3].xyz);
-			let scaled = dot(s.model[0].xyz, s.model[0].xyz) > 2.25;
-			append(select(0u, 7u, scaled), i, s, faces_seen_from(local, lo, hi) & 63u);
+			let scale = length(s.model[0].xyz);
+			let nearest = distance(local, clamp(local, lo, hi)) * scale;
+			let solidList = select(8u, 0u, nearest <= cull.reliefReach);
+			append(select(solidList, 7u, scale > 1.5), i, s, faces_seen_from(local, lo, hi) & 63u);
 			let cutoutStart = s.faceStart[6u];
 			let cutoutEnd = s.faceStart[7u];
 			if (cutoutEnd > cutoutStart)
 			{
-				append_run(1u, i, cutoutStart, cutoutEnd);
+				append_run(select(9u, 1u, nearest <= cutout_near), i, cutoutStart, cutoutEnd);
 			}
 		}
 	}
