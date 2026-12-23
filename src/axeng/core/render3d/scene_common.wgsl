@@ -111,6 +111,15 @@ fn decode_normal(e: vec2f) -> vec3f
 	return normalize(n);
 }
 
+// The camera-relative place drawn at a pixel, from its fragment position (so vertices need not pass it along: with many
+// small triangles, what they pass costs more than working it out here).
+fn pixel_relative(position: vec4f) -> vec3f
+{
+	let w = 1.0 / position.w;
+	let ndc = position.xy * frame.screen.zw * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0);
+	return (frame.inverseViewProjection * vec4f(ndc * w, frame.camera.w, w)).xyz;
+}
+
 // Screen movement between last frame's clip position and this one's (both unjittered), in texture coordinates: the
 // pixel came from uv - motion.
 fn motion_vector(current: vec4f, previous: vec4f) -> vec2f

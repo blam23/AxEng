@@ -24,14 +24,11 @@ const tile_side = 65u;	// vertices along a side (HeightfieldRenderer::side)
 struct HeightOut
 {
 	@builtin(position) position: vec4f,
-	@location(0) relative: vec3f,
-	@location(1) normal: vec3f,
+	@location(0) normal: vec3f,
 	// (Square roots, so what lies between a dark and a bright vertex looks half way, not nearly bright.)
-	@location(2) top: vec3f,
-	@location(3) side: vec3f,
-	@location(4) current: vec4f,
-	@location(5) previous: vec4f,
-	@location(6) @interpolate(flat) tile: u32,
+	@location(1) top: vec3f,
+	@location(2) side: vec3f,
+	@location(3) @interpolate(flat) tile: u32,
 };
 
 fn unpack_colour(bits: u32) -> vec3f
@@ -47,13 +44,11 @@ fn vs_heightfield(@builtin(vertex_index) vertex: u32, @builtin(instance_index) i
 	let place = vec3f(f32(vertex % tile_side) * tile.spacing, f32(data.x & 0xFFFFu) / 128.0, f32(vertex / tile_side) * tile.spacing);
 	let slope = unpack4x8snorm(data.x).zw;
 	var out: HeightOut;
-	out.relative = tile.origin + place;
 	out.normal = vec3f(slope.x, sqrt(max(1.0 - dot(slope, slope), 0.0)), slope.y);
 	out.top = unpack_colour(data.y & 0xFFFFu);
 	out.side = unpack_colour(data.y >> 16u);
-	out.current = frame.unjitteredViewProjection * vec4f(out.relative, 1.0);
-	out.previous = frame.previousViewProjection * vec4f(out.relative + frame.camera.xyz, 1.0);
-	out.position = vec4f(out.current.xy - frame.jitter.xy * out.current.w, out.current.zw);
+	let current = frame.unjitteredViewProjection * vec4f(tile.origin + place, 1.0);
+	out.position = vec4f(current.xy - frame.jitter.xy * current.w, current.zw);
 	out.tile = instance;
 	return out;
 }
@@ -101,18 +96,19 @@ fn height_noise(p: vec3f, size: f32, footprint: f32) -> f32
 @fragment
 fn fs_heightfield(in: HeightOut) -> SceneSurface
 {
-	let footprint = max(length(dpdx(in.relative)), length(dpdy(in.relative)));
+	let relative = pixel_relative(in.position);
+	let footprint = max(length(dpdx(relative)), length(dpdy(relative)));
 	let tile = tiles[in.tile];
 	if (tile.outBand > 0.0 || tile.inBand > 0.0)
 	{
 		// The finer surface keeps a pixel where its share beats the pattern, the coarser one where it does not (as
 		// fs_voxel_scaled, with which it may be crossfading).
 		let pattern = height_bayer(in.position.xy) + 0.001;
-		if (tile.outBand > 0.0 && clamp(height_rect_depth(tile.fadeOut, in.relative.xz) / tile.outBand, 0.0, 1.0) <= pattern) { discard; }
-		if (tile.inBand > 0.0 && clamp(height_rect_depth(tile.fadeIn, in.relative.xz) / tile.inBand, 0.0, 1.0) > pattern) { discard; }
+		if (tile.outBand > 0.0 && clamp(height_rect_depth(tile.fadeOut, relative.xz) / tile.outBand, 0.0, 1.0) <= pattern) { discard; }
+		if (tile.inBand > 0.0 && clamp(height_rect_depth(tile.fadeIn, relative.xz) / tile.inBand, 0.0, 1.0) > pattern) { discard; }
 	}
 	let n = normalize(in.normal);
-	let view = normalize(in.relative);
+	let view = normalize(relative);
 	// The ground is really made of steps too small to see: of what faces the viewer, how much is their sides rather than
 	// their tops grows with the slope, and with how far across it the view runs.
 	let across = max(-dot(view.xz, n.xz), 0.0);
@@ -120,7 +116,7 @@ fn fs_heightfield(in: HeightOut) -> SceneSurface
 	var albedo = mix(in.top * in.top, in.side * in.side, across / (across + above));
 	// A little of the variety the real ground has, so wide slopes do not look like plastic: more of it on steep rock, in
 	// lumps flatter than they are wide, as its ledges are.
-	let place = in.relative + frame.wrapped.xyz;
+	let place = relative + frame.wrapped.xyz;
 	let rugged = 1.0 + 1.2 * smoothstep(0.75, 0.45, n.y);
 	let ground = place * vec3f(1.0, mix(1.0, 2.5, smoothstep(0.75, 0.45, n.y)), 1.0);
 	let variety = rugged * (height_noise(ground, 5.0, footprint) * 0.10 + height_noise(ground, 17.0, footprint) * 0.08
@@ -129,7 +125,7 @@ fn fs_heightfield(in: HeightOut) -> SceneSurface
 	if (precipitation_anywhere())
 	{
 		// Wet in the rain, white under falling snow (as weather_on_ground, by how much of the ground it would cover).
-		let weather = precipitation_at(in.relative.xz);
+		let weather = precipitation_at(relative.xz);
 		let up = smoothstep(0.5, 0.9, n.y);
 		albedo *= 1.0 - 0.4 * weather.x * (1.0 - weather.y) * mix(0.55, 1.0, up);
 		albedo = mix(albedo, vec3f(0.92, 0.94, 0.985), clamp(weather.x * weather.y * 1.35, 0.0, 1.0) * up);
@@ -138,14 +134,15 @@ fn fs_heightfield(in: HeightOut) -> SceneSurface
 	let sun = frame.sunDirection.xyz;
 	let nl = dot(n, sun);
 	var colour = vec3f(0.0);
-	if (nl > 0.0) { colour += frame.sunColour.rgb * sun_light(in.relative, n) * albedo * (nl * 0.95); }
+	if (nl > 0.0) { colour += frame.sunColour.rgb * sun_light(relative, n) * albedo * (nl * 0.95); }
 	let occlusion = 0.85;
 	colour += albedo * frame.ambient.rgb * (mix(0.45, 1.0, n.y * 0.5 + 0.5) * occlusion * sky_light_factor(1.0));
 
 	var out: SceneSurface;
-	out.colour = vec4f(apply_fog(colour, in.relative), 1.0);
+	out.colour = vec4f(apply_fog(colour, relative), 1.0);
 	out.surface = vec4f(encode_normal(n), 0.95, 0.0);
 	// (w: a coarse stand-in, as distant voxels are.)
-	out.motion = vec4f(motion_vector(in.current, in.previous), 1.0, 1.0);
+	out.motion = vec4f(motion_vector(frame.unjitteredViewProjection * vec4f(relative, 1.0),
+		frame.previousViewProjection * vec4f(relative + frame.camera.xyz, 1.0)), 1.0, 1.0);
 	return out;
 }

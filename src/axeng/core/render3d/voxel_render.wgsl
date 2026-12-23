@@ -116,6 +116,11 @@ fn batched(vertex: u32) -> vec2u
 @vertex
 fn vs_voxel_batched(@builtin(vertex_index) vertex: u32) -> VoxelOut
 {
+	return expand_batched(vertex);
+}
+
+fn expand_batched(vertex: u32) -> VoxelOut
+{
 	let at = batched(vertex);
 	var out: VoxelOut;
 	if (at.x == no_section)
@@ -128,10 +133,52 @@ fn vs_voxel_batched(@builtin(vertex_index) vertex: u32) -> VoxelOut
 	return out;
 }
 
-// The positions of vs_voxel_batched alone, for the depth pre-pass of solid faces out of relief's reach: worked out in the
-// same steps, as the shading pass then draws where the depth is equal. (Solid faces do not sway or cross.)
+// Solid faces carry nothing from their vertices but which face they are: each pixel works out the rest (voxel_at). There are
+// millions of them, many smaller than a pixel, and passing a dozen values from vertex to pixel took far longer than shading.
+struct VoxelIdOut
+{
+	@builtin(position) @invariant position: vec4f,
+	@location(0) @interpolate(flat) id: u32,	// the batch, times 64, and the quad within it
+};
+
+@vertex
+fn vs_voxel_id_batched(@builtin(vertex_index) vertex: u32) -> VoxelIdOut
+{
+	var out: VoxelIdOut;
+	out.position = solid_position(vertex);
+	out.id = vertex / 6u;
+	return out;
+}
+
+// Cut-out faces further off also carry how far the wind has moved them.
+struct VoxelSwayIdOut
+{
+	@builtin(position) position: vec4f,
+	@location(0) @interpolate(flat) id: u32,
+	@location(1) sway: vec3f,
+};
+
+@vertex
+fn vs_voxel_sway_id_batched(@builtin(vertex_index) vertex: u32) -> VoxelSwayIdOut
+{
+	let whole = expand_batched(vertex);
+	var out: VoxelSwayIdOut;
+	out.position = whole.position;
+	out.id = vertex / 6u;
+	out.sway = whole.sway;
+	return out;
+}
+
+// The positions alone, for the depth pre-pass of solid faces out of relief's reach.
 @vertex
 fn vs_voxel_depth_batched(@builtin(vertex_index) vertex: u32) -> @builtin(position) @invariant vec4f
+{
+	return solid_position(vertex);
+}
+
+// Where a batched solid face's vertex is drawn, in every pass (the shading pass draws where the depth is equal). Solid faces
+// do not sway or cross.
+fn solid_position(vertex: u32) -> vec4f
 {
 	let at = batched(vertex);
 	if (at.x == no_section) { return vec4f(0.0, 0.0, 2.0, 1.0); }
@@ -468,6 +515,107 @@ fn expand(vertex: u32, instance: u32) -> VoxelOut
 	out.light = light;
 	out.current = frame.unjitteredViewProjection * relative;
 	out.previous = frame.previousViewProjection * previous;
+	return out;
+}
+
+// Between a quad's corners (corner order), as its two triangles interpolate: split along 0-2, or 1-3 if `flip`.
+fn corner_weights(p: vec2f, flip: bool) -> vec4f
+{
+	if (flip)
+	{
+		if (p.x + p.y >= 1.0) { return vec4f(0.0, 1.0 - p.y, p.x + p.y - 1.0, 1.0 - p.x); }
+		return vec4f(1.0 - p.x - p.y, p.x, 0.0, p.y);
+	}
+	if (p.y <= p.x) { return vec4f(1.0 - p.x, p.x - p.y, p.y, 0.0); }
+	return vec4f(1.0 - p.y, 0.0, p.x, p.y - p.x);
+}
+
+// What `expand` would have passed to a pixel of a face, from the face itself, where the pixel is and how far the wind has
+// moved it there (last frame's movement is taken as this one's: they hardly differ from afar).
+fn voxel_at(position: vec4f, id: u32, sway: vec3f) -> VoxelOut
+{
+	let entry = batches[id / 64u];
+	let section = entry.x;
+	let model = sections[section].model;
+	let index = sections[section].quadOffset + entry.y + id % 64u;
+	let quad = quads[index];
+	let lo = quad.x;
+	let hi = quad.y;
+	let base = vec3f(f32(lo & 63u), f32((lo >> 6u) & 63u), f32((lo >> 12u) & 63u));
+	let size = quad_size(lo);
+	let face = (lo >> 28u) & 7u;
+	let ambient = hi & 255u;
+	let flags = sections[section].flags;
+	let axis = face / 2u;
+	let positive = (face & 1u) == 0u;
+	let u = (axis + 1u) % 3u;
+	let v = (axis + 2u) % 3u;
+
+	// The point on the pixel's ray at its depth, in the section's space (models are rigid, or uniformly scaled), and from
+	// there exactly on the face.
+	let seen = pixel_relative(position) - sway;
+	let linear = mat3x3f(model[0].xyz, model[1].xyz, model[2].xyz);
+	var local = (seen - model[3].xyz) * linear / dot(model[0].xyz, model[0].xyz);
+	var normal = vec3f(0.0);
+	let isCross = face >= 6u;
+	if (!isCross) { normal[axis] = select(-1.0, 1.0, positive); }
+	let lowered = quad_lowered(lo);
+	if (!lowered && !isCross) { local[axis] = base[axis] + select(0.0, 1.0, positive); }
+	var across = vec2f(local[u] - base[u], local[v] - base[v]) / size;
+	if (isCross)
+	{
+		// (As expand has it.)
+		let diagonal = select(vec3f(-0.7071, 0.0, 0.7071), vec3f(-0.7071, 0.0, -0.7071), face == 7u);
+		normal = normalize(select(diagonal, -diagonal, ((hi >> 26u) & 1u) != 0u) * 0.45 + vec3f(0.0, 1.0, 0.0));
+		across = local.zy - base.zy;
+	}
+	else if (lowered)
+	{
+		let insets = vec4f(corner_inset(lo, hi, 0u), corner_inset(lo, hi, 1u), corner_inset(lo, hi, 2u), corner_inset(lo, hi, 3u));
+		if (axis != 1u)
+		{
+			// A side whose top edge slopes: how far up it is, of its height there.
+			let up = select(across.y, across.x, axis == 0u);
+			let along = select(across.x, across.y, axis == 0u);
+			let top = 1.0 - select(mix(insets.w, insets.z, along), mix(insets.y, insets.z, along), axis == 0u);
+			let risen = up / max(top, 1e-3);
+			across = select(vec2f(across.x, risen), vec2f(risen, across.y), axis == 0u);
+		}
+		else if (positive)
+		{
+			let dhdx = ((insets.x - insets.w) + (insets.y - insets.z)) * 0.5;
+			let dhdz = ((insets.x - insets.y) + (insets.w - insets.z)) * 0.5;
+			normal = normalize(vec3f(-dhdx, 1.0, -dhdz));
+		}
+	}
+	let ao = vec4f(f32(ambient & 3u), f32((ambient >> 2u) & 3u), f32((ambient >> 4u) & 3u), f32((ambient >> 6u) & 3u));
+	let weights = corner_weights(clamp(across, vec2f(0.0), vec2f(1.0)), ao.x + ao.z < ao.y + ao.w && !isCross);
+
+	let relative = model * vec4f(local, 1.0) + vec4f(sway, 0.0);
+	var light = vec4f(0.0, 0.0, 0.0, 1.0);
+	if ((flags & 1u) != 0u)
+	{
+		let packed = quadLights[index];
+		light = unpack_light(packed.x & 0xFFFFu) * weights.x + unpack_light(packed.x >> 16u) * weights.y
+			+ unpack_light(packed.y & 0xFFFFu) * weights.z + unpack_light(packed.y >> 16u) * weights.w;
+	}
+	if ((flags & 8u) != 0u) { light = vec4f(light.rgb * sqrt(max(1.0 - indirect_glow_weight(relative.xyz), 0.0)), light.w); }
+
+	var out: VoxelOut;
+	out.position = position;
+	out.relative = relative.xyz;
+	out.sway = sway;
+	out.normal = normalize(linear * normal);
+	out.faceId = face;
+	out.section = section;
+	// Textures run along the world's vertical on side faces.
+	out.uv = select(select(vec2f(select(local.x, local.z, axis == 0u), -local.y), local.xz, axis == 1u), vec2f(across.x, -local.y), isCross)
+		/ f32(1u << ((flags >> 8u) & 15u));
+	out.layer = (hi >> 8u) & 0xFFFFu;
+	out.ambient = dot(ao, weights) / 3.0;
+	out.light = light;
+	out.current = frame.unjitteredViewProjection * relative;
+	out.previous = frame.previousViewProjection * (sections[section].previousModel * vec4f(local, 1.0) + vec4f(sway, 0.0));
 	return out;
 }
 
@@ -1648,8 +1796,9 @@ fn relief_distant(in: VoxelOut, material: Material, dist: f32, uvGrad: vec4f) ->
 // Depth-only relief pre-pass (used with ColorWriteMask::None): discards pixels carved away by open beveled edges so
 // the following fs_voxel_opaque pass can run with Equal-Z, no discard, and full hardware early-Z rejection.
 @fragment
-fn fs_voxel_relief_depth(in: VoxelOut)
+fn fs_voxel_relief_depth(drawn: VoxelIdOut)
 {
+	let in = voxel_at(drawn.position, drawn.id, vec3f(0.0));
 	let dist = length(in.relative);
 	let material = materials[in.layer];
 	if (material_has_relief(material) && dist < relief_far(material) && frame.indirectOffset.w > 0.5
@@ -1693,8 +1842,9 @@ fn softened(in: VoxelOut) -> VoxelOut
 // Unit-scale solid opaque faces: no discard, enabling full hardware early-Z rejection on front-to-back terrain draws
 // (and Equal-Z shading after fs_voxel_relief_depth when relief is active).
 @fragment
-fn fs_voxel_opaque(in: VoxelOut) -> SceneSurface
+fn fs_voxel_opaque(drawn: VoxelIdOut) -> SceneSurface
 {
+	let in = voxel_at(drawn.position, drawn.id, vec3f(0.0));
 	let dist = length(in.relative);
 	let viewDir = in.relative / max(dist, 1e-6);
 	let grad = vec4f(dpdx(in.uv), dpdy(in.uv));
@@ -1841,8 +1991,9 @@ fn rect_depth(r: vec4f, p: vec2f) -> f32
 // a crossfade band, see VoxelRenderer::DrawFade). No pre-pass of their own: they hide little of each other, and drawing
 // them twice costs more than it saves.
 @fragment
-fn fs_voxel_scaled(in: VoxelOut) -> SceneSurface
+fn fs_voxel_scaled(drawn: VoxelIdOut) -> SceneSurface
 {
+	let in = voxel_at(drawn.position, drawn.id, vec3f(0.0));
 	let fade = sections[in.section];
 	if (fade.boundsMin.w > 0.0 || fade.boundsMax.w > 0.0)
 	{
@@ -1883,6 +2034,17 @@ fn fs_voxel_cutout_equal(in: VoxelOut) -> SceneSurface
 // depth buffer.
 @fragment
 fn fs_voxel_cutout(in: VoxelOut) -> SceneSurface
+{
+	return shade_cutout(in);
+}
+
+@fragment
+fn fs_voxel_far_cutout(drawn: VoxelSwayIdOut) -> SceneSurface
+{
+	return shade_cutout(voxel_at(drawn.position, drawn.id, drawn.sway));
+}
+
+fn shade_cutout(in: VoxelOut) -> SceneSurface
 {
 	let dist = length(in.relative);
 	let viewDir = in.relative / max(dist, 1e-6);

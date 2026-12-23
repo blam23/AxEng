@@ -302,7 +302,7 @@ namespace ax
 		wgpu::Device m_device{};
 		wgpu::Queue m_queue{};
 		wgpu::BindGroupLayout m_layout{};
-		wgpu::RenderPipeline m_opaquePipeline{}, m_cutoutPipeline{}, m_translucentPipeline{}, m_shadowPipeline{};
+		wgpu::RenderPipeline m_cutoutPipeline{}, m_translucentPipeline{}, m_shadowPipeline{};
 		// The GPU-culled draws' (vertices from the batch lists).
 		wgpu::RenderPipeline m_reliefDepthBatchedPipeline{}, m_depthBatchedPipeline{}, m_opaqueReliefBatchedPipeline{},
 			m_cutoutDepthBatchedPipeline{}, m_farCutoutBatchedPipeline{},

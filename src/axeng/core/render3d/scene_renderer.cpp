@@ -1672,7 +1672,7 @@ namespace ax
 
 		const SceneFrame frame{ .view = viewIndex, .camera = camera, .viewProjection = viewProjection, .width = width, .height = height,
 			.frameGroup = view.frameGroup, .shadowFrameGroup = view.shadowFrameGroup, .sceneInputsGroup = view.sceneInputsGroup,
-			.previousCameraPosition = view.previousPosition, .time = time };
+			.previousCameraPosition = view.previousPosition, .time = time, .passTiming = m_timing };
 		for (auto* layer : m_layers)
 			layer->prepare(encoder, frame);
 		if (viewIndex == 0)

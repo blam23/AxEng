@@ -312,6 +312,9 @@ namespace ax
 		// Where this view's camera was last frame (for motion vectors): its position now if there was no last frame.
 		glm::dvec3 previousCameraPosition;
 		double time;
+		// Times a pass of a layer's own under a name (for wgpu's timestampWrites); may be empty.
+		const std::function<const wgpu::PassTimestampWrites*(const char*)>& passTiming;
+		const wgpu::PassTimestampWrites* timing(const char* category) const { return passTiming ? passTiming(category) : nullptr; }
 	};
 
 	class SceneLayer
