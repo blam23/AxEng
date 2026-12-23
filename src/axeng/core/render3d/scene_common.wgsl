@@ -27,7 +27,7 @@ struct Frame
 	cloudStyle: vec4f,	// x: shadow strength, y: darkness, z: wrapped cloud origin X, w: wrapped cloud origin Z
 	weather: vec4f,	// x: precipitation intensity, y: snow mix, z: inner fade radius, w: lightning intensity
 	lightningPos: vec4f,	// xyz: camera-relative strike top position, w: camera-relative ground Y
-	lightningExtra: vec4f,	// x: bolt seed (0 for sheet only), yzw: unused
+	lightningExtra: vec4f,	// x: bolt seed (0 for sheet only), y: whose turn it is in the clouds' sun depth, z: 1 when all of it is drawn; w: unused
 	starParams: vec4f,	// x: star brightness, y: galaxy brightness, z: shooting star rate, w: fog light (0 dark .. 1 the sky's)
 	starAxis: vec4f,	// xyz: the celestial sphere's axis; w: its turn in radians
 	moonDirection: vec4f,	// xyz: towards the moon; w: its disc cosine

@@ -568,9 +568,8 @@ namespace ax
 			{
 				bake_cloud_noise();
 				std::array cloudEntries{ texture_entry(0, fragment, wgpu::TextureSampleType::Depth), texture_entry(1, fragment),
-					texture_entry(2, fragment), sampler_entry(3, fragment) };
-				cloudEntries[1].texture.viewDimension = wgpu::TextureViewDimension::e3D;
-				cloudEntries[2].texture.viewDimension = wgpu::TextureViewDimension::e3D;
+					texture_entry(2, fragment), sampler_entry(3, fragment), texture_entry(4, fragment) };
+				for (const std::size_t index : { 1, 2, 4 }) cloudEntries[index].texture.viewDimension = wgpu::TextureViewDimension::e3D;
 				m_cloudLayout = create_layout(device, "SceneClouds", cloudEntries);
 				const std::array cloudLayouts{ m_frameLayout, m_cloudLayout };
 				std::string cloudSource{ common_shader_source() };
@@ -596,6 +595,24 @@ namespace ax
 				const std::array sunLayouts{ m_cloudSunFrameLayout, m_cloudLayout };
 				m_cloudSunPipeline = create_fullscreen(device, "SceneCloudSun", cloudShader, "vs_clouds", "fs_cloud_sun",
 					create_pipeline_layout(device, sunLayouts), wgpu::TextureFormat::R8Unorm, nullptr);
+
+				constexpr auto compute{ wgpu::ShaderStage::Compute };
+				std::array depthEntries{ texture_entry(1, compute), texture_entry(2, compute), sampler_entry(3, compute),
+					wgpu::BindGroupLayoutEntry{} };
+				for (const std::size_t index : { 0, 1 }) depthEntries[index].texture.viewDimension = wgpu::TextureViewDimension::e3D;
+				depthEntries[3].binding = 5;
+				depthEntries[3].visibility = compute;
+				depthEntries[3].storageTexture.access = wgpu::StorageTextureAccess::WriteOnly;
+				depthEntries[3].storageTexture.format = wgpu::TextureFormat::RGBA16Float;
+				depthEntries[3].storageTexture.viewDimension = wgpu::TextureViewDimension::e3D;
+				m_cloudSunDepthLayout = create_layout(device, "SceneCloudSunDepth", depthEntries);
+				const std::array depthLayouts{ m_cloudSunFrameLayout, m_cloudSunDepthLayout };
+				wgpu::ComputePipelineDescriptor depthDesc{};
+				depthDesc.label = "SceneCloudSunDepth";
+				depthDesc.layout = create_pipeline_layout(device, depthLayouts);
+				depthDesc.compute.module = cloudShader;
+				depthDesc.compute.entryPoint = "cs_cloud_sun_depth";
+				m_cloudSunDepthPipeline = device.CreateComputePipeline(&depthDesc);
 			}
 
 			{
@@ -998,6 +1015,19 @@ namespace ax
 		view.cloudSun = create_target(m_device, "SceneCloudSun", cloud_sun_texels, cloud_sun_texels, wgpu::TextureFormat::R8Unorm,
 			wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::TextureBinding);
 		view.cloudSunView = view.cloudSun.CreateView();
+		{
+			wgpu::TextureDescriptor desc{};
+			desc.label = "SceneCloudSunDepth";
+			desc.dimension = wgpu::TextureDimension::e3D;
+			desc.size = { cloud_sun_depth_cells, cloud_sun_depth_layers, cloud_sun_depth_cells };
+			desc.format = wgpu::TextureFormat::RGBA16Float;
+			desc.usage = wgpu::TextureUsage::StorageBinding | wgpu::TextureUsage::TextureBinding;
+			view.cloudSunDepth = gpu::create_texture(m_device, desc, "Scene3D");
+			view.cloudSunDepthView = view.cloudSunDepth.CreateView();
+			view.cloudSunDepthGroup = create_group(m_device, m_cloudSunDepthLayout, std::array{ bind(1, m_cloudShapeNoiseView),
+				bind(2, m_cloudDetailNoiseView), bind(3, m_cloudNoiseSampler), bind(5, view.cloudSunDepthView) });
+			view.cloudSunDepthSun = glm::vec3{ 0.0f };
+		}
 
 		const std::array entries{ bind(0, view.frameBuffer, sizeof(FrameGpu)), bind(1, view.shadowView), bind(2, m_shadowSampler),
 			bind(3, view.pointLightBuffer, sizeof(PointLightGpu) * max_point_lights), bind(4, view.cloudShadowView), bind(5, m_linearSampler),
@@ -1191,7 +1221,7 @@ namespace ax
 		view.shaftUpsampleGroup = create_group(m_device, m_upsampleLayout, std::array{ bind(0, view.depthView), bind(1, view.shaftImageView) });
 		view.volumeGroup = create_group(m_device, m_volumeLayout, std::array{ bind(0, view.depthView) });
 		view.cloudGroup = create_group(m_device, m_cloudLayout, std::array{ bind(0, view.depthView), bind(1, m_cloudShapeNoiseView),
-			bind(2, m_cloudDetailNoiseView), bind(3, m_cloudNoiseSampler) });
+			bind(2, m_cloudDetailNoiseView), bind(3, m_cloudNoiseSampler), bind(4, view.cloudSunDepthView) });
 		view.sceneInputsGroup = create_group(m_device, m_sceneInputsLayout,
 			std::array{ bind(0, view.sceneColourView), bind(1, view.depthView), bind(2, m_linearSampler),
 				bind(3, view.cloudLayerView) });
@@ -1533,6 +1563,10 @@ namespace ax
 		const bool cloudsOn{ env.clouds && env.cloudCoverage > 0.001f && !env.cameraInVolume };
 		if (!cloudsOn)
 			view.cloudHistoryValid = false;
+		// The clouds' sun depth is drawn whole when the clouds have just come out, the camera has jumped or the sun has (half a
+		// degree or more in a frame, or since it was last drawn whole and kept up since).
+		const bool cloudSunDepthWhole{ !view.cloudHistoryValid || glm::length(moved) > 64.0f || glm::dot(view.cloudSunDepthSun, sun) < 0.99996f };
+		if (cloudsOn) view.cloudSunDepthSun = sun;
 		const double cloudOriginX{ wrap_period(camera.position.x - static_cast<double>(env.cloudOffset.x), cloud_period) };
 		const double cloudOriginZ{ wrap_period(camera.position.z - static_cast<double>(env.cloudOffset.y), cloud_period) };
 		const float headingLength{ glm::length(env.cloudHeading) };
@@ -1577,7 +1611,8 @@ namespace ax
 			.weather = { precip, std::clamp(env.precipitationSnow, 0.0f, 1.0f), std::max(env.precipitationInnerRadius, 0.25f), lightning },
 			.lightningPos = { glm::vec3{ env.lightningPosition - camera.position },
 				static_cast<float>(static_cast<double>(env.lightningGroundY) - camera.position.y) },
-			.lightningExtra = { static_cast<float>(env.lightningSeed), 0.0f, 0.0f, 0.0f },
+			.lightningExtra = { static_cast<float>(env.lightningSeed), static_cast<float>(view.frameIndex % cloud_sun_depth_turns),
+				cloudSunDepthWhole ? 1.0f : 0.0f, 0.0f },
 			.starParams = { std::max(env.starBrightness, 0.0f), std::max(env.galaxyBrightness, 0.0f), std::max(env.shootingStars, 0.0f),
 				std::clamp(env.fogLight, 0.0f, 1.0f) },
 			.starAxis = { glm::normalize(env.skyAxis), env.skyAngle },
@@ -1658,6 +1693,18 @@ namespace ax
 			pass.SetBindGroup(0, view.shadowFrameGroup);
 			pass.Draw(3);
 			pass.End();
+			{
+				wgpu::ComputePassDescriptor depthDesc{};
+				depthDesc.label = "SceneCloudSunDepth";
+				depthDesc.timestampWrites = timing("GPU ms: 3D cloud sun depth");
+				auto depthPass{ encoder.BeginComputePass(&depthDesc) };
+				depthPass.SetPipeline(m_cloudSunDepthPipeline);
+				depthPass.SetBindGroup(0, view.cloudSunFrameGroup);
+				depthPass.SetBindGroup(1, view.cloudSunDepthGroup);
+				depthPass.DispatchWorkgroups(cloud_sun_depth_cells / 4 / (cloudSunDepthWhole ? 1 : cloud_sun_depth_turns),
+					cloud_sun_depth_layers / 4, cloud_sun_depth_cells / 4);
+				depthPass.End();
+			}
 			// Then how much sun gets through them.
 			if (env.cloudShadowStrength > 0.001f)
 			{
