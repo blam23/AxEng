@@ -143,6 +143,13 @@ namespace ax::voxel
 	// [-1, 1] (13 is the chunk itself). A missing neighbour (null) reads as `missing`.
 	void gather_padded(std::span<const VoxelChunk* const, 27> chunks, PaddedBlocks& out, BlockId missing = empty_block);
 
+	// Which of the padded voxels are opaque, a bit each (padded_index, lowest bit first), and in the last word where the
+	// chunk is (the low 10 bits of each coordinate, x lowest), so the wear runs on from chunk to chunk. Uploaded with a mesh (VoxelRenderer::upload), it
+	// gives the mesh relief of its own, however it is turned.
+	using VoxelOccupancy = std::array<std::uint32_t, (padded_volume + 31) / 32 + 1>;
+	static_assert(std::tuple_size_v<VoxelOccupancy> % 2 == 0);
+	void pack_occupancy(const PaddedBlocks& blocks, std::span<const BlockAppearance> appearance, ChunkCoord coord, VoxelOccupancy& out);
+
 	struct VoxelMesh
 	{
 		std::vector<VoxelQuad> opaque{};

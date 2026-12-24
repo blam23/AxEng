@@ -2347,6 +2347,108 @@ TEST_F(SceneRendererTest, ReliefUniformMaterialHasNoRandomNoise)
 	EXPECT_GE(noisySpread, 40) << "high-grain noisy material should show strong relief shading variation (spread=" << noisySpread << ")";
 }
 
+TEST_F(SceneRendererTest, ReliefOfATurnedMeshTurnsWithIt)
+{
+	// A mesh uploaded with its own occupancy, without the indirect light volume: it has relief, and turned (with the
+	// camera and the sun turned alike) it looks the same. The same mesh without occupancy stays flat.
+	constexpr std::uint32_t texSize{ 16 };
+	constexpr std::size_t layerBytes{ texSize * texSize * 4 };
+	std::vector<std::uint8_t> colours(layerBytes), details(layerBytes);
+	for (std::size_t i{}; i < texSize * texSize; ++i)
+	{
+		colours[i * 4 + 0] = 190; colours[i * 4 + 1] = 190; colours[i * 4 + 2] = 190; colours[i * 4 + 3] = 255;
+		details[i * 4 + 0] = 128; details[i * 4 + 1] = 128; details[i * 4 + 2] = 230; details[i * 4 + 3] = 0;
+	}
+	m_voxels.set_textures(texSize, texSize, 1, colours, details);
+	std::array<ax::VoxelMaterial, 1> mats{};
+	mats[0].relief = 3.0f;
+	mats[0].bevel = 2.0f;
+	mats[0].reliefNoise = 1.0f;
+	mats[0].reliefGrain = 0.5f;
+	m_voxels.set_materials(mats);
+
+	auto chunk{ std::make_shared<ax::voxel::VoxelChunk>() };
+	for (int z{ 14 }; z <= 18; ++z)
+		for (int x{ 14 }; x <= 18; ++x)
+			chunk->set(x, 16, z, 1);
+	std::array<ax::voxel::BlockAppearance, 2> appearance{};
+	appearance[1] = { .layers = { 0, 0, 0, 0, 0, 0 }, .visible = true, .opaque = true };
+	ax::voxel::PaddedBlocks padded{};
+	std::array<const ax::voxel::VoxelChunk*, 27> neighbours{};
+	neighbours[13] = chunk.get();
+	ax::voxel::gather_padded(neighbours, padded);
+	ax::voxel::VoxelMesh voxelMesh{};
+	ax::voxel::mesh_chunk(padded, appearance, voxelMesh);
+	ax::voxel::VoxelOccupancy occupancy{};
+	ax::voxel::pack_occupancy(padded, appearance, { -1, 2, -3 }, occupancy);
+	const auto flat{ m_voxels.upload(voxelMesh) };
+	const auto worn{ m_voxels.upload(voxelMesh, false, &occupancy) };
+	ASSERT_NE(flat, ax::invalid_voxel_mesh);
+	ASSERT_NE(worn, ax::invalid_voxel_mesh);
+
+	auto& env{ m_scene.environment() };
+	env.temporalAntiAliasing = false;
+	env.tonemap.autoExposure = false;
+	env.tonemap.bloom = false;
+	env.clouds = false;
+	env.lightShafts = 0.0f;
+	env.reflections = false;
+	env.ambient = { 0.3f, 0.3f, 0.3f };
+	env.sunColour = { 3.5f, 3.5f, 3.5f };
+	m_scene.indirect_light().enabled = false;
+
+	int frameIndex{ 1 };
+	const auto view{ [&](ax::VoxelMeshId mesh, double angle)
+	{
+		// All turned about the middle of the slab.
+		const glm::dvec3 middle{ 16.5, 17.0, 16.5 };
+		const auto turn{ glm::rotate(glm::dmat4{ 1.0 }, angle, glm::dvec3{ 0.0, 1.0, 0.0 }) };
+		const auto model{ glm::translate(glm::dmat4{ 1.0 }, middle) * turn * glm::translate(glm::dmat4{ 1.0 }, -middle) };
+		const glm::dvec3 eye{ model * glm::dvec4{ 16.5, 18.8, 17.8, 1.0 } };
+		const auto dir{ glm::normalize(middle - eye) };
+		env.sunDirection = glm::vec3{ glm::normalize(glm::dvec3{ turn * glm::dvec4{ 0.6, 0.5, 0.4, 0.0 } }) };
+		m_scene.camera().position = eye;
+		m_scene.camera().yaw = static_cast<float>(std::atan2(-dir.x, -dir.z));
+		m_scene.camera().pitch = static_cast<float>(std::asin(dir.y));
+		Image image{};
+		for (int f{}; f < 3; ++f, ++frameIndex)
+		{
+			m_voxels.draw(mesh, model, glm::vec3{ 0.0f }, glm::vec3{ 32.0f }, 0, false);
+			image = render(static_cast<double>(frameIndex) / 60.0);
+		}
+		return image;
+	} };
+	const auto spread{ [](const Image& image)
+	{
+		int lo{ 255 }, hi{ 0 };
+		for (std::uint32_t y{ 48 }; y < 80; ++y)
+			for (std::uint32_t x{ 48 }; x < 80; ++x)
+			{
+				const int r{ image.at(x, y)[0] };
+				lo = std::min(lo, r);
+				hi = std::max(hi, r);
+			}
+		return hi - lo;
+	} };
+	EXPECT_LE(spread(view(flat, 0.7)), 12) << "without occupancy a turned mesh is flat";
+	const auto straight{ view(worn, 0.0) };
+	EXPECT_GE(spread(straight), 40) << "with it, it has relief";
+	for (const double angle : { 0.7, 2.5 })
+	{
+		const auto turned{ view(worn, angle) };
+		EXPECT_GE(spread(turned), 40);
+		int different{};
+		for (std::uint32_t y{ 48 }; y < 80; ++y)
+			for (std::uint32_t x{ 48 }; x < 80; ++x)
+				if (std::abs(static_cast<int>(straight.at(x, y)[0]) - static_cast<int>(turned.at(x, y)[0])) > 24) ++different;
+		// (Pixels on the edges of the texels may fall either way.)
+		EXPECT_LE(different, 32 * 32 / 12) << "turned by " << angle << " the relief should look the same";
+	}
+	m_voxels.release(flat);
+	m_voxels.release(worn);
+	EXPECT_EQ(m_voxels.upload({}), ax::invalid_voxel_mesh);
+}
+
 TEST_F(SceneRendererTest, ReliefPairedTopAndSideCarveConsistently)
 {
 	// A multi-material block with a noisy top (layer 0, green) paired with clumpy sides (layer 1, brown) must render

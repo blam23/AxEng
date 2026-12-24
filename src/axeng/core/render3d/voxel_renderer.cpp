@@ -674,13 +674,16 @@ namespace ax
 		}
 	}
 
-	VoxelMeshId VoxelRenderer::upload(const voxel::VoxelMesh& mesh, bool glowFromIndirect)
+	VoxelMeshId VoxelRenderer::upload(const voxel::VoxelMesh& mesh, bool glowFromIndirect, const voxel::VoxelOccupancy* occupancy)
 	{
 		ZoneScopedN("VoxelRenderer::upload");
 		if (mesh.empty()) return invalid_voxel_mesh;
 		const auto quads{ static_cast<std::uint64_t>(mesh.opaque.size() + mesh.translucent.size()) };
+		constexpr auto occupancyQuads{ static_cast<std::uint32_t>(sizeof(voxel::VoxelOccupancy) / s_quad_bytes) };
+		static_assert(sizeof(voxel::VoxelOccupancy) % s_quad_bytes == 0);
+		const auto extra{ occupancy != nullptr && !mesh.opaque.empty() ? occupancyQuads : 0u };
 		std::uint64_t offset{};
-		if (!allocate(quads, offset)) return invalid_voxel_mesh;
+		if (!allocate(quads + extra, offset)) return invalid_voxel_mesh;
 		const auto write{ [&](const wgpu::Buffer& buffer, std::uint64_t at, const void* data, std::size_t count)
 		{
 			if (count > 0) m_queue.WriteBuffer(buffer, at * s_quad_bytes, data, count * s_quad_bytes);
@@ -708,6 +711,7 @@ namespace ax
 		}
 		write(m_pool, offset, grouped.data(), grouped.size());
 		write(m_pool, offset + mesh.opaque.size(), mesh.translucent.data(), mesh.translucent.size());
+		if (extra > 0) write(m_pool, offset + quads, occupancy->data(), extra);
 		if (lit)
 		{
 			write(m_lightPool, offset, groupedLight.data(), groupedLight.size());
@@ -727,7 +731,8 @@ namespace ax
 		const std::uint32_t gen{ (m_nextGeneration++ % 4095u) + 1u };
 		const auto id{ static_cast<VoxelMeshId>((gen << 20) | (slot & 0xFFFFFu)) };
 		m_meshes[slot] = Mesh{ .id = id, .offset = offset, .opaque = static_cast<std::uint32_t>(mesh.opaque.size()),
-			.translucent = static_cast<std::uint32_t>(mesh.translucent.size()), .lit = lit, .glowFromIndirect = glowFromIndirect, .faceStart = faceStart };
+			.translucent = static_cast<std::uint32_t>(mesh.translucent.size()), .lit = lit, .glowFromIndirect = glowFromIndirect,
+			.occupancy = extra, .faceStart = faceStart };
 		// Which texture layers its translucent faces use (to tell panes, which tint the light, from bodies of water).
 		auto& translucentLayers{ m_meshes[slot].translucentLayers };
 		translucentLayers.clear();
@@ -760,7 +765,7 @@ namespace ax
 	{
 		auto* mesh{ mesh_of(id) };
 		if (mesh == nullptr) return;
-		const auto quads{ static_cast<std::uint64_t>(mesh->opaque) + mesh->translucent };
+		const auto quads{ static_cast<std::uint64_t>(mesh->opaque) + mesh->translucent + mesh->occupancy };
 		free_range(mesh->offset, quads);
 		m_poolUsed -= quads;
 		mesh->id = invalid_voxel_mesh;
@@ -1221,6 +1226,11 @@ namespace ax
 				dst.translucent = mesh.translucent;
 				dst.flags = (mesh.lit ? 1u : 0u) | (draw.sway ? 0u : 2u) | (draw.moving ? 4u : 0u) | (mesh.glowFromIndirect ? 8u : 0u)
 					| static_cast<std::uint32_t>(draw.textureShift) << 8;
+				if (mesh.occupancy > 0 && draw.textureShift == 0)
+				{
+					const auto unit{ [&](int axis) { return std::abs(glm::length(glm::vec3{ model[axis] }) - 1.0f) < 1e-3f; } };
+					if (unit(0) && unit(1) && unit(2)) dst.flags |= 16u;
+				}
 				std::memcpy(dst.faceStart, mesh.faceStart.data(), sizeof(dst.faceStart));
 				{
 					// The fade rectangles, camera-relative: x and z are the only ones that matter.

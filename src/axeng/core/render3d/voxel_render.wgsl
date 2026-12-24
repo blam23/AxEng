@@ -672,11 +672,11 @@ struct Surface
 // whichever face draws it (its edges agree), and the height fields come from noise across the world (every block worn
 // differently), with the texture's darker texels sunk in patches away from the edges, and the open edges worn round.
 // Faces march the ray from the camera through those cells. Worked out in the indirect light volume's space (whole
-// blocks, so cells line up with the world's texels).
+// blocks, so cells line up with the world's texels), or, for a section with its own occupancy, in the section's.
 struct Relief
 {
 	hit: bool,	// false: the ray left through an open edge (nothing of this block is there)
-	normal: vec3f,
+	normal: vec3f,	// in the relief's space (relief_to_world)
 	uv: vec2f,	// the texel it hit, as texture coordinates
 	depth: f32,	// how far below the face, in texels
 	shade: f32,	// the sun's light kept off it by the relief round it (0 none, 1 all)
@@ -761,11 +761,80 @@ fn make_relief_wear(in: VoxelOut, material: Material, loadAverage: bool) -> Reli
 	return wear;
 }
 
-// Opaque solid in the indirect light volume (`cell` in the volume's voxels): outside it, or not yet known, counts as
-// solid so nothing is cut away by mistake. See-through voxels (water, glass, leaves; alpha <= 0.75) count as open,
-// matching the voxel mesher so underwater and behind-glass faces receive full relief.
+// The space a face's relief is worked out in: the point, the ray to it, the sun and the face's normal there.
+struct ReliefSpace
+{
+	local: vec3f,
+	viewDir: vec3f,
+	sun: vec3f,
+	normal: vec3f,
+};
+
+const no_occupancy = 0xFFFFFFFFu;
+// Which blocks are solid: a section's own occupancy (where it starts among the quads), or the indirect light volume's voxels;
+// and which block the space starts at, for the noise. Set by enter_relief.
+var<private> reliefOccupancy: u32 = no_occupancy;
+var<private> reliefOrigin: vec3i;
+
+// Whether a section's faces have relief: it has its own occupancy, or it lines up with the indirect light volume's voxels.
+fn relief_section(section: u32) -> bool
+{
+	if ((sections[section].flags & 16u) != 0u) { return true; }
+	let m = sections[section].model;
+	return frame.indirectOffset.w > 0.5 && abs(m[0].x - 1.0) < 1e-4 && abs(m[1].y - 1.0) < 1e-4 && abs(m[2].z - 1.0) < 1e-4;
+}
+
+fn enter_relief(in: VoxelOut) -> ReliefSpace
+{
+	var out: ReliefSpace;
+	out.viewDir = normalize(in.relative);
+	out.sun = frame.sunDirection.xyz;
+	out.normal = in.normal;
+	if ((sections[in.section].flags & 16u) == 0u)
+	{
+		reliefOccupancy = no_occupancy;
+		reliefOrigin = frame.indirectOrigin.xyz;
+		out.local = in.relative + frame.indirectOffset.xyz;
+		return out;
+	}
+	let model = sections[in.section].model;
+	// (Rigid, so multiplying from the left turns back.)
+	let turn = mat3x3f(model[0].xyz, model[1].xyz, model[2].xyz);
+	reliefOccupancy = sections[in.section].quadOffset + sections[in.section].opaque + sections[in.section].translucent;
+	// The last word: the chunk's coordinates, 10 signed bits each.
+	let chunk = quads[reliefOccupancy + occupancy_words / 2u].y;
+	reliefOrigin = (vec3i(bitcast<i32>(chunk << 22u), bitcast<i32>(chunk << 12u), bitcast<i32>(chunk << 2u)) >> vec3u(22u)) * 32;
+	out.local = (in.relative - model[3].xyz) * turn;
+	out.viewDir = normalize(out.viewDir * turn);
+	out.sun = normalize(out.sun * turn);
+	out.normal = normalize(in.normal * turn);
+	return out;
+}
+
+// A direction in the relief's space, back in the world.
+fn relief_to_world(section: u32, n: vec3f) -> vec3f
+{
+	if ((sections[section].flags & 16u) == 0u) { return n; }
+	let model = sections[section].model;
+	return normalize(mat3x3f(model[0].xyz, model[1].xyz, model[2].xyz) * n);
+}
+
+// voxel::VoxelOccupancy: a bit for each voxel of a chunk with one more all round, x fastest, then z, then y.
+const occupancy_size = 34;
+const occupancy_words = 1229u;
+
+// Opaque solid in the section's own occupancy or the indirect light volume (`cell` in its voxels): outside it, or not yet
+// known, counts as solid so nothing is cut away by mistake. See-through voxels (water, glass, leaves; alpha <= 0.75) count as
+// open, matching the voxel mesher so underwater and behind-glass faces receive full relief.
 fn relief_solid(cell: vec3i) -> bool
 {
+	if (reliefOccupancy != no_occupancy)
+	{
+		if (any(cell < vec3i(-1)) || any(cell >= vec3i(occupancy_size - 1))) { return true; }
+		let bit = u32(((cell.y + 1) * occupancy_size + cell.z + 1) * occupancy_size + cell.x + 1);
+		let word = quads[reliefOccupancy + bit / 64u][(bit / 32u) & 1u];
+		return ((word >> (bit & 31u)) & 1u) != 0u;
+	}
 	if (any(cell < vec3i(0)) || any(cell >= indirect_size)) { return true; }
 	return textureLoad(indirectVoxels, indirect_wrap(frame.indirectOrigin.xyz + cell), 0).a > 0.75;
 }
@@ -870,7 +939,7 @@ fn relief_occupied(info: ReliefBlock, b: vec3i, t: vec3i, wear: ReliefWear) -> b
 {
 	if (!info.solid) { return false; }
 	if (info.open == 0u) { return true; }
-	let wb = frame.indirectOrigin.xyz + b;
+	let wb = reliefOrigin + b;
 	for (var f = 0u; f < 6u; f++)
 	{
 		if ((info.open & (1u << f)) == 0u) { continue; }
@@ -891,7 +960,8 @@ fn relief_march(in: VoxelOut, material: Material) -> Relief
 {
 	var r: Relief;
 	r.hit = true;
-	r.normal = in.normal;
+	let space = enter_relief(in);
+	r.normal = space.normal;
 	r.uv = in.uv;
 	let wear = make_relief_wear(in, material, true);
 	let resF = f32(wear.res);
@@ -900,9 +970,8 @@ fn relief_march(in: VoxelOut, material: Material) -> Relief
 
 	let axis = in.faceId / 2u;
 	let sgn = select(-1.0, 1.0, (in.faceId & 1u) == 0u);
-	let local = in.relative + frame.indirectOffset.xyz;
-	let viewDir = normalize(in.relative);
-	let dir = viewDir * resF;	// texels per block travelled
+	let local = space.local;
+	let dir = space.viewDir * resF;	// texels per block travelled
 	let dd = -sgn * dir[axis];	// depth gained per block travelled
 	if (dd <= 0.0) { r.hit = false; return r; }
 	let planeT = round(local[axis]) * resF;
@@ -1003,7 +1072,7 @@ fn relief_march(in: VoxelOut, material: Material) -> Relief
 	}
 
 	// The sun kept off by the relief: from the hit towards the sun, cell by cell, until above the face or out in air.
-	let sun = frame.sunDirection.xyz;
+	let sun = space.sun;
 	if (r.depth > 0.0 && dot(sun, r.normal) > 0.0)
 	{
 		let sdir = sun * resF;
@@ -1049,9 +1118,9 @@ fn relief_hit(in: VoxelOut, material: Material) -> bool
 
 	let axis = in.faceId / 2u;
 	let sgn = select(-1.0, 1.0, (in.faceId & 1u) == 0u);
-	let local = in.relative + frame.indirectOffset.xyz;
-	let viewDir = normalize(in.relative);
-	let dir = viewDir * resF;
+	let space = enter_relief(in);
+	let local = space.local;
+	let dir = space.viewDir * resF;
 	let dd = -sgn * dir[axis];
 	if (dd <= 0.0) { return false; }
 	let planeT = round(local[axis]) * resF;
@@ -1667,7 +1736,7 @@ fn relief_wear_smooth(wu: f32, wv: f32, plane: i32, grain: f32) -> f32
 // while high-grain noisy materials transition into fine, footprint-filtered micro-roughness without macro dark blotches.
 struct DistantRelief
 {
-	normal: vec3f,
+	normal: vec3f,	// in the relief's space (relief_to_world)
 	ambient: f32,
 	shade: f32,	// as Surface's: below 0 where the lumps' sunlit walls face the viewer
 };
@@ -1675,7 +1744,8 @@ struct DistantRelief
 fn relief_distant(in: VoxelOut, material: Material, dist: f32, uvGrad: vec4f) -> DistantRelief
 {
 	var out: DistantRelief;
-	out.normal = in.normal;
+	let space = enter_relief(in);
+	out.normal = space.normal;
 	out.ambient = 1.0;
 	out.shade = 0.0;
 	let noiseAmp = clamp(material.relief.z, 0.0, 1.0);
@@ -1687,10 +1757,10 @@ fn relief_distant(in: VoxelOut, material: Material, dist: f32, uvGrad: vec4f) ->
 	let axis = in.faceId / 2u;
 	let u = (axis + 1u) % 3u;
 	let v = (axis + 2u) % 3u;
-	let local = in.relative + frame.indirectOffset.xyz;
-	let plane = (frame.indirectOrigin[axis] + i32(round(local[axis]))) * 8 + i32(in.faceId);
-	let wu = f32(frame.indirectOrigin[u] * res) + local[u] * resF;
-	let wv = f32(frame.indirectOrigin[v] * res) + local[v] * resF;
+	let local = space.local;
+	let plane = (reliefOrigin[axis] + i32(round(local[axis]))) * 8 + i32(in.faceId);
+	let wu = f32(reliefOrigin[u] * res) + local[u] * resF;
+	let wv = f32(reliefOrigin[v] * res) + local[v] * resF;
 
 	var axisU = vec3f(0.0);
 	axisU[u] = 1.0;
@@ -1732,15 +1802,15 @@ fn relief_distant(in: VoxelOut, material: Material, dist: f32, uvGrad: vec4f) ->
 	// ReliefHandOffKeepsNoisyFloorBrightnessSteady test).
 	if (grainFactor > 0.001)
 	{
-		let viewDir = normalize(in.relative);
-		let viewUp = abs(dot(viewDir, in.normal));
+		let viewDir = space.viewDir;
+		let viewUp = abs(dot(viewDir, space.normal));
 		// How much of what is seen is the lumps' walls facing the viewer rather than their tops: most of it at a shallow
 		// angle.
 		let wallFrac = 0.62 * (1.0 - smoothstep(0.04, 0.4, viewUp));
 		let depthFactor = clamp(material.relief.x / 3.0, 0.35, 1.0);
 		let wall = wallFrac * depthFactor;
 		// Those walls face back along the view, across the face.
-		let toViewer = -viewDir - in.normal * dot(-viewDir, in.normal);
+		let toViewer = -viewDir - space.normal * dot(-viewDir, space.normal);
 		let wallNormal = toViewer / max(length(toViewer), 1e-4);
 
 		let texelFootprint = max(length(uvGrad.xy), length(uvGrad.zw)) * resF;
@@ -1766,14 +1836,14 @@ fn relief_distant(in: VoxelOut, material: Material, dist: f32, uvGrad: vec4f) ->
 
 		// The sun on the tops and on the walls facing the viewer, as a share of what the flat face would get: more than
 		// all of it where the sun is behind the viewer, lighting the walls, little where it is ahead.
-		let sun = frame.sunDirection.xyz;
-		let topNl = max(dot(in.normal, sun), 0.0);
+		let sun = space.sun;
+		let topNl = max(dot(space.normal, sun), 0.0);
 		let wallNl = max(dot(wallNormal, sun), 0.0);
 		// The tops shade each other more as the sun sinks, and more of those shadows are seen where they fall across the
 		// view than along it (behind the lumps casting them), and seen from above.
 		let steep = smoothstep(0.05, 0.45, viewUp);
-		let sunAcross = sun - in.normal * dot(sun, in.normal);
-		let lateral = abs(dot(sunAcross, cross(in.normal, wallNormal))) / max(length(sunAcross), 1e-4);
+		let sunAcross = sun - space.normal * dot(sun, space.normal);
+		let lateral = abs(dot(sunAcross, cross(space.normal, wallNormal))) / max(length(sunAcross), 1e-4);
 		let topLit = max(1.0 - (0.25 + 0.7 * lateral + 0.42 * steep) * depthFactor * (1.0 - topNl), 0.0);
 		let seen = (1.0 - wall) * topNl * topLit + wall * wallNl;
 		// Looking down more steeply, the pits between the lumps and their shadows are seen too.
@@ -1787,7 +1857,7 @@ fn relief_distant(in: VoxelOut, material: Material, dist: f32, uvGrad: vec4f) ->
 		gain = mix(1.0, sunRatio, gf);
 	}
 
-	out.normal = normalize(in.normal + axisU * tilt.x + axisV * tilt.y);
+	out.normal = normalize(space.normal + axisU * tilt.x + axisV * tilt.y);
 	out.ambient = amb;
 	out.shade = 1.0 - (1.0 - shade) * gain;
 	return out;
@@ -1801,8 +1871,7 @@ fn fs_voxel_relief_depth(drawn: VoxelIdOut)
 	let in = voxel_at(drawn.position, drawn.id, vec3f(0.0));
 	let dist = length(in.relative);
 	let material = materials[in.layer];
-	if (material_has_relief(material) && dist < relief_far(material) && frame.indirectOffset.w > 0.5
-		&& relief_section(in.section))
+	if (material_has_relief(material) && dist < relief_far(material) && relief_section(in.section))
 	{
 		if (!relief_hit(in, material)) { discard; }
 	}
@@ -1850,10 +1919,10 @@ fn fs_voxel_opaque(drawn: VoxelIdOut) -> SceneSurface
 	let grad = vec4f(dpdx(in.uv), dpdy(in.uv));
 	let plane = surface_plane(in, in.normal);
 	let planeGrad = vec4f(dpdx(plane), dpdy(plane));
-	// Relief close by, on faces the indirect light volume covers, of unrotated unit-scale meshes (the terrain).
+	// Relief close by, on faces the indirect light volume covers of unrotated unit-scale meshes (the terrain), and on
+	// meshes with their own occupancy.
 	let material = materials[in.layer];
-	let hasRelief = material_has_relief(material) && frame.indirectOffset.w > 0.5
-		&& relief_section(in.section);
+	let hasRelief = material_has_relief(material) && relief_section(in.section);
 	if (!hasRelief || dist >= 125.0)
 	{
 		let soft = softened(in);
@@ -1869,8 +1938,8 @@ fn fs_voxel_opaque(drawn: VoxelIdOut) -> SceneSurface
 	{
 		// The texel (just inside the face), in world texels.
 		let res = i32(textureDimensions(blockTextures).x);
-		let local = in.relative + frame.indirectOffset.xyz - in.normal * 0.01;
-		let texel = frame.indirectOrigin.xyz * res + vec3i(floor(local * f32(res)));
+		let space = enter_relief(in);
+		let texel = reliefOrigin * res + vec3i(floor((space.local - space.normal * 0.01) * f32(res)));
 		marched = lattice_hash(texel + vec3i(0, 0, 7121)) < nearWeight;
 	}
 	var face = in;
@@ -1879,14 +1948,14 @@ fn fs_voxel_opaque(drawn: VoxelIdOut) -> SceneSurface
 	{
 		let r = relief_march(in, material);
 		face.uv = r.uv;
-		face.normal = r.normal;
-		face.ambient = in.ambient * (1.0 - 0.06 * r.depth) * select(1.0, 0.8, dot(r.normal, in.normal) < 0.5);
+		face.normal = relief_to_world(in.section, r.normal);
+		face.ambient = in.ambient * (1.0 - 0.06 * r.depth) * select(1.0, 0.8, dot(face.normal, in.normal) < 0.5);
 		shade = r.shade;
 	}
 	else if (material.relief.x > 0.0)
 	{
 		let d = relief_distant(in, material, dist, grad);
-		face.normal = d.normal;
+		face.normal = relief_to_world(in.section, d.normal);
 		face.ambient *= d.ambient;
 		shade = d.shade;
 	}
@@ -1904,13 +1973,6 @@ fn relief_near(m: Material) -> f32
 fn relief_far(m: Material) -> f32
 {
 	return m.reliefExtra.w * 1.8 + 1e-3;
-}
-
-// Whether a section is drawn unrotated at unit scale (its voxels the world's).
-fn relief_section(section: u32) -> bool
-{
-	let m = sections[section].model;
-	return abs(m[0].x - 1.0) < 1e-4 && abs(m[1].y - 1.0) < 1e-4 && abs(m[2].z - 1.0) < 1e-4;
 }
 
 // Lean shading for scaled (distant LoD) terrain: skips point lights, skips GGX on matte terrain, uses a fast sky

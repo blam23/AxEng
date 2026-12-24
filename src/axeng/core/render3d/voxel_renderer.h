@@ -71,7 +71,7 @@ namespace ax
 		float waveScale{ 12.0f };
 
 		// Relief, close by on opaque faces of unrotated unit-scale meshes while the scene's indirect light volume is on (it
-		// says which blocks are empty): each texel sinks into the face by procedural world-space wear (`reliefNoise`
+		// says which blocks are empty), and of any rigidly drawn mesh uploaded with its own occupancy: each texel sinks into the face by procedural world-space wear (`reliefNoise`
 		// amplitude, `reliefGrain` frequency/density from 0 broad/smooth to 1 fine/noisy) and darker texture texels
 		// (`reliefTexture`), up to `relief` texels, while texels within `bevel` of an open edge are worn down towards it.
 		// Setting `reliefNoise` to 0 produces a uniform, texture-driven surface with no random noise. For multi-material
@@ -100,8 +100,10 @@ namespace ax
 		// indirect light volume gathers from (IndirectLight), so inside the volume, with radiance cascades on, the
 		// cascades' light from glowing blocks stands in for the block light baked into it (crossfading smoothly with
 		// distance from the camera). Further out, its baked block light lights it as before, so glowing blocks light their
-		// surroundings at any distance.
-		VoxelMeshId upload(const voxel::VoxelMesh&, bool glowFromIndirect = false);
+		// surroundings at any distance. `occupancy` (voxel::pack_occupancy, from what was meshed; copied): the mesh has
+		// relief (VoxelMaterial::relief) worn in its own space wherever it is drawn rigidly at unit scale, turned any way
+		// and with or without the indirect light volume. For bodies apart from the world's voxels. About 5 KB a mesh.
+		VoxelMeshId upload(const voxel::VoxelMesh&, bool glowFromIndirect = false, const voxel::VoxelOccupancy* occupancy = nullptr);
 		void release(VoxelMeshId);
 
 		// Draws a mesh this frame. `localToWorld` maps the mesh's voxel coordinates (0..32 for a chunk) into the world;
@@ -183,6 +185,8 @@ namespace ax
 			std::uint32_t opaque{}, translucent{};
 			bool lit{};
 			bool glowFromIndirect{};
+			// Its own occupancy follows its quads in the pool, taking this many quads' room (0: it has none).
+			std::uint32_t occupancy{};
 			// Where each group of opaque quads starts (the faces in order, then the crossed plants; [7] is the count).
 			std::array<std::uint32_t, 8> faceStart{};
 			// The texture layers of its translucent faces (sorted, once each).
