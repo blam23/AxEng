@@ -3,6 +3,7 @@
 #include "axeng/core/windows_include.h"
 
 #include "axeng/core/render3d/scene_renderer.h"
+#include "axeng/core/render3d/heightfield_renderer.h"
 #include "axeng/core/render3d/voxel_renderer.h"
 #include "axeng/core/texture.h"
 
@@ -588,6 +589,108 @@ TEST_F(SceneRendererTest, TracedReflectionsShowWhatIsBehindTheCamera)
 	env.reflectionQuality = 0;
 }
 
+TEST_F(SceneRendererTest, TracedReflectionsNeverShowWhatTheVolumeHasLeftBehind)
+{
+	// The volume of voxels wraps round as the camera moves, and a chunk's worth of it comes into reach at once, over a few
+	// frames. What was in its place before (128 voxels the other way) must not be reflected meanwhile. A mirror ahead, open
+	// sky behind the camera, and far beyond the mirror, where only a stale volume would show it, a red wall.
+	material_blocks();
+	auto& env{ m_scene.environment() };
+	env.temporalAntiAliasing = false;
+	env.lightShafts = 0.0f;
+	env.clouds = false;
+	env.tonemap.autoExposure = false;
+	env.tonemap.bloom = false;
+	env.sunDirection = glm::normalize(glm::vec3{ 0.1f, 0.6f, -0.8f });
+	std::vector<std::pair<glm::ivec3, ax::voxel::BlockId>> blocks{};
+	for (int y{}; y < 32; ++y)
+		for (int x{}; x < 32; ++x) blocks.push_back({ { x, y, 8 }, 2 });
+	const auto mesh{ material_mesh(blocks) };
+	const auto mirror{ std::make_shared<ax::voxel::VoxelChunk>() }, wall{ std::make_shared<ax::voxel::VoxelChunk>() };
+	for (const auto& [at, id] : blocks) mirror->set(at.x, at.y, at.z, id);
+	for (int y{}; y < 32; ++y)
+		for (int x{}; x < 32; ++x) wall->set(x, y, 16, 1);
+	std::array<ax::IndirectMaterial, 3> materials{};
+	materials[1] = { .colour = { 0.72f, 0.02f, 0.02f }, .kind = ax::IndirectKind::Solid };
+	materials[2] = { .colour = { 0.6f, 0.6f, 0.6f }, .kind = ax::IndirectKind::Solid };
+	auto& indirect{ m_scene.indirect_light() };
+	indirect.set_materials(materials);
+	indirect.set_source([&](ax::voxel::ChunkCoord coord) -> std::shared_ptr<const ax::voxel::VoxelChunk>
+		{ return coord == ax::voxel::ChunkCoord{ 0, 0, 0 } ? mirror : coord.z == -2 ? wall : nullptr; });
+	env.reflectionQuality = 1;
+	int frame{};
+	const auto drawn{ [&]
+	{
+		m_voxels.draw(mesh, glm::dmat4{ 1.0 }, glm::vec3{ 0.0f }, glm::vec3{ 32.0f });
+		return render(frame++ / 60.0);
+	} };
+	m_scene.camera().position = { 16.0, 16.0, 15.9 };
+	for (int n{}; n < 20; ++n) drawn();
+	// Over the edge of a chunk: the chunks at 64 to 96 come in where those of the red wall were.
+	m_scene.camera().position.z = 16.1;
+	std::vector<Image> after{};
+	for (int n{}; n < 20; ++n) after.push_back(drawn());
+	env.reflectionQuality = 0;
+	save(after.front(), "reflection_volume_moved");
+	save(after.back(), "reflection_volume_settled");
+	for (std::size_t n{}; n + 1 < after.size(); ++n)
+	{
+		int wrong{};
+		for (int y{}; y < 128; ++y)
+			for (int x{}; x < 128; ++x)
+			{
+				const auto a{ after[n].at(x, y) }, b{ after.back().at(x, y) };
+				if (std::abs(a[0] - b[0]) + std::abs(a[1] - b[1]) + std::abs(a[2] - b[2]) > 12) ++wrong;
+			}
+		EXPECT_LT(wrong, 20) << "frame " << n << " after the volume moved";
+	}
+	// Nor may what is only now within the volume be there all at once. A red wall 64 blocks behind the camera, on the far side
+	// of what comes in: a fifth of a block's step changes nothing.
+	indirect.set_source([&](ax::voxel::ChunkCoord coord) -> std::shared_ptr<const ax::voxel::VoxelChunk>
+		{ return coord == ax::voxel::ChunkCoord{ 0, 0, 0 } ? mirror : coord.z == 2 ? wall : nullptr; });
+	env.reflectionQuality = 3;
+	m_scene.camera().position.z = 15.9;
+	Image near_side{}, far_side{};
+	for (int n{}; n < 20; ++n) near_side = drawn();
+	m_scene.camera().position.z = 16.1;
+	for (int n{}; n < 20; ++n) far_side = drawn();
+	env.reflectionQuality = 0;
+	int jumped{};
+	for (int y{}; y < 128; ++y)
+		for (int x{}; x < 128; ++x)
+		{
+			const auto a{ near_side.at(x, y) }, b{ far_side.at(x, y) };
+			if (std::abs(a[0] - b[0]) + std::abs(a[1] - b[1]) + std::abs(a[2] - b[2]) > 12) ++jumped;
+		}
+	EXPECT_LT(jumped, 100) << "the reflection jumped as the volume moved";
+	// A source that has to make its chunks first is never asked for one that is not ready, and once it is, it is reflected: a
+	// red wall behind the camera this time.
+	bool made{};
+	int asked{}, early{};
+	const ax::voxel::ChunkCoord behind{ 0, 0, 1 };
+	indirect.set_source([&](ax::voxel::ChunkCoord coord) -> std::shared_ptr<const ax::voxel::VoxelChunk>
+		{
+			if (coord == behind && !made) ++early;
+			return coord == ax::voxel::ChunkCoord{ 0, 0, 0 } ? mirror : coord == behind ? wall : nullptr;
+		},
+		[&](ax::voxel::ChunkCoord coord)
+		{
+			if (coord == behind) ++asked;
+			return coord != behind || made;
+		});
+	indirect.clear();
+	env.reflectionQuality = 1;
+	Image without{}, with{};
+	for (int n{}; n < 20; ++n) without = drawn();
+	EXPECT_EQ(early, 0);
+	EXPECT_GE(asked, 20) << "it is asked about every frame until it is there";
+	made = true;
+	for (int n{}; n < 3; ++n) with = drawn();
+	env.reflectionQuality = 0;
+	EXPECT_LT(without.at(40, 64)[0], without.at(40, 64)[2] + 10) << "the sky";
+	EXPECT_GT(with.at(40, 64)[0], with.at(40, 64)[2] + 40) << "the wall";
+}
+
 TEST_F(SceneRendererTest, GlassAndWaterShowWhatIsBehindThem)
 {
 	material_blocks();
@@ -657,6 +760,64 @@ TEST_F(SceneRendererTest, GpuCullingDrawsTheSameAsCpuCulling)
 	EXPECT_LE(largest, 2);
 	EXPECT_EQ(m_voxels.stats().drawn, cpuDrawn);
 	EXPECT_EQ(m_voxels.stats().culled, 4u);
+}
+
+TEST_F(SceneRendererTest, HeightfieldIsOneSmoothSurface)
+{
+	auto& env{ m_scene.environment() };
+	env.temporalAntiAliasing = false;
+	env.tonemap.autoExposure = false;
+	env.tonemap.bloom = false;
+	env.lightShafts = 0.0f;
+	env.clouds = false;
+	env.shadowDistance = 0.0f;
+	env.sunDirection = glm::normalize(glm::vec3{ 0.6f, 0.6f, 0.2f });
+	env.sunColour = { 2.0f, 2.0f, 2.0f };
+	ax::HeightfieldRenderer heights{};
+	ASSERT_TRUE(heights.init(m_scene));
+	m_scene.add_layer(&heights);
+	using Heights = ax::HeightfieldRenderer;
+	// Two tiles side by side: one long green slope rising to the left, seen from above. It crosses from one to the other.
+	const auto slope{ [](float from)
+	{
+		Heights::Tile tile{};
+		for (int z{}; z < Heights::side; ++z)
+			for (int x{}; x < Heights::side; ++x)
+				tile.vertices.push_back(Heights::pack({ .height = from - static_cast<float>(x) * 0.5f, .normal = glm::normalize(glm::vec3{ 0.5f, 1.0f, 0.0f }),
+					.top = { 0.05f, 0.4f, 0.05f }, .side = { 0.05f, 0.4f, 0.05f } }));
+		tile.low = from - 32.0f;
+		tile.high = from;
+		return tile;
+	} };
+	const auto left{ heights.upload(slope(64.0f)) }, right{ heights.upload(slope(32.0f)) };
+	ASSERT_NE(left, 0u);
+	ASSERT_NE(right, 0u);
+	EXPECT_EQ(heights.upload({}), 0u) << "a tile without its vertices is none";
+	m_scene.camera().position = { 0.0, 150.0, 0.0 };
+	m_scene.camera().pitch = -1.55f;
+	heights.draw(left, { -64.0, 0.0, -32.0 }, 1.0f);
+	heights.draw(right, { 0.0, 0.0, -32.0 }, 1.0f);
+	const auto image{ render() };
+	save(image, "heightfield");
+	int least{ 255 }, most{};
+	for (int x{ 40 }; x < 88; ++x)
+	{
+		const auto pixel{ image.at(x, 64) };
+		EXPECT_GT(pixel[1], pixel[0] + 40) << "not the ground's green at " << x;
+		least = std::min(least, static_cast<int>(pixel[1]));
+		most = std::max(most, static_cast<int>(pixel[1]));
+	}
+	// (Its colour varies a little on purpose; a crack or a facet would stand out.)
+	EXPECT_LT(most - least, 60) << "the slope should be even, over the seam as well";
+	// Gone once released, and its place used again.
+	heights.release(left);
+	EXPECT_EQ(heights.upload(slope(64.0f)), left);
+	heights.release(right);
+	heights.draw(right, { 0.0, 0.0, -32.0 }, 1.0f);
+	const auto empty{ render() };
+	EXPECT_LT(empty.at(80, 64)[1], empty.at(80, 64)[0] + 40) << "a released tile is still drawn";
+	m_scene.remove_layer(&heights);
+	heights.shutdown();
 }
 
 TEST_F(SceneRendererTest, OcclusionCullingLeavesOutOnlyWhatIsHidden)
@@ -2286,6 +2447,108 @@ TEST_F(SceneRendererTest, ReliefUniformMaterialHasNoRandomNoise)
 
 	EXPECT_LE(uniformSpread, 12) << "uniform material with reliefNoise=0 should not show random noise (spread=" << uniformSpread << ")";
 	EXPECT_GE(noisySpread, 40) << "high-grain noisy material should show strong relief shading variation (spread=" << noisySpread << ")";
+}
+
+TEST_F(SceneRendererTest, ReliefOfATurnedMeshTurnsWithIt)
+{
+	// A mesh uploaded with its own occupancy, without the indirect light volume: it has relief, and turned (with the
+	// camera and the sun turned alike) it looks the same. The same mesh without occupancy stays flat.
+	constexpr std::uint32_t texSize{ 16 };
+	constexpr std::size_t layerBytes{ texSize * texSize * 4 };
+	std::vector<std::uint8_t> colours(layerBytes), details(layerBytes);
+	for (std::size_t i{}; i < texSize * texSize; ++i)
+	{
+		colours[i * 4 + 0] = 190; colours[i * 4 + 1] = 190; colours[i * 4 + 2] = 190; colours[i * 4 + 3] = 255;
+		details[i * 4 + 0] = 128; details[i * 4 + 1] = 128; details[i * 4 + 2] = 230; details[i * 4 + 3] = 0;
+	}
+	m_voxels.set_textures(texSize, texSize, 1, colours, details);
+	std::array<ax::VoxelMaterial, 1> mats{};
+	mats[0].relief = 3.0f;
+	mats[0].bevel = 2.0f;
+	mats[0].reliefNoise = 1.0f;
+	mats[0].reliefGrain = 0.5f;
+	m_voxels.set_materials(mats);
+
+	auto chunk{ std::make_shared<ax::voxel::VoxelChunk>() };
+	for (int z{ 14 }; z <= 18; ++z)
+		for (int x{ 14 }; x <= 18; ++x)
+			chunk->set(x, 16, z, 1);
+	std::array<ax::voxel::BlockAppearance, 2> appearance{};
+	appearance[1] = { .layers = { 0, 0, 0, 0, 0, 0 }, .visible = true, .opaque = true };
+	ax::voxel::PaddedBlocks padded{};
+	std::array<const ax::voxel::VoxelChunk*, 27> neighbours{};
+	neighbours[13] = chunk.get();
+	ax::voxel::gather_padded(neighbours, padded);
+	ax::voxel::VoxelMesh voxelMesh{};
+	ax::voxel::mesh_chunk(padded, appearance, voxelMesh);
+	ax::voxel::VoxelOccupancy occupancy{};
+	ax::voxel::pack_occupancy(padded, appearance, { -1, 2, -3 }, occupancy);
+	const auto flat{ m_voxels.upload(voxelMesh) };
+	const auto worn{ m_voxels.upload(voxelMesh, false, &occupancy) };
+	ASSERT_NE(flat, ax::invalid_voxel_mesh);
+	ASSERT_NE(worn, ax::invalid_voxel_mesh);
+
+	auto& env{ m_scene.environment() };
+	env.temporalAntiAliasing = false;
+	env.tonemap.autoExposure = false;
+	env.tonemap.bloom = false;
+	env.clouds = false;
+	env.lightShafts = 0.0f;
+	env.reflections = false;
+	env.ambient = { 0.3f, 0.3f, 0.3f };
+	env.sunColour = { 3.5f, 3.5f, 3.5f };
+	m_scene.indirect_light().enabled = false;
+
+	int frameIndex{ 1 };
+	const auto view{ [&](ax::VoxelMeshId mesh, double angle)
+	{
+		// All turned about the middle of the slab.
+		const glm::dvec3 middle{ 16.5, 17.0, 16.5 };
+		const auto turn{ glm::rotate(glm::dmat4{ 1.0 }, angle, glm::dvec3{ 0.0, 1.0, 0.0 }) };
+		const auto model{ glm::translate(glm::dmat4{ 1.0 }, middle) * turn * glm::translate(glm::dmat4{ 1.0 }, -middle) };
+		const glm::dvec3 eye{ model * glm::dvec4{ 16.5, 18.8, 17.8, 1.0 } };
+		const auto dir{ glm::normalize(middle - eye) };
+		env.sunDirection = glm::vec3{ glm::normalize(glm::dvec3{ turn * glm::dvec4{ 0.6, 0.5, 0.4, 0.0 } }) };
+		m_scene.camera().position = eye;
+		m_scene.camera().yaw = static_cast<float>(std::atan2(-dir.x, -dir.z));
+		m_scene.camera().pitch = static_cast<float>(std::asin(dir.y));
+		Image image{};
+		for (int f{}; f < 3; ++f, ++frameIndex)
+		{
+			m_voxels.draw(mesh, model, glm::vec3{ 0.0f }, glm::vec3{ 32.0f }, 0, false);
+			image = render(static_cast<double>(frameIndex) / 60.0);
+		}
+		return image;
+	} };
+	const auto spread{ [](const Image& image)
+	{
+		int lo{ 255 }, hi{ 0 };
+		for (std::uint32_t y{ 48 }; y < 80; ++y)
+			for (std::uint32_t x{ 48 }; x < 80; ++x)
+			{
+				const int r{ image.at(x, y)[0] };
+				lo = std::min(lo, r);
+				hi = std::max(hi, r);
+			}
+		return hi - lo;
+	} };
+	EXPECT_LE(spread(view(flat, 0.7)), 12) << "without occupancy a turned mesh is flat";
+	const auto straight{ view(worn, 0.0) };
+	EXPECT_GE(spread(straight), 40) << "with it, it has relief";
+	for (const double angle : { 0.7, 2.5 })
+	{
+		const auto turned{ view(worn, angle) };
+		EXPECT_GE(spread(turned), 40);
+		int different{};
+		for (std::uint32_t y{ 48 }; y < 80; ++y)
+			for (std::uint32_t x{ 48 }; x < 80; ++x)
+				if (std::abs(static_cast<int>(straight.at(x, y)[0]) - static_cast<int>(turned.at(x, y)[0])) > 24) ++different;
+		// (Pixels on the edges of the texels may fall either way.)
+		EXPECT_LE(different, 32 * 32 / 12) << "turned by " << angle << " the relief should look the same";
+	}
+	m_voxels.release(flat);
+	m_voxels.release(worn);
+	EXPECT_EQ(m_voxels.upload({}), ax::invalid_voxel_mesh);
 }
 
 TEST_F(SceneRendererTest, ReliefPairedTopAndSideCarveConsistently)

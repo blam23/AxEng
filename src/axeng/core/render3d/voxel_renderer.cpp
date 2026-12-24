@@ -190,9 +190,10 @@ namespace ax
 
 		constexpr auto vertex{ wgpu::ShaderStage::Vertex }, fragment{ wgpu::ShaderStage::Fragment };
 		std::array<wgpu::BindGroupLayoutEntry, 9> entries{};
-		entries[0] = storage_entry(0, vertex);
-		entries[8] = storage_entry(8, vertex);
-		entries[1] = storage_entry(1, vertex);
+		// (Solid faces work out from their quad, per pixel, what is drawn there.)
+		entries[0] = storage_entry(0, vertex | fragment);
+		entries[8] = storage_entry(8, vertex | fragment);
+		entries[1] = storage_entry(1, vertex | fragment);
 		entries[2] = storage_entry(2, vertex | fragment);
 		for (const std::uint32_t binding : { 3u, 4u })
 		{
@@ -241,18 +242,15 @@ namespace ax
 			depth.depthWriteEnabled = wgpu::OptionalBool::True;
 			depth.depthCompare = wgpu::CompareFunction::Greater;
 			wgpu::RenderPipelineDescriptor desc{};
-			desc.label = "VoxelsOpaque";
 			desc.layout = m_device.CreatePipelineLayout(&pipelineLayoutDesc);
 			desc.vertex.module = shader;
-			desc.vertex.entryPoint = "vs_voxel";
+			desc.vertex.entryPoint = "vs_voxel_id_batched";
 			desc.primitive.topology = wgpu::PrimitiveTopology::TriangleList;
 			desc.primitive.frontFace = wgpu::FrontFace::CCW;
 			desc.primitive.cullMode = wgpu::CullMode::Back;
 			desc.depthStencil = &depth;
 			desc.multisample.count = 1;
 			desc.fragment = &fragmentState;
-			m_opaquePipeline = m_device.CreateRenderPipeline(&desc);
-			desc.vertex.entryPoint = "vs_voxel_batched";
 			// A depth-only pre-pass (draw_depth) discards beveled silhouettes and leaves' gaps, so the shading pass runs with
 			// Equal-Z and no discard, preserving full hardware early-Z rejection on occluded terrain behind it.
 			{
@@ -289,13 +287,15 @@ namespace ax
 			}
 			fragmentState.entryPoint = "fs_voxel_scaled";
 			desc.label = "VoxelsScaledBatched";
+			desc.vertex.entryPoint = "vs_voxel_id_batched";
 			m_scaledBatchedPipeline = m_device.CreateRenderPipeline(&desc);
 			fragmentState.entryPoint = "fs_voxel_cutout";
 			desc.label = "VoxelsCutout";
 			desc.vertex.entryPoint = "vs_voxel";
 			m_cutoutPipeline = m_device.CreateRenderPipeline(&desc);
 			desc.label = "VoxelsFarCutoutBatched";
-			desc.vertex.entryPoint = "vs_voxel_batched";
+			desc.vertex.entryPoint = "vs_voxel_sway_id_batched";
+			fragmentState.entryPoint = "fs_voxel_far_cutout";
 			m_farCutoutBatchedPipeline = m_device.CreateRenderPipeline(&desc);
 		}
 		{
@@ -522,7 +522,7 @@ namespace ax
 		set_textures(1, 1, 1, white);
 		set_materials({});
 		grow_pool(s_initial_pool_quads);
-		return m_opaquePipeline != nullptr && m_translucentPipeline != nullptr && m_shadowPipeline != nullptr;
+		return m_cutoutPipeline != nullptr && m_translucentPipeline != nullptr && m_shadowPipeline != nullptr;
 	}
 
 	void VoxelRenderer::shutdown()
@@ -674,13 +674,16 @@ namespace ax
 		}
 	}
 
-	VoxelMeshId VoxelRenderer::upload(const voxel::VoxelMesh& mesh, bool glowFromIndirect)
+	VoxelMeshId VoxelRenderer::upload(const voxel::VoxelMesh& mesh, bool glowFromIndirect, const voxel::VoxelOccupancy* occupancy)
 	{
 		ZoneScopedN("VoxelRenderer::upload");
 		if (mesh.empty()) return invalid_voxel_mesh;
 		const auto quads{ static_cast<std::uint64_t>(mesh.opaque.size() + mesh.translucent.size()) };
+		constexpr auto occupancyQuads{ static_cast<std::uint32_t>(sizeof(voxel::VoxelOccupancy) / s_quad_bytes) };
+		static_assert(sizeof(voxel::VoxelOccupancy) % s_quad_bytes == 0);
+		const auto extra{ occupancy != nullptr && !mesh.opaque.empty() ? occupancyQuads : 0u };
 		std::uint64_t offset{};
-		if (!allocate(quads, offset)) return invalid_voxel_mesh;
+		if (!allocate(quads + extra, offset)) return invalid_voxel_mesh;
 		const auto write{ [&](const wgpu::Buffer& buffer, std::uint64_t at, const void* data, std::size_t count)
 		{
 			if (count > 0) m_queue.WriteBuffer(buffer, at * s_quad_bytes, data, count * s_quad_bytes);
@@ -708,6 +711,7 @@ namespace ax
 		}
 		write(m_pool, offset, grouped.data(), grouped.size());
 		write(m_pool, offset + mesh.opaque.size(), mesh.translucent.data(), mesh.translucent.size());
+		if (extra > 0) write(m_pool, offset + quads, occupancy->data(), extra);
 		if (lit)
 		{
 			write(m_lightPool, offset, groupedLight.data(), groupedLight.size());
@@ -727,7 +731,8 @@ namespace ax
 		const std::uint32_t gen{ (m_nextGeneration++ % 4095u) + 1u };
 		const auto id{ static_cast<VoxelMeshId>((gen << 20) | (slot & 0xFFFFFu)) };
 		m_meshes[slot] = Mesh{ .id = id, .offset = offset, .opaque = static_cast<std::uint32_t>(mesh.opaque.size()),
-			.translucent = static_cast<std::uint32_t>(mesh.translucent.size()), .lit = lit, .glowFromIndirect = glowFromIndirect, .faceStart = faceStart };
+			.translucent = static_cast<std::uint32_t>(mesh.translucent.size()), .lit = lit, .glowFromIndirect = glowFromIndirect,
+			.occupancy = extra, .faceStart = faceStart };
 		// Which texture layers its translucent faces use (to tell panes, which tint the light, from bodies of water).
 		auto& translucentLayers{ m_meshes[slot].translucentLayers };
 		translucentLayers.clear();
@@ -760,7 +765,7 @@ namespace ax
 	{
 		auto* mesh{ mesh_of(id) };
 		if (mesh == nullptr) return;
-		const auto quads{ static_cast<std::uint64_t>(mesh->opaque) + mesh->translucent };
+		const auto quads{ static_cast<std::uint64_t>(mesh->opaque) + mesh->translucent + mesh->occupancy };
 		free_range(mesh->offset, quads);
 		m_poolUsed -= quads;
 		mesh->id = invalid_voxel_mesh;
@@ -1221,6 +1226,11 @@ namespace ax
 				dst.translucent = mesh.translucent;
 				dst.flags = (mesh.lit ? 1u : 0u) | (draw.sway ? 0u : 2u) | (draw.moving ? 4u : 0u) | (mesh.glowFromIndirect ? 8u : 0u)
 					| static_cast<std::uint32_t>(draw.textureShift) << 8;
+				if (mesh.occupancy > 0 && draw.textureShift == 0)
+				{
+					const auto unit{ [&](int axis) { return std::abs(glm::length(glm::vec3{ model[axis] }) - 1.0f) < 1e-3f; } };
+					if (unit(0) && unit(1) && unit(2)) dst.flags |= 16u;
+				}
 				std::memcpy(dst.faceStart, mesh.faceStart.data(), sizeof(dst.faceStart));
 				{
 					// The fade rectangles, camera-relative: x and z are the only ones that matter.
@@ -1351,6 +1361,7 @@ namespace ax
 			if (frame.view == 0) encoder.ClearBuffer(m_counters);
 			wgpu::ComputePassDescriptor passDesc{};
 			passDesc.label = "VoxelCull";
+			passDesc.timestampWrites = frame.timing("GPU ms: 3D voxel cull");
 			auto pass{ encoder.BeginComputePass(&passDesc) };
 			pass.SetPipeline(m_cullPipeline);
 			pass.SetBindGroup(0, frame.shadowFrameGroup);
@@ -1442,6 +1453,7 @@ namespace ax
 		if (!prepare_farthest(v, depth)) return;
 		wgpu::ComputePassDescriptor passDesc{};
 		passDesc.label = "VoxelOcclusion";
+		passDesc.timestampWrites = frame.timing("GPU ms: 3D voxel occlusion");
 		auto pass{ encoder.BeginComputePass(&passDesc) };
 		if (m_occlusionCulling)
 			for (std::uint32_t level{}; level < s_farthest_levels; ++level)
@@ -1540,7 +1552,6 @@ namespace ax
 		const auto start{ std::chrono::steady_clock::now() };
 		auto& v{ view(frame.view) };
 		if (v.sectionCount == 0 || v.group == nullptr) return;
-		pass.SetPipeline(m_opaquePipeline);
 		pass.SetBindGroup(0, frame.frameGroup);
 		pass.SetBindGroup(1, v.group);
 		// Front to back (the sections' order), so early depth rejects hidden faces; solid terrain first (no discard,

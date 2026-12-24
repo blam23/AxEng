@@ -99,6 +99,9 @@ namespace ax
 		// active (0..1): 0 replaces baked block light completely inside the volume; a positive value blends the two so
 		// lighting transitions smoothly across the volume's edge.
 		float blockLightInCascades{ 0.0f };
+		// How much solid voxels inside the indirect light volume are lit by normals taken from the shape of the voxels round
+		// each point rather than their faces' own (0 not at all .. 1): blocks lit as if they were smooth.
+		float softVoxelNormals{ 0.0f };
 		// Screen-space ambient occlusion: up close in the creases of small detail and between blocks, and on coarse scaled
 		// voxel sections (distant terrain), whose baked occlusion is mostly off.
 		bool ambientOcclusion{ true };
@@ -309,6 +312,9 @@ namespace ax
 		// Where this view's camera was last frame (for motion vectors): its position now if there was no last frame.
 		glm::dvec3 previousCameraPosition;
 		double time;
+		// Times a pass of a layer's own under a name (for wgpu's timestampWrites); may be empty.
+		const std::function<const wgpu::PassTimestampWrites*(const char*)>& passTiming;
+		const wgpu::PassTimestampWrites* timing(const char* category) const { return passTiming ? passTiming(category) : nullptr; }
 	};
 
 	class SceneLayer
@@ -563,6 +569,12 @@ namespace ax
 			gpu::TrackedTexture cloudSun{};
 			wgpu::TextureView cloudSunView{};
 			wgpu::BindGroup cloudSunFrameGroup{};
+			// How much cloud is on the way to the sun from places in the clouds (cs_cloud_sun_depth), refreshed a few cells a
+			// frame, or all at once when the last frame's says little (`cloudSunDepthSun`, the sun then; zero for never drawn).
+			gpu::TrackedTexture cloudSunDepth{};
+			wgpu::TextureView cloudSunDepthView{};
+			wgpu::BindGroup cloudSunDepthGroup{};
+			glm::vec3 cloudSunDepthSun{ 0.0f };
 			gpu::TrackedTexture hdr{}, depth{}, surface{}, motion{}, sceneColour{};
 			wgpu::TextureView hdrView{}, depthView{}, surfaceView{}, motionView{}, sceneColourView{};
 			// The clouds and light shafts are drawn at half size, then upsampled over the scene.
@@ -656,6 +668,10 @@ namespace ax
 		static constexpr std::uint32_t cloud_sun_texels{ 512 };
 		wgpu::RenderPipeline m_cloudSunPipeline{};
 		wgpu::BindGroupLayout m_cloudSunFrameLayout{};
+		// Works out the clouds' sun depth (keep in step with cloud_sun_depth_cells and _turns in scene_clouds.wgsl).
+		static constexpr std::uint32_t cloud_sun_depth_cells{ 256 }, cloud_sun_depth_layers{ 32 }, cloud_sun_depth_turns{ 16 };
+		wgpu::ComputePipeline m_cloudSunDepthPipeline{};
+		wgpu::BindGroupLayout m_cloudSunDepthLayout{};
 		// The tiling 3D noise that sculpts them, baked once (scene_cloud_noise.wgsl).
 		static constexpr std::uint32_t cloud_shape_texels{ 128 };
 		static constexpr std::uint32_t cloud_detail_texels{ 64 };

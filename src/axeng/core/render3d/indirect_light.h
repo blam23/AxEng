@@ -57,7 +57,8 @@ namespace ax
 		static constexpr glm::ivec3 size{ 128, 128, 128 };
 		static constexpr glm::ivec3 chunks{ size / voxel::chunk_size };
 		static constexpr std::uint32_t voxel_count{ static_cast<std::uint32_t>(size.x * size.y * size.z) };
-		// Chunks brought into the volume each frame, at most.
+		// Chunks brought into the volume each frame, at most. (Those that come into its reach as the camera moves are empty
+		// until their turn.)
 		static constexpr std::uint32_t uploads_per_frame{ 6 };
 
 		using ChunkSource = std::function<std::shared_ptr<const voxel::VoxelChunk>(voxel::ChunkCoord)>;
@@ -77,7 +78,11 @@ namespace ax
 		// 63 voxels, beyond which rays see the sky.
 		static constexpr std::uint32_t cascade_count{ 6 };
 
-		void set_source(ChunkSource);
+		// `ready` (optional) says whether the source can give a chunk at once. One that it cannot is left empty and asked about
+		// again each frame, so the answer "no" should also set about getting it: for sources that would otherwise have to
+		// make it there and then.
+		using ChunkReady = std::function<bool(voxel::ChunkCoord)>;
+		void set_source(ChunkSource, ChunkReady ready = nullptr);
 		// Indexed by block id (ids past the end are empty).
 		void set_materials(std::span<const IndirectMaterial>);
 		// A chunk changed: brought into the volume again.
@@ -99,6 +104,8 @@ namespace ax
 
 	private:
 		void upload(const voxel::ChunkCoord&);
+		// Empties the chunk's place in the volume.
+		void blank(const voxel::ChunkCoord&);
 		bool init_cascades(const wgpu::BindGroupLayout& shadowFrameLayout, std::string_view commonShader);
 		void encode_cascades(wgpu::ComputePassEncoder&);
 
@@ -119,6 +126,7 @@ namespace ax
 		wgpu::BindGroup m_cascadeGroup{};
 		wgpu::ComputePipeline m_sunPipeline{}, m_visibilityPipeline{}, m_cascadePipeline{}, m_gatherPipeline{};
 		ChunkSource m_source{};
+		ChunkReady m_ready{};
 		std::vector<IndirectMaterial> m_materials{};
 		std::vector<std::uint32_t> m_materialColours{}, m_materialEmission{};
 		// Which chunk each slot of the volume holds, and whether it is up to date.
@@ -126,6 +134,8 @@ namespace ax
 		{
 			voxel::ChunkCoord coord{};
 			bool loaded{ false };
+			// Whether the volume has this chunk in the slot at all, if perhaps not as it is now.
+			bool held{ false };
 		};
 		std::array<Slot, static_cast<std::size_t>(chunks.x * chunks.y * chunks.z)> m_slots{};
 		glm::ivec3 m_origin{};

@@ -310,6 +310,7 @@ namespace ax
 		m_state = {};
 		m_params = {};
 		m_source = nullptr;
+		m_ready = nullptr;
 		m_materials.clear();
 		m_materialColours.clear();
 		m_scratch.clear();
@@ -322,9 +323,10 @@ namespace ax
 		m_device = nullptr;
 	}
 
-	void IndirectLight::set_source(ChunkSource source)
+	void IndirectLight::set_source(ChunkSource source, ChunkReady ready)
 	{
 		m_source = std::move(source);
+		m_ready = std::move(ready);
 		for (auto& slot : m_slots) slot.loaded = false;
 	}
 
@@ -428,6 +430,26 @@ namespace ax
 		}
 	}
 
+	void IndirectLight::blank(const voxel::ChunkCoord& coord)
+	{
+		// (What light a voxel gives off is only read where there is one, so that can stay.)
+		m_scratch.assign(voxel::chunk_volume * 4, 0);
+		wgpu::TexelCopyTextureInfo destination{};
+		destination.texture = m_voxels;
+		for (const std::uint32_t level : { 0u, 2u })
+		{
+			const auto side{ static_cast<std::uint32_t>(voxel::chunk_size) >> level };
+			destination.mipLevel = level;
+			destination.origin = { static_cast<std::uint32_t>(wrap(coord.x, chunks.x)) * side, static_cast<std::uint32_t>(wrap(coord.y, chunks.y)) * side,
+				static_cast<std::uint32_t>(wrap(coord.z, chunks.z)) * side };
+			wgpu::TexelCopyBufferLayout layout{};
+			layout.bytesPerRow = side * 4;
+			layout.rowsPerImage = side;
+			const wgpu::Extent3D extent{ side, side, side };
+			m_queue.WriteTexture(&destination, m_scratch.data(), std::size_t{ side } * side * side * 4, &layout, &extent);
+		}
+	}
+
 	void IndirectLight::update(const glm::dvec3& camera)
 	{
 		ZoneScopedN("IndirectLight::update");
@@ -453,11 +475,24 @@ namespace ax
 		{
 			const auto slotIndex{ static_cast<std::size_t>(wrap(coord.x, chunks.x) + chunks.x * (wrap(coord.z, chunks.z) + chunks.z * wrap(coord.y, chunks.y))) };
 			auto& slot{ m_slots[slotIndex] };
-			if (slot.loaded && slot.coord == coord) continue;
-			if (uploads >= uploads_per_frame) break;
-			upload(coord);
-			slot = { .coord = coord, .loaded = true };
-			++uploads;
+			const bool here{ slot.held && slot.coord == coord };
+			if (slot.loaded && here) continue;
+			// (Asked even when no more can go in this frame, so a source has as long as possible to get it.)
+			const bool ready{ !m_ready || m_ready(coord) };
+			if (ready && uploads < uploads_per_frame)
+			{
+				upload(coord);
+				slot = { .coord = coord, .loaded = true, .held = true };
+				++uploads;
+			}
+			else if (!here)
+			{
+				// It waits its turn. (A chunk that only changed can stay as it was meanwhile.) But one that has just come into
+				// reach finds in its slot what the volume left behind on its other side, which rays would meet: nothing is
+				// better.
+				blank(coord);
+				slot = { .coord = coord, .loaded = false, .held = true };
+			}
 		}
 	}
 

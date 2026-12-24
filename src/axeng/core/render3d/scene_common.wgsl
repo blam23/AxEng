@@ -27,7 +27,7 @@ struct Frame
 	cloudStyle: vec4f,	// x: shadow strength, y: darkness, z: wrapped cloud origin X, w: wrapped cloud origin Z
 	weather: vec4f,	// x: precipitation intensity, y: snow mix, z: inner fade radius, w: lightning intensity
 	lightningPos: vec4f,	// xyz: camera-relative strike top position, w: camera-relative ground Y
-	lightningExtra: vec4f,	// x: bolt seed (0 for sheet only), yzw: unused
+	lightningExtra: vec4f,	// x: bolt seed (0 for sheet only), y: whose turn it is in the clouds' sun depth, z: 1 when all of it is drawn; w: unused
 	starParams: vec4f,	// x: star brightness, y: galaxy brightness, z: shooting star rate, w: fog light (0 dark .. 1 the sky's)
 	starAxis: vec4f,	// xyz: the celestial sphere's axis; w: its turn in radians
 	moonDirection: vec4f,	// xyz: towards the moon; w: its disc cosine
@@ -40,7 +40,7 @@ struct Frame
 	cloudWeather: vec4f,	// xy: the cloud weather map's corner relative to the camera (clouds' space); z: 1 / its span; w: 1 when set
 	precipitationCover: vec4f,	// xy: the precipitation cover's corner relative to the camera (world XZ); z: the camera's world Y; w: 1 when set
 	precipitationSnow: vec4f,	// xy: the snow map's corner relative to the camera (world XZ); z: 1 / its span; w: 1 when set
-	blockLightShape: vec4f,	// x: the block light's hotspot strength, y: the level it starts at, z: blockLightInCascades (SceneEnvironment); w: unused
+	blockLightShape: vec4f,	// x: the block light's hotspot strength, y: the level it starts at, z: blockLightInCascades, w: softVoxelNormals (SceneEnvironment)
 	cloudShape: vec4f,	// x: how far up the deck (a fraction of its thickness) fair-weather clouds' bases sit; yz: the way the weather drifts (world x and z, unit length); w: 1 when the indirect volume holds the voxels round the camera
 	cloudGrid: vec4f,	// xy: the clouds' image's size in pixels; zw: which pixel of every two by two is marched this frame
 };
@@ -109,6 +109,15 @@ fn decode_normal(e: vec2f) -> vec3f
 	n.x += select(t, -t, n.x >= 0.0);
 	n.y += select(t, -t, n.y >= 0.0);
 	return normalize(n);
+}
+
+// The camera-relative place drawn at a pixel, from its fragment position (so vertices need not pass it along: with many
+// small triangles, what they pass costs more than working it out here).
+fn pixel_relative(position: vec4f) -> vec3f
+{
+	let w = 1.0 / position.w;
+	let ndc = position.xy * frame.screen.zw * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0);
+	return (frame.inverseViewProjection * vec4f(ndc * w, frame.camera.w, w)).xyz;
 }
 
 // Screen movement between last frame's clip position and this one's (both unjittered), in texture coordinates: the

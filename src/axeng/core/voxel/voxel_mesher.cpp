@@ -267,6 +267,16 @@ namespace ax::voxel
 		}
 	}
 
+	void pack_occupancy(const PaddedBlocks& blocks, std::span<const BlockAppearance> appearance, ChunkCoord coord, VoxelOccupancy& out)
+	{
+		out.fill(0u);
+		for (std::size_t index{}; index < blocks.size(); ++index)
+			if (const auto block{ blocks[index] }; block < appearance.size() && appearance[block].opaque)
+				out[index / 32] |= 1u << (index % 32);
+		out.back() = (static_cast<std::uint32_t>(coord.x) & 1023u) | (static_cast<std::uint32_t>(coord.y) & 1023u) << 10
+			| (static_cast<std::uint32_t>(coord.z) & 1023u) << 20;
+	}
+
 	void mesh_chunk(const PaddedBlocks& blocks, std::span<const BlockAppearance> appearance, VoxelMesh& out, const PaddedLight* light)
 	{
 		mesh(blocks, appearance, out, light ? light->data() : nullptr, nullptr);

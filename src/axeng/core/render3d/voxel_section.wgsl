@@ -10,7 +10,8 @@ struct Section
 	opaque: u32,	// quad counts
 	translucent: u32,
 	// 1: has light, 2: no sway (scaled or rigid meshes), 4: moving (its shadow is drawn every frame); bits 8..11: the texture
-	// shift (a texture spans 2^shift voxels, for fine meshes: VoxelRenderer::draw_fine).
+	// shift (a texture spans 2^shift voxels, for fine meshes: VoxelRenderer::draw_fine). 16: drawn rigidly at unit scale, with
+	// its own occupancy (voxel::VoxelOccupancy) after its quads, for relief in its own space.
 	flags: u32,
 	// Where each group of opaque quads starts, from the section's first quad: the six faces (+X, -X, +Y, -Y, +Z, -Z), then
 	// the crossed plants; [7] is the opaque count. Culling skips the faces looking away from the view or the sun.

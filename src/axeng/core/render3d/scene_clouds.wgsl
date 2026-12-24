@@ -10,6 +10,9 @@
 @group(1) @binding(1) var cloudShapeNoise: texture_3d<f32>;
 @group(1) @binding(2) var cloudDetailNoise: texture_3d<f32>;
 @group(1) @binding(3) var cloudNoiseSampler: sampler;
+// The clouds' sun depth (cs_cloud_sun_depth): read by the march, written before it.
+@group(1) @binding(4) var cloudSunDepth: texture_3d<f32>;
+@group(1) @binding(5) var cloudSunDepthOut: texture_storage_3d<rgba16float, write>;
 
 // How much light a block of the densest fair-weather cloud takes away.
 const cloud_extinction = 0.10;
@@ -388,14 +391,20 @@ fn cloud_phases(cosTheta: f32) -> vec3f
 		1.0);
 }
 
-// The sun's light reaching a point in the clouds: six steps towards it, each twice the last, so lobes shade one another
-// and whole towers shade what is behind them. Each order of scattering gets through more cloud than the one before.
-fn cloud_sun_energy(p: vec3f, sunDir: vec3f, phases: vec3f, detail: f32) -> f32
+// The way to the sun from a point in the clouds is taken in six steps, each twice the last, so lobes shade one another and
+// whole towers shade what is behind them. The first few are worked out where they are needed; the rest, long and coarse, are
+// kept in a volume and looked up, as they change slowly from place to place.
+const cloud_sun_steps = 6;
+const cloud_sun_near_steps = 3;
+const cloud_sun_first_step = 9.0;
+
+// Cloud passed through (density times blocks) in steps `from` up to `to` on the way to the sun.
+fn cloud_sun_optical(p: vec3f, sunDir: vec3f, start: i32, end: i32, detail: f32) -> f32
 {
 	var optical = 0.0;
-	var reached = 0.0;
-	var stretch = 9.0;
-	for (var i = 0; i < 6; i++)
+	var stretch = cloud_sun_first_step * f32(1u << u32(start));
+	var reached = stretch - cloud_sun_first_step;
+	for (var i = start; i < end; i++)
 	{
 		let sp = p + sunDir * (reached + stretch * 0.5);
 		if (i < 4) { optical += cloud_density(sp, cloud_column_at(sp, false), select(0.0, detail, i < 2)) * stretch; }
@@ -403,7 +412,65 @@ fn cloud_sun_energy(p: vec3f, sunDir: vec3f, phases: vec3f, detail: f32) -> f32
 		reached += stretch;
 		stretch *= 2.0;
 	}
-	optical *= cloud_extinction;
+	return optical;
+}
+
+// The clouds' sun depth volume: for each cell of two grids round the camera, a fine one (r) and a coarse one of cells twice
+// as wide (g), the cloud passed through in the far steps from there. A cell stands for the same place in the clouds' own
+// space for as long as that is within reach (the grids wrap round, and divide the clouds' period), so what it holds stays
+// good as the camera moves, and only a few cells need working out again each frame. Its layers divide the deck's thickness.
+const cloud_sun_depth_cells = vec3f(256.0, 32.0, 256.0);
+const cloud_sun_depth_cell = 32.0;
+// Every how many cells one is worked out each frame.
+const cloud_sun_depth_turns = 16u;
+
+// Camera-relative middle of a cell of the grid with cells of this size.
+fn cloud_sun_depth_place(cell: vec3u, size: f32) -> vec3f
+{
+	let span = size * cloud_sun_depth_cells.x;
+	let xz = (vec2f(cell.xz) + 0.5) * size - frame.cloudStyle.zw;
+	let relative = xz - span * round(xz / span);
+	let raw = (f32(cell.y) + 0.5) / cloud_sun_depth_cells.y * frame.cloudParams.w;
+	return vec3f(relative.x, raw + frame.cloudParams.z - dot(relative, relative) * cloud_curve(), relative.y);
+}
+
+@compute @workgroup_size(4, 4, 4)
+fn cs_cloud_sun_depth(@builtin(global_invocation_id) id: vec3u)
+{
+	// (Every cell at once when all are out of date; otherwise scattered ones, so no edge shows between old and new.)
+	var cell = id;
+	if (frame.lightningExtra.z < 0.5)
+	{
+		cell.x = id.x * cloud_sun_depth_turns + (u32(frame.lightningExtra.y) + id.y * 3u + id.z * 5u) % cloud_sun_depth_turns;
+	}
+	let sunDir = frame.sunDirection.xyz;
+	let fine = cloud_sun_optical(cloud_sun_depth_place(cell, cloud_sun_depth_cell), sunDir, cloud_sun_near_steps, cloud_sun_steps, 0.0);
+	let coarse = cloud_sun_optical(cloud_sun_depth_place(cell, cloud_sun_depth_cell * 2.0), sunDir, cloud_sun_near_steps, cloud_sun_steps, 0.0);
+	textureStore(cloudSunDepthOut, cell, vec4f(fine, coarse, 0.0, 0.0));
+}
+
+// Cloud passed through in the far steps from a camera-relative point.
+fn cloud_sun_far(p: vec3f, sunDir: vec3f) -> f32
+{
+	let away = max(abs(p.x), abs(p.z));
+	let reach = cloud_sun_depth_cell * cloud_sun_depth_cells.x * 0.5;
+	if (away > reach * 1.95) { return cloud_sun_optical(p, sunDir, cloud_sun_near_steps, cloud_sun_steps, 0.0); }
+	let raw = p.y + dot(p.xz, p.xz) * cloud_curve() - frame.cloudParams.z;
+	let half = 0.5 / cloud_sun_depth_cells.y;
+	let xz = (p.xz + frame.cloudStyle.zw) / (cloud_sun_depth_cell * cloud_sun_depth_cells.x);
+	let y = clamp(raw / frame.cloudParams.w, half, 1.0 - half);
+	let fade = smoothstep(0.80, 0.95, away / reach);
+	var optical = 0.0;
+	if (fade < 1.0) { optical += textureSampleLevel(cloudSunDepth, cloudNoiseSampler, vec3f(xz.x, y, xz.y), 0.0).r * (1.0 - fade); }
+	if (fade > 0.0) { optical += textureSampleLevel(cloudSunDepth, cloudNoiseSampler, vec3f(xz.x * 0.5, y, xz.y * 0.5), 0.0).g * fade; }
+	return optical;
+}
+
+// The sun's light reaching a point in the clouds, given their density there (which stands for the first step's: it is so
+// short that they hardly differ). Each order of scattering gets through more cloud than the one before.
+fn cloud_sun_energy(p: vec3f, density: f32, sunDir: vec3f, phases: vec3f, detail: f32) -> f32
+{
+	let optical = (density * cloud_sun_first_step + cloud_sun_optical(p, sunDir, 1, cloud_sun_near_steps, detail) + cloud_sun_far(p, sunDir)) * cloud_extinction;
 	return dot(phases * vec3f(1.0, 0.50, 0.26), exp(-optical * vec3f(1.0, 0.28, 0.06)));
 }
 
@@ -494,9 +561,10 @@ fn fs_clouds(in: CloudOut) -> CloudTargets
 	let growth = max(0.045, pow(max(tExit / max(tEnter, 250.0), 1.0), 1.0 / 60.0) - 1.0);
 	var t = tEnter + dither * clamp(tEnter * growth, 14.0, 60.0);
 	var inCloud = 0;
-	// The sun's light is worked out at every other step in cloud (steps are far shorter than what shades them).
+	// The sun's light is worked out at every other step in cloud (steps are far shorter than what shades them), and every
+	// fourth once most of what is seen is in front.
 	var sunEnergy = 0.0;
-	var sunKnown = false;
+	var sunSteps = 0;
 
 	for (var i = 0; i < 128; i++)
 	{
@@ -518,7 +586,7 @@ fn fs_clouds(in: CloudOut) -> CloudTargets
 		else
 		{
 			inCloud = max(inCloud - 1, 0);
-			sunKnown = false;
+			sunSteps = 0;
 		}
 		let stepLen = min(select(stride, fine, inCloud > 0), tExit - t);
 		if (density > 0.002)
@@ -527,8 +595,12 @@ fn fs_clouds(in: CloudOut) -> CloudTargets
 			// Heavier than the weather the scene is lit for (the environment's darkness), a cloud is darker still: the
 			// sun and sky dim under a storm overhead, but a storm afar is seen under a fair sky.
 			let heavier = max(darkness - frame.cloudStyle.y, 0.0);
-			if (!sunKnown) { sunEnergy = cloud_sun_energy(p, sunDir, phases, detail); }
-			sunKnown = !sunKnown;
+			if (sunSteps == 0)
+			{
+				sunEnergy = cloud_sun_energy(p, density, sunDir, phases, detail);
+				sunSteps = select(4, 2, transmittance > 0.35);
+			}
+			sunSteps -= 1;
 			let direct = frame.sunColour.rgb * sunEnergy
 				* ((1.45 - darkness * 0.45) * (1.0 - heavier * 0.8) * sunLift);
 
