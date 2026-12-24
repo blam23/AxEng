@@ -94,12 +94,57 @@ fn scatter(@builtin(global_invocation_id) id: vec3u)
 	textureStore(fogOut, id.xy, vec4f(light, through));
 }
 
+// The group a part belongs to with its style above it, or 0.
+fn group_seen(key: vec2u) -> u32
+{
+	return select(0u, parts[key.x & 0xffffffu].info.y >> 8u, (key.y & keyPart) != 0u);
+}
+
+// Lines round whichever groups are in front, so figures stand clear of the ground and of one another.
+fn outline(id: vec2u, group: u32, distance: f32) -> vec4f
+{
+	let reach = max(1, i32(round(f32(frame.size.y) / 1080.0)));
+	let last = vec2i(frame.size.xy) - 1;
+	var found = vec4f(0.0);
+	var nearest = distance - 1.0;
+	for (var i = 0; i < 8; i++)
+	{
+		let turn = select(i, i + 1, i > 3);
+		let pixel = clamp(vec2i(id) + vec2i(turn % 3 - 1, turn / 3 - 1) * reach, vec2i(0), last);
+		let other = group_seen(textureLoad(seenKeys, pixel, 0).xy);
+		if (other == group || (other >> 20u) == 0u) { continue; }
+		let t = textureLoad(seenDistance, pixel, 0).x;
+		if (t < nearest)
+		{
+			nearest = t;
+			found = frame.styles[(other >> 20u) * 2u];
+		}
+	}
+	return found;
+}
+
+// What a shining surface mirrors: other surfaces in the picture as they look, and the sky.
+fn mirrored(p: vec3f, n: vec3f, d: vec3f) -> vec3f
+{
+	let r = reflect(d, n);
+	let h = trace_volume(p + n * 0.02, r, 480.0, false);
+	if (!h.hit) { return sky(r) + frame.sunColour.rgb * (pow(max(dot(r, frame.sun.xyz), 0.0), 90.0) * 6.0); }
+	let key = volume_key(h.voxel, h.face);
+	let slot = known_face(key);
+	if (slot != noFace) { return faces[slot].shade.rgb; }
+	let s = surface_of(key);
+	return s.colour * frame.skyHorizon.rgb + s.emission;
+}
+
 @compute @workgroup_size(8, 8)
 fn compose(@builtin(global_invocation_id) id: vec3u)
 {
 	if (any(id.xy >= frame.size.xy)) { return; }
 	let key = textureLoad(seenKeys, id.xy, 0).xy;
 	let view = frame.table.z;
+	let distance = textureLoad(seenDistance, id.xy, 0).x;
+	let group = group_seen(key);
+	var p = vec3f(0.0);
 	var colour = frame.background.rgb;
 	if (key.y != 0u)
 	{
@@ -114,6 +159,33 @@ fn compose(@builtin(global_invocation_id) id: vec3u)
 			if (view == 3u) { colour = vec3f(unit(hash_u32(key.x)), unit(hash_u32(key.y)), unit(hash_u32(key.x ^ key.y))); }
 			if (view == 4u) { colour = select(vec3f(0.0), vec3f(1.0, 0.0, 1.0), slot == noFace); }
 		}
+		if (view == 0u)
+		{
+			let ray = pixel_ray(vec2f(id.xy) + 0.5);
+			p = frame.camera.xyz + ray * distance;
+			let normal = face_normal(key_face(key));
+			if (group != 0u)
+			{
+				let style = group >> 20u;
+				if (style != 0u)
+				{
+					let look = frame.styles[style * 2u + 1u];
+					let s = surface_of(key);
+					let facing = 0.45 + 0.35 * max(s.normal.y, 0.0) + 0.45 * max(dot(s.normal, -frame.forward.xyz), 0.0);
+					colour = colour * look.x + s.colour * (look.y * facing / frame.finish.x);
+				}
+			}
+			else if ((key.y & keyPart) == 0u && ((key.y >> 10u) & 255u) == 0u)
+			{
+				let gloss = palette[volume_material(key_voxel(key))].emission.w;
+				if (gloss > 0.0)
+				{
+					let d = normalize(ray);
+					let grazing = pow(1.0 - max(dot(normal, -d), 0.0), 4.0);
+					colour = mix(colour, mirrored(p, normal, d), gloss * (0.35 + 0.65 * grazing));
+				}
+			}
+		}
 	}
 	if (frame.fog.x > 0.0 && view == 0u)
 	{
@@ -124,6 +196,15 @@ fn compose(@builtin(global_invocation_id) id: vec3u)
 			+ textureSampleLevel(fogTexture, linearSampler, uv + t * vec2f(-1.0, 1.0), 0.0)
 			+ textureSampleLevel(fogTexture, linearSampler, uv + t * vec2f(1.0, 1.0), 0.0));
 		colour = colour * fog.a + fog.rgb;
+	}
+	if (view == 0u)
+	{
+		let aside = (vec2f(id.xy) + 0.5) / vec2f(frame.size.xy) * 2.0 - 1.0;
+		colour *= 1.0 - frame.finish.y * smoothstep(0.35, 1.9, dot(aside, aside));
+		// Over everything that light does, so they read the same in the dark and under a hundred flashes.
+		if (key.y != 0u && (key.y & keyPart) == 0u) { colour = paint_marks(colour, p, select(0.5, 1.0, key_face(key) == 3u)); }
+		let line = outline(id.xy, group, distance);
+		colour = mix(colour, line.rgb / frame.finish.x, line.a);
 	}
 	textureStore(colourOut, id.xy, vec4f(colour, 1.0));
 }

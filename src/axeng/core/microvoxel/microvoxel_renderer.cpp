@@ -28,6 +28,9 @@ namespace
 	constexpr unsigned char s_pixel_shader[] = {
 #embed "mv_pixels.wgsl"
 	};
+	constexpr unsigned char s_mark_shader[] = {
+#embed "mv_marks.wgsl"
+	};
 	constexpr unsigned char s_steady_shader[] = {
 #embed "mv_steady.wgsl"
 	};
@@ -42,7 +45,7 @@ namespace
 	constexpr auto s_hdr{ wgpu::TextureFormat::RGBA16Float };
 	constexpr glm::ivec3 s_mover_cells{ 320, 64, 320 };
 	constexpr std::uint64_t s_mover_words{ 217600 }, s_mover_colours{ 320ull * 64 * 320 };
-	constexpr std::uint32_t s_light_cell_words{ 32 };
+	constexpr std::uint32_t s_light_cell_words{ 32 }, s_mark_cell_words{ 24 };
 	constexpr std::size_t s_max_edits{ 8 };
 	constexpr std::uint32_t s_edit_frames{ 24 };
 
@@ -56,8 +59,17 @@ namespace
 		glm::uvec4 size, lightGrid, table;
 		glm::vec4 limits;
 		std::array<glm::vec4, s_max_edits> edits;
+		std::array<glm::vec4, 3> cuts;
+		glm::vec4 finish;
+		std::array<glm::vec4, 32> styles;
 	};
-	static_assert(sizeof(FrameGpu) == 28 * 16);
+	static_assert(sizeof(FrameGpu) == 64 * 16);
+
+	struct MarkGpu
+	{
+		glm::vec4 centre, way, colour;
+		glm::uvec4 look;
+	};
 
 	struct PartGpu
 	{
@@ -251,6 +263,7 @@ bool ax::microvoxel::Renderer::init(const wgpu::Device& device, const wgpu::Queu
 	for (auto& buffer : m_partBuffers) buffer = create_buffer(device, "Microvoxel parts", max_parts * sizeof(PartGpu), Storage);
 	m_moverBuffer = create_buffer(device, "Microvoxel movers", (s_mover_words + s_mover_colours) * 4, Storage);
 	m_lightBuffer = create_buffer(device, "Microvoxel lights", max_lights * sizeof(LightGpu), Storage);
+	m_markBuffer = create_buffer(device, "Microvoxel marks", max_marks * sizeof(MarkGpu), Storage);
 	m_checkBuffer = create_buffer(device, "Microvoxel face checks", m_faceCapacity * 4ull, Storage);
 	m_keyBuffer = create_buffer(device, "Microvoxel face keys", m_faceCapacity * 16ull, Storage);
 	m_faceBuffer = create_buffer(device, "Microvoxel faces", m_faceCapacity * 96ull, Storage);
@@ -290,7 +303,7 @@ bool ax::microvoxel::Renderer::init(const wgpu::Device& device, const wgpu::Queu
 	m_collectLayout = create_layout(device, "Microvoxel collect", { texture_entry(4, Sample::Uint) });
 	m_scatterLayout = create_layout(device, "Microvoxel scatter", { texture_entry(5, Sample::UnfilterableFloat), storage_entry(6, s_hdr) });
 	m_composeLayout = create_layout(device, "Microvoxel compose", { texture_entry(4, Sample::Uint), texture_entry(7, Sample::Float),
-		sampler_entry(8), storage_entry(9, s_hdr) });
+		texture_entry(5, Sample::UnfilterableFloat), sampler_entry(8), storage_entry(9, s_hdr), buffer_entry(10, ReadOnlyStorage), buffer_entry(11, ReadOnlyStorage) });
 	m_steadyLayout = create_layout(device, "Microvoxel steady", { buffer_entry(0, ReadOnlyStorage), texture_entry(1, Sample::Uint),
 		texture_entry(2, Sample::UnfilterableFloat), texture_entry(3, Sample::Float), texture_entry(4, Sample::Float), sampler_entry(5),
 		storage_entry(6, s_hdr) });
@@ -311,7 +324,7 @@ bool ax::microvoxel::Renderer::init(const wgpu::Device& device, const wgpu::Queu
 	const auto common{ text(s_common) };
 	m_splat = compute(create_shader(device, joined({ common, text(s_splat_shader) }), "Microvoxel splat"),
 		create_pipeline_layout(device, { m_sceneLayout, m_splatLayout }), "splat", "GPU ms: mv mover grid");
-	const auto pixels{ create_shader(device, joined({ common, text(s_face_shader), text(s_pixel_shader) }), "Microvoxel pixels") };
+	const auto pixels{ create_shader(device, joined({ common, text(s_face_shader), text(s_mark_shader), text(s_pixel_shader) }), "Microvoxel pixels") };
 	const auto faceLayout{ create_pipeline_layout(device, { m_sceneLayout, m_faceLayout }) };
 	const auto knownLayout{ create_pipeline_layout(device, { m_sceneLayout, m_knownLayout }) };
 	m_see = compute(pixels, create_pipeline_layout(device, { m_sceneLayout, m_knownLayout, m_seeLayout }), "see", "GPU ms: mv world rays");
@@ -395,7 +408,7 @@ bool ax::microvoxel::Renderer::init(const wgpu::Device& device, const wgpu::Queu
 void ax::microvoxel::Renderer::set_material(MaterialId id, const Material& material)
 {
 	m_palette[id * 2u] = glm::vec4{ material.colour, material.variation };
-	m_palette[id * 2u + 1u] = glm::vec4{ material.emission, 0.0f };
+	m_palette[id * 2u + 1u] = glm::vec4{ material.emission, material.gloss };
 	m_paletteStale = true;
 }
 
@@ -524,6 +537,8 @@ void ax::microvoxel::Renderer::upload_volume()
 			m_lightCells = (glm::uvec2{ m_volume->size().x, m_volume->size().z } + cell - 1u) / cell;
 			m_lightCellData.assign(static_cast<std::size_t>(m_lightCells.x) * m_lightCells.y * s_light_cell_words, 0);
 			m_lightCellBuffer = create_buffer(m_device, "Microvoxel light cells", m_lightCellData.size() * 4, Storage);
+			m_markCellData.assign(static_cast<std::size_t>(m_lightCells.x) * m_lightCells.y * s_mark_cell_words, 0);
+			m_markCellBuffer = create_buffer(m_device, "Microvoxel mark cells", m_markCellData.size() * 4, Storage);
 			// Faces of another volume mean nothing here.
 			const std::vector<std::uint32_t> zeroes(1u << 18);
 			for (std::uint64_t at{}; at < m_faceCapacity * 4ull; at += zeroes.size() * 4)
@@ -645,6 +660,38 @@ void ax::microvoxel::Renderer::upload_lights()
 	m_stats.lights = static_cast<std::uint32_t>(count);
 }
 
+void ax::microvoxel::Renderer::upload_marks()
+{
+	const auto count{ std::min<std::size_t>(m_marks.size(), max_marks) };
+	if (count == 0) return;
+	std::vector<MarkGpu> marks(count);
+	std::ranges::fill(m_markCellData, 0u);
+	const float cell{ static_cast<float>(std::max(static_cast<std::uint32_t>(m_settings.voxelsPerMetre * 2.0f), 1u)) };
+	const auto limit{ glm::ivec2{ m_lightCells } - 1 };
+	for (std::size_t i{}; i < count; ++i)
+	{
+		const auto& mark{ m_marks[i] };
+		marks[i] = { { mark.centre, std::max(mark.radius, 1.0f) }, { mark.way, mark.width, mark.fill }, { mark.colour, mark.opacity },
+			{ static_cast<std::uint32_t>(mark.shape), static_cast<std::uint32_t>(mark.pattern), 0u, 0u } };
+		const glm::vec2 at{ mark.centre.x, mark.centre.z };
+		glm::vec2 from{ at - mark.radius }, to{ at + mark.radius };
+		if (mark.shape == Mark::Shape::Line)
+		{
+			const auto end{ at + mark.way * mark.radius };
+			from = glm::min(at, end) - mark.width * 0.5f;
+			to = glm::max(at, end) + mark.width * 0.5f;
+		}
+		const auto low{ glm::clamp(glm::ivec2{ glm::floor(from / cell) }, glm::ivec2{ 0 }, limit) }, high{ glm::clamp(glm::ivec2{ glm::floor(to / cell) }, glm::ivec2{ 0 }, limit) };
+		for (int z{ low.y }; z <= high.y; ++z) for (int x{ low.x }; x <= high.x; ++x)
+		{
+			auto* words{ &m_markCellData[(static_cast<std::size_t>(z) * m_lightCells.x + x) * s_mark_cell_words] };
+			if (words[0] < s_mark_cell_words - 1) words[1 + words[0]++] = static_cast<std::uint32_t>(i);
+		}
+	}
+	m_queue.WriteBuffer(m_markBuffer, 0, marks.data(), marks.size() * sizeof(MarkGpu));
+	m_queue.WriteBuffer(m_markCellBuffer, 0, m_markCellData.data(), m_markCellData.size() * 4);
+}
+
 void ax::microvoxel::Renderer::upload_frame(const Target& target)
 {
 	const auto& settings{ m_settings };
@@ -686,6 +733,15 @@ void ax::microvoxel::Renderer::upload_frame(const Target& target)
 	frame.table = { m_faceCapacity / 16 - 1, 3 + std::min(settings.lightRays, 2u), static_cast<std::uint32_t>(settings.debugView), m_edits.size() };
 	frame.limits = { settings.bounceHistory, settings.sunHistory, settings.lightHistory, settings.bounceDistance * settings.voxelsPerMetre };
 	for (std::size_t i{}; i < m_edits.size(); ++i) frame.edits[i] = m_edits[i].ball;
+	for (std::size_t i{}; i < frame.cuts.size(); ++i) frame.cuts[i] = settings.moreCuts[i];
+	m_seconds = std::fmod(m_seconds + settings.frameSeconds, 3600.0f);
+	frame.finish = { std::max(settings.exposure, 1e-3f), settings.vignette, m_seconds, m_marks.empty() ? 0.0f : static_cast<float>(m_lightCells.x) };
+	for (std::size_t i{ 1 }; i < settings.styles.size(); ++i)
+	{
+		const auto& style{ settings.styles[i] };
+		frame.styles[i * 2] = { style.outline, style.strength };
+		frame.styles[i * 2 + 1] = { style.lift, style.fill, 0.0f, 0.0f };
+	}
 	m_queue.WriteBuffer(m_frameBuffer, 0, &frame, sizeof frame);
 
 	const TonemapGpu tonemap{ .op = 1, .encodeSrgb = is_srgb(target.format) ? 0u : 1u, .exposure = settings.exposure, .white = 4.0f,
@@ -730,6 +786,7 @@ void ax::microvoxel::Renderer::create_scene_groups()
 		bind(2, m_lightCellBuffer), bind(3, m_keyBuffer), bind(4, m_faceBuffer), bind(5, m_visibleBuffer), bind(8, m_checkBuffer) });
 	m_knownGroup = create_group(m_device, m_knownLayout, "Microvoxel known faces", { bind(0, m_moverBuffer), bind(1, m_lightBuffer),
 		bind(2, m_lightCellBuffer), bind(4, m_faceBuffer), bind(6, m_keyBuffer), bind(7, m_visibleBuffer), bind(9, m_checkBuffer) });
+	create_target_groups();
 	m_groupsStale = false;
 }
 
@@ -738,7 +795,8 @@ void ax::microvoxel::Renderer::create_target_groups()
 	m_seeGroup = create_group(m_device, m_seeLayout, "Microvoxel see", { bind(0, m_partKeys), bind(1, m_partDepth), bind(2, m_seenKeys), bind(3, m_seenDistance) });
 	m_collectGroup = create_group(m_device, m_collectLayout, "Microvoxel collect", { bind(4, m_seenKeys) });
 	m_scatterGroup = create_group(m_device, m_scatterLayout, "Microvoxel scatter", { bind(5, m_seenDistance), bind(6, m_fog) });
-	m_composeGroup = create_group(m_device, m_composeLayout, "Microvoxel compose", { bind(4, m_seenKeys), bind(7, m_fog), bind(8, m_sampler), bind(9, m_colour) });
+	m_composeGroup = create_group(m_device, m_composeLayout, "Microvoxel compose", { bind(4, m_seenKeys), bind(5, m_seenDistance), bind(7, m_fog), bind(8, m_sampler),
+		bind(9, m_colour), bind(10, m_markBuffer), bind(11, m_markCellBuffer) });
 	for (std::size_t i{}; i < 2; ++i)
 		m_steadyGroups[i] = create_group(m_device, m_steadyLayout, "Microvoxel steady", { bind(0, m_partBuffers[1 - i]), bind(1, m_seenKeys),
 			bind(2, m_seenDistance), bind(3, m_colour), bind(4, m_history[1 - i]), bind(5, m_sampler), bind(6, m_history[i]) });
@@ -788,6 +846,7 @@ void ax::microvoxel::Renderer::encode(wgpu::CommandEncoder& encoder, const Targe
 	resize(target.width, target.height);
 	if (m_groupsStale) create_scene_groups();
 	upload_lights();
+	upload_marks();
 	upload_particles();
 	if (m_partCount > 0)
 	{
@@ -796,7 +855,7 @@ void ax::microvoxel::Renderer::encode(wgpu::CommandEncoder& encoder, const Targe
 		{
 			const auto& part{ m_parts[i] };
 			const auto rows{ glm::transpose(part.transform) };
-			parts[i] = { rows[0], rows[1], rows[2], { part.model, part.generation, static_cast<std::uint32_t>(part.tint.r | part.tint.g << 8 | part.tint.b << 16),
+			parts[i] = { rows[0], rows[1], rows[2], { part.model, part.generation | (part.group & 0xfffffu) << 8 | (part.style & 15u) << 28, static_cast<std::uint32_t>(part.tint.r | part.tint.g << 8 | part.tint.b << 16),
 				(part.castsShadow ? 1u : 0u) | static_cast<std::uint32_t>(std::clamp(part.emission, 0.0f, 4000.0f) * 16.0f) << 8 } };
 		}
 		m_queue.WriteBuffer(m_partBuffers[m_flip], 0, parts.data(), parts.size() * sizeof(PartGpu));

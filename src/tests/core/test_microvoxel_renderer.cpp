@@ -57,7 +57,7 @@ protected:
 		if (!adapter) return;
 		wgpu::Limits limits{};
 		adapter.GetLimits(&limits);
-		if (limits.maxStorageBuffersPerShaderStage < 12) return;
+		if (limits.maxStorageBuffersPerShaderStage < 14) return;
 		wgpu::DeviceDescriptor deviceDesc{};
 		deviceDesc.requiredLimits = &limits;
 		deviceDesc.SetUncapturedErrorCallback(
@@ -317,4 +317,137 @@ TEST_F(MicrovoxelRendererTest, StaysCleanWithEveryEffectAcrossResizes)
 	settings.debugView = DebugView::None;
 	render(20);
 	EXPECT_GT(at(32.0f, 32.0f).sum(), 90);
+}
+
+TEST_F(MicrovoxelRendererTest, MarksShowInTheDarkAndFillUp)
+{
+	auto& settings{ renderer->settings() };
+	settings.sunColour = settings.skyTop = settings.skyHorizon = glm::vec3{ 0.0f };
+	renderer->marks().push_back({ .centre = { 24.0f, 8.0f, 32.0f }, .radius = 10.0f, .colour = { 0.9f, 0.05f, 0.05f } });
+	render(2);
+	const auto empty{ at(24.0f, 34.0f) }, edge{ at(33.2f, 32.0f) };
+	EXPECT_GT(empty.r, 40);
+	EXPECT_GT(edge.r, empty.r + 40) << "the edge should be the clearest part";
+	EXPECT_LT(at(40.0f, 32.0f).sum(), 6);
+	renderer->marks().front().fill = 0.6f;
+	render(2);
+	EXPECT_GT(at(24.0f, 34.0f).r, empty.r + 30);
+	EXPECT_NEAR(at(31.0f, 32.0f).r, empty.r, 30) << "between the fill and the edge";
+
+	// Brightening the scene must not change them.
+	settings.exposure = 4.0f;
+	render(2);
+	EXPECT_NEAR(at(33.2f, 32.0f).r, edge.r, 12);
+	renderer->marks().clear();
+	render(2);
+	EXPECT_LT(at(24.0f, 34.0f).sum(), 6);
+}
+
+TEST_F(MicrovoxelRendererTest, MarksKeepTheirShapes)
+{
+	renderer->settings().sunColour = renderer->settings().skyTop = renderer->settings().skyHorizon = glm::vec3{ 0.0f };
+	const auto lit{ [this](float x, float z) { return at(x, z).g > 30; } };
+	const Mark base{ .centre = { 32.0f, 8.0f, 32.0f }, .colour = { 0.05f, 0.9f, 0.05f } };
+	auto mark{ base };
+	mark.shape = Mark::Shape::Ring;
+	mark.radius = 20.0f;
+	mark.width = 10.0f;
+	renderer->marks() = { mark };
+	render(2);
+	EXPECT_FALSE(lit(32.0f, 32.0f));
+	EXPECT_TRUE(lit(47.0f, 32.0f));
+	EXPECT_FALSE(lit(54.0f, 32.0f));
+
+	mark = base;
+	mark.shape = Mark::Shape::Cone;
+	mark.radius = 18.0f;
+	mark.way = { 1.0f, 0.0f };
+	mark.width = 1.4f;
+	renderer->marks() = { mark };
+	render(2);
+	EXPECT_TRUE(lit(44.0f, 32.0f));
+	EXPECT_FALSE(lit(20.0f, 32.0f));
+	EXPECT_FALSE(lit(34.0f, 44.0f));
+
+	mark = base;
+	mark.shape = Mark::Shape::Line;
+	mark.radius = 18.0f;
+	mark.way = { 0.0f, 1.0f };
+	mark.width = 8.0f;
+	renderer->marks() = { mark };
+	render(2);
+	EXPECT_TRUE(lit(32.0f, 44.0f));
+	EXPECT_FALSE(lit(32.0f, 26.0f));
+	EXPECT_FALSE(lit(40.0f, 44.0f));
+}
+
+TEST_F(MicrovoxelRendererTest, GroupsHaveALineRoundThemAsAWhole)
+{
+	const auto cube{ renderer->add_model({ .size = glm::ivec3{ 8 }, .voxels = std::vector<MaterialId>(512, s_grey) }) };
+	renderer->settings().styles[1] = { .outline = { 0.95f, 0.05f, 0.05f }, .strength = 1.0f };
+	const auto place{ [&](float x, std::uint32_t group) { renderer->parts().push_back({ .transform = glm::mat4x3{ glm::translate(glm::mat4{ 1.0f }, { x, 10.0f, 28.0f }) }, .model = cube, .group = group, .style = static_cast<std::uint8_t>(group ? 1 : 0) }); } };
+	place(24.0f, 5);
+	place(32.0f, 5);
+	render(2);
+	const auto reddest{ [this](float from, float to)
+	{
+		int most{};
+		for (float x{ from }; x <= to; x += 0.3f) most = std::max(most, at(x, 32.0f).r - at(x, 32.0f).g);
+		return most;
+	} };
+	EXPECT_GT(reddest(21.0f, 24.5f), 80) << "the outside edge";
+	EXPECT_GT(reddest(39.5f, 43.0f), 80);
+	EXPECT_LT(reddest(29.0f, 35.0f), 20) << "none between two parts of one group";
+}
+
+TEST_F(MicrovoxelRendererTest, FillLightShowsAFigureInTheDark)
+{
+	auto& settings{ renderer->settings() };
+	settings.sunColour = settings.skyTop = settings.skyHorizon = glm::vec3{ 0.0f };
+	settings.styles[2] = { .fill = 0.5f };
+	const auto cube{ renderer->add_model({ .size = glm::ivec3{ 8 }, .voxels = std::vector<MaterialId>(512, s_red) }) };
+	renderer->parts().push_back({ .transform = glm::mat4x3{ glm::translate(glm::mat4{ 1.0f }, { 28.0f, 10.0f, 28.0f }) }, .model = cube, .group = 1, .style = 2 });
+	render(2);
+	EXPECT_GT(at(32.0f, 32.0f).r, 60);
+	EXPECT_LT(at(16.0f, 32.0f).sum(), 6);
+}
+
+TEST_F(MicrovoxelRendererTest, ShiningFloorsMirrorWhatStandsOnThem)
+{
+	// Seen from an angle, a red wall shows in the floor before it.
+	volume.fill({ 0, 8, 40 }, { 64, 30, 44 }, s_red);
+	renderer->view() = { .position = { 32.0f, 60.0f, -40.0f }, .forward = glm::normalize(glm::vec3{ 0.0f, -0.7f, 1.0f }), .verticalFov = 0.5f };
+	const auto redness{ [this]
+	{
+		// The picture's middle column, over the floor before the wall.
+		int most{};
+		for (std::size_t y{ 40 }; y < 100; ++y)
+		{
+			const auto* p{ &pixels[(y * s_size + s_size / 2) * 4] };
+			if (p[1] > 25) most = std::max(most, p[0] - p[1]);
+		}
+		return most;
+	} };
+	render();
+	const int plain{ redness() };
+	renderer->set_material(s_grey, { .colour = glm::vec3{ 0.5f }, .variation = 0.0f, .gloss = 0.9f });
+	render();
+	EXPECT_GE(redness(), plain + 8);
+}
+
+TEST_F(MicrovoxelRendererTest, SeveralPlacesCanBeCutOpen)
+{
+	volume.fill({ 0, 40, 0 }, { 64, 42, 64 }, s_red);
+	// Colours alone: under a red roof all the light is red.
+	renderer->settings().debugView = DebugView::Colour;
+	render(2);
+	const auto red{ [this](float x) { return at(x, 32.0f).r > at(x, 32.0f).g * 2; } };
+	EXPECT_TRUE(red(20.0f));
+	renderer->settings().cutCentre = { 20.0f, 8.0f, 32.0f };
+	renderer->settings().cutRadius = 5.0f;
+	renderer->settings().moreCuts[0] = { 44.0f, 8.0f, 32.0f, 5.0f };
+	render(2);
+	EXPECT_FALSE(red(21.0f));
+	EXPECT_FALSE(red(43.0f));
+	EXPECT_TRUE(red(32.0f));
 }

@@ -24,12 +24,15 @@ struct Frame
 	table: vec4u,	// bucket mask, rays a face (3 + lights sampled), debug view, edits
 	limits: vec4f,	// history of bounced light, sun shadows and light shadows (frames); bounce distance
 	edits: array<vec4f, 8>,	// recently changed balls: light there is gathered afresh
+	cuts: array<vec4f, 3>,	// more of `cut`, the first with no radius ending them
+	finish: vec4f,	// exposure, vignette, seconds, cells of marks along x (0 for no marks)
+	styles: array<vec4f, 32>,	// how groups of parts stand out: outline colour and strength; lift, fill light
 };
 
 struct Material
 {
 	colour: vec4f,	// w: how much brightness varies from voxel to voxel
-	emission: vec4f,
+	emission: vec4f,	// w: how much it mirrors
 };
 
 struct Part
@@ -37,7 +40,7 @@ struct Part
 	row0: vec4f,	// part voxels to world voxels: rotation and translation
 	row1: vec4f,
 	row2: vec4f,
-	info: vec4u,	// model, generation, tint, flags (1: seen by light) | emission in 16ths << 8
+	info: vec4u,	// model, generation | group << 8 | style << 28, tint, flags (1: seen by light) | emission in 16ths << 8
 };
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -67,12 +70,24 @@ fn face_normal(face: u32) -> vec3f
 	return vec3f(select(0.0, n, face < 2u), select(0.0, n, (face >> 1u) == 1u), select(0.0, n, face >= 4u));
 }
 
-fn cut_away(voxel: vec3i) -> bool
+fn inside_cut(point: vec3f, cut: vec4f) -> bool
 {
-	let p = vec3f(voxel) + 0.5 - frame.cut.xyz;
+	let p = point - cut.xyz;
 	let along = dot(p, -frame.forward.xyz);
 	let aside = p + frame.forward.xyz * along;
-	return along > 0.0 && p.y > 0.0 && dot(aside, aside) < frame.cut.w * frame.cut.w;
+	return along > 0.0 && p.y > 0.0 && dot(aside, aside) < cut.w * cut.w;
+}
+
+fn cut_away(voxel: vec3i) -> bool
+{
+	let p = vec3f(voxel) + 0.5;
+	if (inside_cut(p, frame.cut)) { return true; }
+	for (var i = 0u; i < 3u; i++)
+	{
+		if (frame.cuts[i].w <= 0.0) { break; }
+		if (inside_cut(p, frame.cuts[i])) { return true; }
+	}
+	return false;
 }
 
 fn safe_direction(d: vec3f) -> vec3f { return select(d, vec3f(1e-6), abs(d) < vec3f(1e-6)); }

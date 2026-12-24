@@ -69,6 +69,22 @@ shrink away on the GPU, up to 65,536 at once, and are lit like any other surface
 they suit only what does not matter to the application. Set `Settings::frameSeconds` to the frame's length. They do not
 cast shadows or meet parts.
 
+### Marks
+`Renderer::marks()` paints areas on the volume's surfaces: circles, rings, cones and lines, each with an edge, a tint and a
+fill that grows from 0 to 1. Fill it again every frame. Marks go on after lighting, fog and exposure, so they look the same
+in the dark and under any number of lights, and they follow the ground wherever it has been broken. `Hatched` tells one
+kind from another without colour, `Glow` is soft light with no edge, and `Dashed` is a turning broken edge. Walls take
+them faintly; parts and particles do not. They cost a list for each 2 m square, 23 marks at most.
+
+### Groups and styles
+Parts with the same `group` are one figure. Its `style` picks an entry of `Settings::styles`: a line round the figure as a
+whole (never between its own parts), a lift to the light it gets, and a little light of its own colour, so that it can be
+told from its neighbours and from the ground in any light. Style 0 is plain.
+
+### Shining materials
+`Material::gloss` mirrors what is round a surface of the volume with one ray a pixel: surfaces in the picture as they look,
+others by their colour alone, and the sky. It costs only the pixels that show such a material. Nothing is see-through.
+
 ### Things to know
 - `note_edit` makes light settle quickly round a change to the volume. Without it, bounced light takes about a second.
 - `cutCentre` / `cutRadius` leave out of the picture what stands between a point and the camera. It still casts shadows.
@@ -76,7 +92,7 @@ cast shadows or meet parts.
 - The view may move and zoom freely. If it turns, call `reset_history`.
 - The face table must hold the faces in view with room to spare: a few hundred thousand at 1440p. Past that, faces are
   drawn with plain ambient light (`DebugView::MissingFaces` shows them).
-- It needs 12 storage buffers a shader stage, more than WebGPU's default of 8, so it does not run in every browser.
+- It needs 14 storage buffers a shader stage, more than WebGPU's default of 8, so it does not run in every browser.
 
 ### Not done yet
 Reflections, transparent materials, automatic exposure, and light reuse between neighbouring faces (ReSTIR).

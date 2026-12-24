@@ -21,6 +21,7 @@ namespace ax::microvoxel
 		glm::vec3 colour{ 0.5f };	// linear
 		float variation{ 0.06f };	// how much brightness varies from voxel to voxel
 		glm::vec3 emission{};
+		float gloss{};	// how much it mirrors what is round it, 0 to 1
 	};
 
 	// A small rigid model: up to 64 voxels a side, x fastest, then z, then y.
@@ -41,6 +42,37 @@ namespace ax::microvoxel
 		glm::u8vec3 tint{ 255 };
 		float emission{ 1.0f };	// scales the materials' emission
 		bool castsShadow{ true };	// false for things that are lights themselves
+		// Parts of one figure share a group (up to 2^20 - 1; 0 for none), drawn in one of Settings::styles: lines go round the
+		// group as a whole.
+		std::uint32_t group{};
+		std::uint8_t style{};
+	};
+
+	// An area painted on the volume's surfaces, over all lighting. See Renderer::marks.
+	struct Mark
+	{
+		enum class Shape : std::uint32_t { Circle, Ring, Cone, Line };
+		// Plain: an edge, a tint, and a stronger one as far as `fill` has got. Hatched: the same with stripes, to tell it from
+		// others without colour. Glow: soft light with no edge. Dashed: a turning broken edge alone.
+		enum class Pattern : std::uint32_t { Plain, Hatched, Glow, Dashed };
+		glm::vec3 centre{};	// voxels; a line starts here
+		float radius{ 10.0f };	// or the length of a line
+		glm::vec2 way{ 0.0f, 1.0f };	// along x and z, of length one: cones and lines
+		float width{};	// a ring's inner radius, a line's width, a cone's whole angle in radians
+		float fill{};	// 0 to 1, outwards or along
+		glm::vec3 colour{ 1.0f };	// as it should look, whatever the exposure
+		float opacity{ 1.0f };
+		Shape shape{};
+		Pattern pattern{};
+	};
+
+	// How a group of parts stands out from what is behind it.
+	struct Style
+	{
+		glm::vec3 outline{};	// as it should look, whatever the exposure
+		float strength{};	// 0 for no line
+		float lift{ 1.0f };	// brightens the light it gets
+		float fill{};	// light of its own colour added, so it can be seen in the dark
 	};
 
 	// See Renderer::add_particles.
@@ -83,6 +115,8 @@ namespace ax::microvoxel
 		// shadow. In voxels; radius 0 for none.
 		glm::vec3 cutCentre{};
 		float cutRadius{};
+		// More of the same, up to three: xyz centre, w radius.
+		std::array<glm::vec4, 3> moreCuts{};
 		float fogDensity{ 0.02f };	// a metre
 		float fogFalloff{ 1.2f };	// metres
 		float fogBase{};	// voxels
@@ -94,6 +128,9 @@ namespace ax::microvoxel
 		float particleGravity{ 220.0f };	// voxels a second, each second
 		bool temporalAntiAliasing{ true };
 		float exposure{ 1.0f }, bloom{ 0.06f }, contrast{ 1.05f }, saturation{ 1.05f };
+		float vignette{};	// darkens the corners, 0 to 1
+		// Part::style picks one; the first is for parts of no style and stays plain.
+		std::array<Style, 16> styles{};
 		DebugView debugView{ DebugView::None };
 	};
 
@@ -130,6 +167,8 @@ namespace ax::microvoxel
 
 		std::vector<Part>& parts() noexcept { return m_parts; }
 		std::vector<PointLight>& lights() noexcept { return m_lights; }
+		// Painted in order, the last on top. Past max_marks, or 23 over one 2 m square, the rest are left out.
+		std::vector<Mark>& marks() noexcept { return m_marks; }
 		View& view() noexcept { return m_view; }
 		Settings& settings() noexcept { return m_settings; }
 
@@ -149,6 +188,7 @@ namespace ax::microvoxel
 		const RendererStats& stats() const noexcept { return m_stats; }
 		static constexpr std::uint32_t max_parts{ 16384 };
 		static constexpr std::uint32_t max_lights{ 1024 };
+		static constexpr std::uint32_t max_marks{ 512 };
 		static constexpr std::uint32_t max_models{ 1024 };
 		static constexpr std::uint32_t max_particles{ 65536 };
 
@@ -164,6 +204,7 @@ namespace ax::microvoxel
 		void upload_particles();
 		void upload_frame(const Target&);
 		void upload_lights();
+		void upload_marks();
 		void resize(std::uint32_t width, std::uint32_t height);
 		void create_scene_groups();
 		void create_target_groups();
@@ -178,6 +219,9 @@ namespace ax::microvoxel
 		std::uint32_t m_brickCapacity{};
 		std::vector<Part> m_parts{};
 		std::vector<PointLight> m_lights{};
+		std::vector<Mark> m_marks{};
+		std::vector<std::uint32_t> m_markCellData{};
+		float m_seconds{};
 		std::array<glm::vec4, 512> m_palette{};
 		bool m_paletteStale{ true }, m_modelsStale{ true }, m_groupsStale{ true };
 		std::vector<std::uint32_t> m_modelHeaders{}, m_modelData{};
@@ -212,7 +256,7 @@ namespace ax::microvoxel
 
 		gpu::TrackedBuffer m_frameBuffer, m_paletteBuffer, m_gridBuffer, m_occupancyBuffer, m_materialBuffer, m_modelBuffer;
 		std::array<gpu::TrackedBuffer, 2> m_partBuffers;
-		gpu::TrackedBuffer m_moverBuffer, m_lightBuffer, m_lightCellBuffer, m_checkBuffer, m_keyBuffer, m_faceBuffer, m_visibleBuffer, m_indirectBuffer;
+		gpu::TrackedBuffer m_moverBuffer, m_lightBuffer, m_lightCellBuffer, m_markBuffer, m_markCellBuffer, m_checkBuffer, m_keyBuffer, m_faceBuffer, m_visibleBuffer, m_indirectBuffer;
 		gpu::TrackedBuffer m_tonemapBuffer, m_exposureBuffer, m_particleBuffer, m_particleStepBuffer;
 
 		gpu::TrackedTexture m_partKeys, m_partDepth, m_seenKeys, m_seenDistance, m_fog, m_colour;
