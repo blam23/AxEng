@@ -269,13 +269,16 @@ fn trace_voxels(origin: vec3f, normal: vec3f, direction: vec3f, maxSteps: i32) -
 			return out;
 		}
 		// A tinted voxel covers part of what is behind it. (Its colour is what it lets through: less than that comes back.)
-		let cover = clamp((voxel.a * 255.0 - 77.0) / 102.0, 0.0, 1.0);
+		let relative = start + direction * t - frame.indirectOffset.xyz;
+		// (Less and less towards the end of the volume's reach: see reflect_scene.)
+		let known = indirect_fade(relative);
+		if (known <= 0.0) { continue; }
+		let cover = clamp((voxel.a * 255.0 - 77.0) / 102.0, 0.0, 1.0) * known;
 		if (cover > 0.02)
 		{
-			let relative = start + direction * t - frame.indirectOffset.xyz;
 			out.veil += out.through * (cover * voxel.rgb * voxel.rgb) * voxel_face_light(relative, n);
 		}
-		out.through *= (1.0 - cover) * voxel.rgb;
+		out.through *= (1.0 - cover) * mix(vec3f(1.0), voxel.rgb, known);
 		if (max(out.through.r, max(out.through.g, out.through.b)) < 0.03)
 		{
 			out.distance = t;
@@ -302,7 +305,12 @@ fn reflect_scene(origin: vec3f, normal: vec3f, direction: vec3f, far: bool, clou
 		else { screen = trace_reflection(origin, direction, cloudShare); }
 		if (!traced || screen.a > 0.98) { return screen; }
 	}
-	let hit = trace_voxels(origin, normal, direction, select(select(320, 170, quality == 2), 64, quality == 1));
+	var hit = trace_voxels(origin, normal, direction, select(select(320, 170, quality == 2), 64, quality == 1));
+	// How much a solid voxel counts: less and less towards the distance from the camera the volume reaches on every side.
+	// Beyond that it holds more on one side than another, and moves on by a chunk at a time: all of a hillside would come and
+	// go at once.
+	let solid = select(0.0, indirect_fade(origin + direction * hit.distance), hit.distance >= 0.0);
+	if (solid <= 0.0) { hit.distance = -1.0; }
 	if (quality > 1)
 	{
 		// What the screen shows has all its detail, and what the volume does not hold (whatever moves, plants, far off): used
@@ -311,13 +319,20 @@ fn reflect_scene(origin: vec3f, normal: vec3f, direction: vec3f, far: bool, clou
 		if (hit.distance < 0.0) { screen = trace_reflection_ex(origin, direction, reach, 36, cloudShare, 0.0); }
 		else { screen = trace_reflection_ex(origin, direction, hit.distance + 1.5, 32, cloudShare, hit.distance + 0.9); }
 	}
-	if (hit.distance < 0.0 && hit.through.g >= 0.999) { return screen; }
-	var behind = sky_colour(direction);
-	if (hit.distance >= 0.0)
+	if (hit.distance < 0.0 && all(hit.through >= vec3f(0.999))) { return screen; }
+	// The light of the voxels met, and how much they hide of what lies beyond them. That is the caller's to say (its sky has
+	// the clouds in it), so what gets past them all is left out of the answer's trust.
+	let sky = sky_colour(direction);
+	var light = hit.veil;
+	if (solid > 0.0)
 	{
 		let relative = origin + direction * hit.distance;
-		behind = hit.colour * voxel_face_light(relative, hit.normal) + hit.glow;
+		let face = hit.colour * voxel_face_light(relative, hit.normal) + hit.glow;
+		light += hit.through * mix(sky, face, exp(-frame.fog.x * hit.distance)) * solid;
 	}
-	let voxels = mix(sky_colour(direction), hit.veil + hit.through * behind, exp(-frame.fog.x * max(hit.distance, 0.0)));
-	return vec4f(mix(voxels, screen.rgb, screen.a), 1.0);
+	let past = max(hit.through.r, max(hit.through.g, hit.through.b)) * (1.0 - solid);
+	// (What gets past is tinted, if it is; the caller's is not, so what it has too much of comes off here, by this sky.)
+	light = max(light - (vec3f(past) - hit.through * (1.0 - solid)) * sky, vec3f(0.0));
+	let trust = screen.a + (1.0 - past) * (1.0 - screen.a);
+	return vec4f((screen.rgb * screen.a + light * (1.0 - screen.a)) / max(trust, 1e-4), trust);
 }

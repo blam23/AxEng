@@ -589,6 +589,108 @@ TEST_F(SceneRendererTest, TracedReflectionsShowWhatIsBehindTheCamera)
 	env.reflectionQuality = 0;
 }
 
+TEST_F(SceneRendererTest, TracedReflectionsNeverShowWhatTheVolumeHasLeftBehind)
+{
+	// The volume of voxels wraps round as the camera moves, and a chunk's worth of it comes into reach at once, over a few
+	// frames. What was in its place before (128 voxels the other way) must not be reflected meanwhile. A mirror ahead, open
+	// sky behind the camera, and far beyond the mirror, where only a stale volume would show it, a red wall.
+	material_blocks();
+	auto& env{ m_scene.environment() };
+	env.temporalAntiAliasing = false;
+	env.lightShafts = 0.0f;
+	env.clouds = false;
+	env.tonemap.autoExposure = false;
+	env.tonemap.bloom = false;
+	env.sunDirection = glm::normalize(glm::vec3{ 0.1f, 0.6f, -0.8f });
+	std::vector<std::pair<glm::ivec3, ax::voxel::BlockId>> blocks{};
+	for (int y{}; y < 32; ++y)
+		for (int x{}; x < 32; ++x) blocks.push_back({ { x, y, 8 }, 2 });
+	const auto mesh{ material_mesh(blocks) };
+	const auto mirror{ std::make_shared<ax::voxel::VoxelChunk>() }, wall{ std::make_shared<ax::voxel::VoxelChunk>() };
+	for (const auto& [at, id] : blocks) mirror->set(at.x, at.y, at.z, id);
+	for (int y{}; y < 32; ++y)
+		for (int x{}; x < 32; ++x) wall->set(x, y, 16, 1);
+	std::array<ax::IndirectMaterial, 3> materials{};
+	materials[1] = { .colour = { 0.72f, 0.02f, 0.02f }, .kind = ax::IndirectKind::Solid };
+	materials[2] = { .colour = { 0.6f, 0.6f, 0.6f }, .kind = ax::IndirectKind::Solid };
+	auto& indirect{ m_scene.indirect_light() };
+	indirect.set_materials(materials);
+	indirect.set_source([&](ax::voxel::ChunkCoord coord) -> std::shared_ptr<const ax::voxel::VoxelChunk>
+		{ return coord == ax::voxel::ChunkCoord{ 0, 0, 0 } ? mirror : coord.z == -2 ? wall : nullptr; });
+	env.reflectionQuality = 1;
+	int frame{};
+	const auto drawn{ [&]
+	{
+		m_voxels.draw(mesh, glm::dmat4{ 1.0 }, glm::vec3{ 0.0f }, glm::vec3{ 32.0f });
+		return render(frame++ / 60.0);
+	} };
+	m_scene.camera().position = { 16.0, 16.0, 15.9 };
+	for (int n{}; n < 20; ++n) drawn();
+	// Over the edge of a chunk: the chunks at 64 to 96 come in where those of the red wall were.
+	m_scene.camera().position.z = 16.1;
+	std::vector<Image> after{};
+	for (int n{}; n < 20; ++n) after.push_back(drawn());
+	env.reflectionQuality = 0;
+	save(after.front(), "reflection_volume_moved");
+	save(after.back(), "reflection_volume_settled");
+	for (std::size_t n{}; n + 1 < after.size(); ++n)
+	{
+		int wrong{};
+		for (int y{}; y < 128; ++y)
+			for (int x{}; x < 128; ++x)
+			{
+				const auto a{ after[n].at(x, y) }, b{ after.back().at(x, y) };
+				if (std::abs(a[0] - b[0]) + std::abs(a[1] - b[1]) + std::abs(a[2] - b[2]) > 12) ++wrong;
+			}
+		EXPECT_LT(wrong, 20) << "frame " << n << " after the volume moved";
+	}
+	// Nor may what is only now within the volume be there all at once. A red wall 64 blocks behind the camera, on the far side
+	// of what comes in: a fifth of a block's step changes nothing.
+	indirect.set_source([&](ax::voxel::ChunkCoord coord) -> std::shared_ptr<const ax::voxel::VoxelChunk>
+		{ return coord == ax::voxel::ChunkCoord{ 0, 0, 0 } ? mirror : coord.z == 2 ? wall : nullptr; });
+	env.reflectionQuality = 3;
+	m_scene.camera().position.z = 15.9;
+	Image near_side{}, far_side{};
+	for (int n{}; n < 20; ++n) near_side = drawn();
+	m_scene.camera().position.z = 16.1;
+	for (int n{}; n < 20; ++n) far_side = drawn();
+	env.reflectionQuality = 0;
+	int jumped{};
+	for (int y{}; y < 128; ++y)
+		for (int x{}; x < 128; ++x)
+		{
+			const auto a{ near_side.at(x, y) }, b{ far_side.at(x, y) };
+			if (std::abs(a[0] - b[0]) + std::abs(a[1] - b[1]) + std::abs(a[2] - b[2]) > 12) ++jumped;
+		}
+	EXPECT_LT(jumped, 100) << "the reflection jumped as the volume moved";
+	// A source that has to make its chunks first is never asked for one that is not ready, and once it is, it is reflected: a
+	// red wall behind the camera this time.
+	bool made{};
+	int asked{}, early{};
+	const ax::voxel::ChunkCoord behind{ 0, 0, 1 };
+	indirect.set_source([&](ax::voxel::ChunkCoord coord) -> std::shared_ptr<const ax::voxel::VoxelChunk>
+		{
+			if (coord == behind && !made) ++early;
+			return coord == ax::voxel::ChunkCoord{ 0, 0, 0 } ? mirror : coord == behind ? wall : nullptr;
+		},
+		[&](ax::voxel::ChunkCoord coord)
+		{
+			if (coord == behind) ++asked;
+			return coord != behind || made;
+		});
+	indirect.clear();
+	env.reflectionQuality = 1;
+	Image without{}, with{};
+	for (int n{}; n < 20; ++n) without = drawn();
+	EXPECT_EQ(early, 0);
+	EXPECT_GE(asked, 20) << "it is asked about every frame until it is there";
+	made = true;
+	for (int n{}; n < 3; ++n) with = drawn();
+	env.reflectionQuality = 0;
+	EXPECT_LT(without.at(40, 64)[0], without.at(40, 64)[2] + 10) << "the sky";
+	EXPECT_GT(with.at(40, 64)[0], with.at(40, 64)[2] + 40) << "the wall";
+}
+
 TEST_F(SceneRendererTest, GlassAndWaterShowWhatIsBehindThem)
 {
 	material_blocks();
