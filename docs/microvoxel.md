@@ -1,0 +1,75 @@
+# Microvoxels
+
+`src/axeng/core/microvoxel/` stores and path traces worlds of very small voxels, with rigid voxel parts moving through
+them. It suits scenes seen from a distance of tens of metres with voxels a few centimetres across. For worlds of large
+blocks seen to the horizon, use the meshed renderer in [voxels.md](voxels.md) and [3d.md](3d.md).
+
+## Volume (`brick_volume.h`)
+
+- `BrickVolume` is a bounded box of voxels, each an 8-bit material (0 is empty), stored as 8x8x8 bricks. Empty bricks and
+  bricks of one material need only their grid entry.
+- `set`, `fill` and `carve` edit it. `carve` removes a ball: a material goes where
+  `power * (1 - (distance / radius)^2)` is at least its hardness, and hardness 255 never breaks.
+- It is integer only, and depends only on the edits and their order, so lockstep simulations can own one.
+  `content_hash` depends only on the content.
+- `dirty()` lists the changed bricks. The renderer uploads and clears them, so only one mirror can follow a volume.
+
+## Renderer (`microvoxel_renderer.h`)
+
+```cpp
+m_renderer.init(window.device(), window.queue());
+m_renderer.set_material(1, { .colour = { 0.3f, 0.3f, 0.3f } });
+m_renderer.set_volume(&m_volume);
+window.get_scene_underlay_event_handler().subscribe([this](const ax::WindowSceneUnderlayEvent& event)
+{
+	m_renderer.view() = { .position = ..., .forward = ..., .verticalFov = 0.42f };	// in voxels
+	m_renderer.encode(event.encoder, { event.target, event.format, event.sampleCount, event.width, event.height },
+		[&event](const char* pass) { return event.window.frame_pass_timing(pass); });
+});
+```
+
+Lengths are in voxels, except where a setting says metres (`Settings::voxelsPerMetre` relates them).
+
+**Light belongs to voxel faces, not pixels.** Every visible face, of the volume or of a part, has an entry in a table
+keyed by its voxel and side. Rays are traced from faces, and what they gather is kept in the entry. There are far fewer
+faces than pixels, and the light neither smears nor starts again as the view moves.
+
+### A frame
+1. **Mover grid:** parts are marked in a coarse grid (about 12.5 cm a cell, 320x64x320) round where the view meets the
+   ground, so they block and bounce light at a cost that hardly depends on how many there are.
+2. **Parts:** a box each, with a trace through the part's voxels in the fragment shader.
+3. **World rays:** one a pixel through the volume, stopping at the parts.
+4. **Collect:** the faces seen are found or added in the table and listed.
+5. **Light rays**, for each listed face: one to the sun, one bounce (and from what it hits to the sun), and up to two to
+   lights.
+6. **Filter:** two passes over neighbouring faces of the same plane.
+7. **Fog**, at a quarter of the resolution, then the picture, temporal anti-aliasing, bloom and tone mapping.
+
+### Lights
+A `PointLight` costs little: each face adds up the unshadowed light of every light in its 2 m cell exactly, and traces
+rays only to find what *share* of it arrives. The share is what is averaged over frames, so a light that flashes shows in
+the same frame. The shadow of a moving light trails by a few frames. A cell holds 31 lights; later ones are left out, so
+list the most important first.
+
+### Parts
+- `Part::transform` must be a rotation and a translation, without scale.
+- A part keeps its light under its place in `parts()`. Keep places stable, and change `generation` when one is reused.
+- Set `castsShadow` to false for a part that stands for a light, or it blocks its own.
+- Models are at most 64 voxels a side.
+
+### Things to know
+- `note_edit` makes light settle quickly round a change to the volume. Without it, bounced light takes about a second.
+- `cutCentre` / `cutRadius` leave out of the picture what stands between a point and the camera. It still casts shadows.
+- The view may move and zoom freely. If it turns, call `reset_history`.
+- The face table must hold the faces in view with room to spare: a few hundred thousand at 1440p. Past that, faces are
+  drawn with plain ambient light (`DebugView::MissingFaces` shows them).
+- It needs 12 storage buffers a shader stage, more than WebGPU's default of 8, so it does not run in every browser.
+
+### Not done yet
+Reflections, transparent materials, automatic exposure, and light reuse between neighbouring faces (ReSTIR).
+
+## Tests
+
+- `test_microvoxel.cpp`: random edits against a plain map, storage, hashes, carving and hardness, dirty lists.
+- `test_microvoxel_renderer.cpp` (needs a D3D12 device): shadows from the volume and from parts, edits, buffer growth,
+  turned and hidden parts, lights and walls, cutting away, and every effect and debug view without GPU errors.
