@@ -1,0 +1,262 @@
+// Shared by every microvoxel pass: the frame's uniforms, the volume, parts and materials, and ray tracing. Lengths are
+// in voxels unless said otherwise.
+
+struct Frame
+{
+	camera: vec4f,	// w: near plane
+	forward: vec4f,
+	right: vec4f,	// w: tangent of half the horizontal field of view
+	up: vec4f,	// w: tangent of half the vertical field of view
+	previousCamera: vec4f,
+	previousTangents: vec4f,	// xy: last frame's; z: 0 when there is no last frame
+	jitter: vec4f,	// xy: this frame's, in clip space
+	sun: vec4f,	// towards the sun; w: tangent of its angular radius
+	sunColour: vec4f,	// light on a surface facing it, over pi; w: voxels a metre
+	skyTop: vec4f,
+	skyHorizon: vec4f,
+	background: vec4f,
+	cut: vec4f,	// what stands between this point and the camera is left out of the picture; w: radius (0 off)
+	fog: vec4f,	// density a metre, height it falls off over (metres), base height (voxels), scatter of lights
+	volume: vec4u,	// size in voxels; w: where macro cells start in `grid`
+	movers: vec4i,	// the coarse grid's origin; w: its cell size
+	size: vec4u,	// width, height, frame, parts
+	lightGrid: vec4u,	// cells along x and z, cell size, lights
+	table: vec4u,	// bucket mask, rays a face (3 + lights sampled), debug view, edits
+	limits: vec4f,	// history of bounced light, sun shadows and light shadows (frames); bounce distance
+	edits: array<vec4f, 8>,	// recently changed balls: light there is gathered afresh
+};
+
+struct Material
+{
+	colour: vec4f,	// w: how much brightness varies from voxel to voxel
+	emission: vec4f,
+};
+
+struct Part
+{
+	row0: vec4f,	// part voxels to world voxels: rotation and translation
+	row1: vec4f,
+	row2: vec4f,
+	info: vec4u,	// model, generation, tint, flags (1: seen by light) | emission in 16ths << 8
+};
+
+@group(0) @binding(0) var<uniform> frame: Frame;
+@group(0) @binding(1) var<uniform> palette: array<Material, 256>;
+@group(0) @binding(2) var<storage, read> grid: array<u32>;	// a brick: 0, uniform | material, or 1 + slot
+@group(0) @binding(3) var<storage, read> occupancy: array<u32>;
+@group(0) @binding(4) var<storage, read> materials: array<u32>;
+@group(0) @binding(5) var<storage, read> models: array<u32>;	// 4 words a model: size, occupancy, materials; then data
+@group(0) @binding(6) var<storage, read> parts: array<Part>;
+
+const uniformBrick = 0x80000000u;
+const noFace = 0xffffffffu;
+const keyValid = 0x40000000u;
+const keyPart = 0x80000000u;
+
+struct Hit
+{
+	t: f32,
+	voxel: vec3i,
+	face: u32,	// axis * 2, + 1 when it faces up the axis
+	hit: bool,
+};
+
+fn face_normal(face: u32) -> vec3f
+{
+	let n = select(-1.0, 1.0, (face & 1u) != 0u);
+	return vec3f(select(0.0, n, face < 2u), select(0.0, n, (face >> 1u) == 1u), select(0.0, n, face >= 4u));
+}
+
+fn cut_away(voxel: vec3i) -> bool
+{
+	let p = vec3f(voxel) + 0.5 - frame.cut.xyz;
+	let along = dot(p, -frame.forward.xyz);
+	let aside = p + frame.forward.xyz * along;
+	return along > 0.0 && p.y > 0.0 && dot(aside, aside) < frame.cut.w * frame.cut.w;
+}
+
+fn safe_direction(d: vec3f) -> vec3f { return select(d, vec3f(1e-6), abs(d) < vec3f(1e-6)); }
+
+// One loop over cells of 32, 8 and 1 voxels: each step crosses the largest empty cell the ray is in.
+fn trace_volume(o: vec3f, direction: vec3f, tMax: f32, cutting: bool) -> Hit
+{
+	let d = safe_direction(direction);
+	let inv = 1.0 / d;
+	let positive = select(vec3i(0), vec3i(1), d > vec3f(0.0));
+	let limit = vec3i(frame.volume.xyz);
+	let bricks = limit / 8;
+	let macros = limit / 32;
+	var out: Hit;
+	out.hit = false;
+	out.t = tMax;
+	// Where the ray enters the volume, and through which side.
+	let sides = (vec3f(select(limit, vec3i(0), positive == vec3i(1))) - o) * inv;
+	let entry = max(sides.x, max(sides.y, sides.z));
+	var t = max(0.0, entry);
+	var axis = select(select(2u, 0u, sides.x >= sides.z), 1u, sides.y >= sides.x && sides.y >= sides.z);
+	var cell = vec3i(floor(o + d * t));
+	// On the side it enters by, rounding must not leave it just outside.
+	if (entry > 0.0) { cell = select(cell, select(limit - 1, vec3i(0), positive == vec3i(1)), vec3u(0u, 1u, 2u) == vec3u(axis)); }
+	for (var i = 0; i < 512; i++)
+	{
+		if (t > tMax || any(cell < vec3i(0)) || any(cell >= limit)) { break; }
+		var size = 1;
+		let m = cell >> vec3u(5u);
+		if (grid[frame.volume.w + u32(m.x + macros.x * (m.z + macros.z * m.y))] == 0u) { size = 32; }
+		else
+		{
+			let b = cell >> vec3u(3u);
+			let brick = grid[u32(b.x + bricks.x * (b.z + bricks.z * b.y))];
+			if (brick == 0u) { size = 8; }
+			else
+			{
+				let l = vec3u(cell & vec3i(7));
+				let bit = l.x + 8u * (l.z + 8u * l.y);
+				var solid = (brick & uniformBrick) != 0u;
+				if (!solid) { solid = (occupancy[(brick - 1u) * 16u + (bit >> 5u)] & (1u << (bit & 31u))) != 0u; }
+				if (solid && cutting) { solid = !cut_away(cell); }
+				if (solid)
+				{
+					out.t = t;
+					out.voxel = cell;
+					out.hit = true;
+					out.face = axis * 2u + select(0u, 1u, d[axis] <= 0.0);
+					break;
+				}
+			}
+		}
+		let lo = cell & vec3i(-size);
+		let exits = (vec3f(lo + positive * size) - o) * inv;
+		let next = min(exits.x, min(exits.y, exits.z));
+		t = max(t, next);
+		cell = clamp(vec3i(floor(o + d * t)), lo, lo + vec3i(size - 1));
+		if (exits.x == next) { axis = 0u; cell.x = select(lo.x - 1, lo.x + size, positive.x == 1); }
+		else if (exits.y == next) { axis = 1u; cell.y = select(lo.y - 1, lo.y + size, positive.y == 1); }
+		else { axis = 2u; cell.z = select(lo.z - 1, lo.z + size, positive.z == 1); }
+	}
+	return out;
+}
+
+fn volume_material(voxel: vec3i) -> u32
+{
+	if (any(voxel < vec3i(0)) || any(voxel >= vec3i(frame.volume.xyz))) { return 0u; }
+	let bricks = vec3i(frame.volume.xyz) / 8;
+	let b = voxel >> vec3u(3u);
+	let brick = grid[u32(b.x + bricks.x * (b.z + bricks.z * b.y))];
+	if (brick == 0u) { return 0u; }
+	if ((brick & uniformBrick) != 0u) { return brick & 255u; }
+	let l = vec3u(voxel & vec3i(7));
+	let index = l.x + 8u * (l.z + 8u * l.y);
+	return (materials[(brick - 1u) * 128u + (index >> 2u)] >> ((index & 3u) * 8u)) & 255u;
+}
+
+fn model_size(model: u32) -> vec3u
+{
+	let packed = models[model * 4u];
+	return vec3u(packed & 255u, (packed >> 8u) & 255u, (packed >> 16u) & 255u);
+}
+
+fn model_solid(model: u32, index: u32) -> bool
+{
+	return (models[models[model * 4u + 1u] + (index >> 5u)] & (1u << (index & 31u))) != 0u;
+}
+
+fn model_material(model: u32, index: u32) -> u32
+{
+	return (models[models[model * 4u + 2u] + (index >> 2u)] >> ((index & 3u) * 8u)) & 255u;
+}
+
+fn part_point(part: Part, p: vec3f) -> vec3f
+{
+	let h = vec4f(p, 1.0);
+	return vec3f(dot(part.row0, h), dot(part.row1, h), dot(part.row2, h));
+}
+
+fn part_vector(part: Part, v: vec3f) -> vec3f
+{
+	return vec3f(dot(part.row0.xyz, v), dot(part.row1.xyz, v), dot(part.row2.xyz, v));
+}
+
+// The rotation's transpose undoes it.
+fn to_part_point(part: Part, p: vec3f) -> vec3f
+{
+	let v = p - vec3f(part.row0.w, part.row1.w, part.row2.w);
+	return part.row0.xyz * v.x + part.row1.xyz * v.y + part.row2.xyz * v.z;
+}
+
+fn hash_u32(v: u32) -> u32
+{
+	let state = v * 747796405u + 2891336453u;
+	let word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+	return (word >> 22u) ^ word;
+}
+
+fn unit(v: u32) -> f32 { return f32(v >> 8u) / 16777216.0; }
+
+fn sky(d: vec3f) -> vec3f
+{
+	return mix(frame.skyHorizon.rgb, frame.skyTop.rgb, sqrt(clamp(d.y, 0.0, 1.0)));
+}
+
+// A key names one face of one voxel, of the volume or of a part.
+struct Surface
+{
+	point: vec3f,	// the face's middle, just off it
+	normal: vec3f,
+	tangent: vec3f,
+	bitangent: vec3f,
+	colour: vec3f,
+	emission: vec3f,
+	part: bool,
+};
+
+fn voxel_tint(seed: u32, variation: f32) -> f32 { return 1.0 + variation * (unit(hash_u32(seed)) - 0.5) * 2.0; }
+
+fn volume_key(voxel: vec3i, face: u32) -> vec2u
+{
+	return vec2u(u32(voxel.x) | (u32(voxel.z) << 16u), u32(voxel.y) | (face << 18u) | keyValid);
+}
+
+fn key_face(key: vec2u) -> u32 { return (key.y >> 18u) & 7u; }
+
+fn key_voxel(key: vec2u) -> vec3i
+{
+	if ((key.y & keyPart) == 0u) { return vec3i(i32(key.x & 0xffffu), i32(key.y & 0x3ffffu), i32(key.x >> 16u)); }
+	let size = model_size(parts[key.x & 0xffffffu].info.x);
+	let index = key.y & 0x3ffffu;
+	return vec3i(i32(index % size.x), i32(index / (size.x * size.z)), i32(index / size.x % size.z));
+}
+
+fn surface_of(key: vec2u) -> Surface
+{
+	var s: Surface;
+	let face = key_face(key);
+	let voxel = key_voxel(key);
+	let local = vec3f(voxel) + 0.5;
+	let n = face_normal(face);
+	let u = select(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), face < 2u);
+	let v = abs(cross(n, u));
+	s.part = (key.y & keyPart) != 0u;
+	if (s.part)
+	{
+		let part = parts[key.x & 0xffffffu];
+		let material = palette[model_material(part.info.x, key.y & 0x3ffffu)];
+		s.point = part_point(part, local + n * 0.52);
+		s.normal = part_vector(part, n);
+		s.tangent = part_vector(part, u);
+		s.bitangent = part_vector(part, v);
+		s.colour = material.colour.rgb * unpack4x8unorm(part.info.z).rgb * voxel_tint(key.y & 0x3ffffu, material.colour.w);
+		s.emission = material.emission.rgb * unpack4x8unorm(part.info.z).rgb * (f32(part.info.w >> 8u) / 16.0);
+	}
+	else
+	{
+		let material = palette[volume_material(voxel)];
+		s.point = local + n * 0.52;
+		s.normal = n;
+		s.tangent = u;
+		s.bitangent = v;
+		s.colour = material.colour.rgb * voxel_tint(key.x ^ ((key.y & 0x3ffffu) * 2654435761u), material.colour.w);
+		s.emission = material.emission.rgb;
+	}
+	return s;
+}

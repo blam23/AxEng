@@ -1,0 +1,212 @@
+#pragma once
+
+#include "axeng/core/microvoxel/brick_volume.h"
+#include "axeng/debug/gpu_memory.h"
+
+#include <glm/glm.hpp>
+#include <webgpu/webgpu_cpp.h>
+
+#include <array>
+#include <cstdint>
+#include <functional>
+#include <optional>
+#include <span>
+#include <string_view>
+#include <vector>
+
+namespace ax::microvoxel
+{
+	struct Material
+	{
+		glm::vec3 colour{ 0.5f };	// linear
+		float variation{ 0.06f };	// how much brightness varies from voxel to voxel
+		glm::vec3 emission{};
+	};
+
+	// A small rigid model: up to 64 voxels a side, x fastest, then z, then y.
+	struct PartModel
+	{
+		glm::ivec3 size{};
+		std::vector<MaterialId> voxels{};
+	};
+
+	// A model placed in the world. `transform` takes the model's voxels to the volume's; its linear part must be a pure
+	// rotation. A part keeps its light from frame to frame under its place in the list, so keep places stable, and change
+	// `generation` when one is given to something else.
+	struct Part
+	{
+		glm::mat4x3 transform{ 1.0f };
+		std::uint32_t model{};
+		std::uint8_t generation{};
+		glm::u8vec3 tint{ 255 };
+		float emission{ 1.0f };	// scales the materials' emission
+		bool castsShadow{ true };	// false for things that are lights themselves
+	};
+
+	struct PointLight
+	{
+		glm::vec3 position{};	// voxels
+		float reach{ 100.0f };	// voxels; the light fades out by here
+		glm::vec3 colour{ 1.0f };	// at a metre
+		float radius{ 2.0f };	// voxels, for the softness of its shadows
+	};
+
+	struct View
+	{
+		glm::vec3 position{};	// voxels
+		glm::vec3 forward{ 0.0f, -1.0f, 0.0f };
+		float verticalFov{ 0.42f };	// radians
+	};
+
+	enum class DebugView : std::uint32_t { None, Light, Colour, Faces, MissingFaces };
+
+	struct Settings
+	{
+		float voxelsPerMetre{ 16.0f };
+		glm::vec3 sunDirection{ -0.5f, 0.75f, 0.25f };	// towards the sun
+		glm::vec3 sunColour{ 3.2f, 2.8f, 2.2f };
+		float sunSoftness{ 0.015f };	// tangent of the sun's angular radius
+		glm::vec3 skyTop{ 0.32f, 0.45f, 0.75f };
+		glm::vec3 skyHorizon{ 0.55f, 0.6f, 0.7f };
+		glm::vec3 background{ 0.01f, 0.01f, 0.015f };
+		// What stands between this point and the camera, within the radius, is left out of the picture but still casts its
+		// shadow. In voxels; radius 0 for none.
+		glm::vec3 cutCentre{};
+		float cutRadius{};
+		float fogDensity{ 0.02f };	// a metre
+		float fogFalloff{ 1.2f };	// metres
+		float fogBase{};	// voxels
+		float fogLight{ 0.35f };	// how much the lights show in it
+		std::uint32_t lightRays{ 2 };	// 0 to 4 for each face
+		float bounceHistory{ 64.0f }, sunHistory{ 6.0f }, lightHistory{ 8.0f };	// frames
+		float bounceDistance{ 24.0f };	// metres
+		bool temporalAntiAliasing{ true };
+		float exposure{ 1.0f }, bloom{ 0.06f }, contrast{ 1.05f }, saturation{ 1.05f };
+		DebugView debugView{ DebugView::None };
+	};
+
+	struct RendererStats
+	{
+		std::uint32_t parts{}, lights{}, uploadedBricks{};
+		std::uint64_t volumeBytes{};
+	};
+
+	// Path traces a brick volume and rigid voxel parts: light is gathered for each visible voxel face rather than each
+	// pixel, and kept with the face. See docs/microvoxel.md. Everything is on the window thread.
+	class Renderer
+	{
+	public:
+		// `faceTableBits`: the table holds 2^bits faces; about four times those in view is comfortable.
+		bool init(const wgpu::Device&, const wgpu::Queue&, std::uint32_t faceTableBits = 20);
+
+		void set_material(MaterialId, const Material&);
+		// Models are kept until clear_models.
+		std::uint32_t add_model(const PartModel&);
+		void clear_models();
+
+		// Mirrors the volume from now on; it must outlive the renderer or the next call. Null for none.
+		void set_volume(BrickVolume*);
+		// Tells the lighting that the volume changed in a ball, so it settles again quickly there.
+		void note_edit(glm::vec3 centre, float radius);
+
+		std::vector<Part>& parts() noexcept { return m_parts; }
+		std::vector<PointLight>& lights() noexcept { return m_lights; }
+		View& view() noexcept { return m_view; }
+		Settings& settings() noexcept { return m_settings; }
+
+		// Forgets last frame, for a cut to another place.
+		void reset_history() noexcept { m_hasHistory = false; }
+
+		struct Target
+		{
+			wgpu::TextureView view{};
+			wgpu::TextureFormat format{};
+			std::uint32_t sampleCount{ 1 }, width{}, height{};
+		};
+		// Timestamp writes for a pass of a category (a string literal), or null: Window::frame_pass_timing fits.
+		using PassTiming = std::function<const wgpu::PassTimestampWrites*(const char*)>;
+		void encode(wgpu::CommandEncoder&, const Target&, const PassTiming& = {});
+
+		const RendererStats& stats() const noexcept { return m_stats; }
+		static constexpr std::uint32_t max_parts{ 16384 };
+		static constexpr std::uint32_t max_lights{ 1024 };
+		static constexpr std::uint32_t max_models{ 1024 };
+
+	private:
+		struct ComputePass
+		{
+			wgpu::ComputePipeline pipeline{};
+			const char* timing{};
+		};
+
+		void upload_volume();
+		void upload_models();
+		void upload_frame(const Target&);
+		void upload_lights();
+		void resize(std::uint32_t width, std::uint32_t height);
+		void create_scene_groups();
+		void create_target_groups();
+		wgpu::RenderPipeline tonemap_pipeline(wgpu::TextureFormat, std::uint32_t samples);
+
+		wgpu::Device m_device{};
+		wgpu::Queue m_queue{};
+		std::uint32_t m_faceCapacity{};
+
+		BrickVolume* m_volume{};
+		bool m_volumeStale{};
+		std::uint32_t m_brickCapacity{};
+		std::vector<Part> m_parts{};
+		std::vector<PointLight> m_lights{};
+		std::array<glm::vec4, 512> m_palette{};
+		bool m_paletteStale{ true }, m_modelsStale{ true }, m_groupsStale{ true };
+		std::vector<std::uint32_t> m_modelHeaders{}, m_modelData{};
+		View m_view{};
+		Settings m_settings{};
+		RendererStats m_stats{};
+
+		struct Edit
+		{
+			glm::vec4 ball{};
+			std::uint32_t until{};
+		};
+		std::vector<Edit> m_edits{};
+
+		std::uint32_t m_frame{ 1000 };
+		bool m_hasHistory{};
+		glm::vec3 m_previousCamera{};
+		glm::vec2 m_previousTangents{};
+		std::uint32_t m_width{}, m_height{}, m_partCount{};
+		std::uint32_t m_flip{};
+
+		gpu::TrackedBuffer m_frameBuffer, m_paletteBuffer, m_gridBuffer, m_occupancyBuffer, m_materialBuffer, m_modelBuffer;
+		std::array<gpu::TrackedBuffer, 2> m_partBuffers;
+		gpu::TrackedBuffer m_moverBuffer, m_lightBuffer, m_lightCellBuffer, m_checkBuffer, m_keyBuffer, m_faceBuffer, m_visibleBuffer, m_indirectBuffer;
+		gpu::TrackedBuffer m_tonemapBuffer, m_exposureBuffer;
+
+		gpu::TrackedTexture m_partKeys, m_partDepth, m_seenKeys, m_seenDistance, m_fog, m_colour;
+		std::array<gpu::TrackedTexture, 2> m_history;
+		std::vector<gpu::TrackedTexture> m_bloom;
+		wgpu::Sampler m_sampler{};
+
+		wgpu::BindGroupLayout m_sceneLayout{}, m_splatLayout{}, m_faceLayout{}, m_knownLayout{}, m_steadyLayout{}, m_postLayout{}, m_tonemapLayout{};
+		wgpu::BindGroupLayout m_seeLayout{}, m_collectLayout{}, m_scatterLayout{}, m_composeLayout{};
+		std::array<wgpu::BindGroup, 2> m_sceneGroups{}, m_steadyGroups{};
+		wgpu::BindGroup m_splatGroup{}, m_faceGroup{}, m_knownGroup{}, m_seeGroup{}, m_collectGroup{}, m_scatterGroup{}, m_composeGroup{};
+		std::vector<wgpu::BindGroup> m_downGroups{}, m_upGroups{};
+		std::array<wgpu::BindGroup, 3> m_tonemapGroups{};
+
+		wgpu::RenderPipeline m_partPipeline{}, m_bloomFirst{}, m_bloomDown{}, m_bloomUp{};
+		ComputePass m_splat{}, m_see{}, m_collect{}, m_sizeDispatch{}, m_light{}, m_filterNear{}, m_filterFar{}, m_scatter{}, m_compose{}, m_steady{};
+		wgpu::ShaderModule m_tonemapShader{};
+		wgpu::PipelineLayout m_tonemapPipelineLayout{};
+		struct TonemapPipeline
+		{
+			wgpu::TextureFormat format{};
+			std::uint32_t samples{};
+			wgpu::RenderPipeline pipeline{};
+		};
+		std::vector<TonemapPipeline> m_tonemapPipelines{};
+		std::vector<std::uint32_t> m_lightCellData{};
+		glm::uvec2 m_lightCells{};
+	};
+}
