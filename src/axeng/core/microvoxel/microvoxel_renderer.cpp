@@ -671,7 +671,7 @@ void ax::microvoxel::Renderer::upload_marks()
 	const auto limit{ glm::ivec2{ m_lightCells } - 1 };
 	for (std::size_t i{}; i < count; ++i)
 	{
-		const auto& mark{ m_marks[i] };
+		const auto& mark{ m_marks[m_marks.size() - count + i] };
 		marks[i] = { { mark.centre, std::max(mark.radius, 1.0f) }, { mark.way, mark.width, mark.fill }, { mark.colour, mark.opacity },
 			{ static_cast<std::uint32_t>(mark.shape), static_cast<std::uint32_t>(mark.pattern), 0u, 0u } };
 		const glm::vec2 at{ mark.centre.x, mark.centre.z };
@@ -686,7 +686,9 @@ void ax::microvoxel::Renderer::upload_marks()
 		for (int z{ low.y }; z <= high.y; ++z) for (int x{ low.x }; x <= high.x; ++x)
 		{
 			auto* words{ &m_markCellData[(static_cast<std::size_t>(z) * m_lightCells.x + x) * s_mark_cell_words] };
-			if (words[0] < s_mark_cell_words - 1) words[1 + words[0]++] = static_cast<std::uint32_t>(i);
+			// Full: the oldest gives way, as the last are the ones on top.
+			if (words[0] == s_mark_cell_words - 1) { std::copy(words + 2, words + s_mark_cell_words, words + 1); --words[0]; }
+			words[1 + words[0]++] = static_cast<std::uint32_t>(i);
 		}
 	}
 	m_queue.WriteBuffer(m_markBuffer, 0, marks.data(), marks.size() * sizeof(MarkGpu));

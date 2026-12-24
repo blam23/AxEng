@@ -343,6 +343,22 @@ TEST_F(MicrovoxelRendererTest, MarksShowInTheDarkAndFillUp)
 	EXPECT_LT(at(24.0f, 34.0f).sum(), 6);
 }
 
+TEST_F(MicrovoxelRendererTest, TheLastMarkShowsOverAnyNumberOfGlows)
+{
+	const Mark glow{ .centre = { 32.0f, 8.0f, 32.0f }, .radius = 24.0f, .colour = { 0.9f, 0.9f, 0.8f }, .pattern = Mark::Pattern::Glow };
+	const Mark last{ .centre = { 32.0f, 8.0f, 32.0f }, .radius = 12.0f, .fill = 1.0f, .colour = { 0.9f, 0.03f, 0.03f }, .opacity = 0.8f };
+	// As many as a square takes with the mark itself, then far more.
+	for (const std::size_t glows : { std::size_t{ 22 }, std::size_t{ 60 }, std::size_t{ Renderer::max_marks + 40 } })
+	{
+		SCOPED_TRACE(glows);
+		renderer->marks().assign(glows, glow);
+		renderer->marks().push_back(last);
+		render(4);
+		EXPECT_GT(at(36.0f, 32.0f).r, at(36.0f, 32.0f).g + 50) << "filled";
+		EXPECT_GT(at(43.4f, 32.0f).r, at(43.4f, 32.0f).g * 2) << "its edge";
+	}
+}
+
 TEST_F(MicrovoxelRendererTest, MarksKeepTheirShapes)
 {
 	renderer->settings().sunColour = renderer->settings().skyTop = renderer->settings().skyHorizon = glm::vec3{ 0.0f };

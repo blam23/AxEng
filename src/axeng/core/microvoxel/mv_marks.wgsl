@@ -37,6 +37,7 @@ fn paint_marks(under: vec3f, p: vec3f, through: f32) -> vec3f
 	let first = (cell.x + across * cell.y) * markCellWords;
 	let count = min(markCells[first], markCellWords - 1u);
 	let seconds = frame.finish.z;
+	var glowing = 0.0;	// how much glow is here already
 	for (var i = 0u; i < count; i++)
 	{
 		let mark = marks[markCells[first + 1u + i]];
@@ -71,7 +72,10 @@ fn paint_marks(under: vec3f, p: vec3f, through: f32) -> vec3f
 			// A soft glow, for ground that is something rather than ground that will be.
 			let drift = mark_noise(p.xz * 0.09 + vec2f(seconds * 0.5, seconds * 0.3)) * 0.6 + mark_noise(p.xz * 0.23 - vec2f(seconds * 0.7, 0.0)) * 0.4;
 			let body = smoothstep(0.0, radius * 0.45, inside);
-			colour += ink * (strength * body * (0.25 + 1.1 * drift * drift));
+			let glow = strength * body * (0.25 + 1.1 * drift * drift);
+			// Each adds less than the one before, so many together do not burn out to white.
+			colour += ink * (glow / (1.0 + 2.0 * glowing));
+			glowing += glow;
 			continue;
 		}
 		let edge = 1.0 - smoothstep(1.6, 2.4, inside);
@@ -93,6 +97,9 @@ fn paint_marks(under: vec3f, p: vec3f, through: f32) -> vec3f
 				cover += 0.2 * smoothstep(0.0, 0.08, stripe) * (1.0 - smoothstep(0.4, 0.48, stripe));
 			}
 			cover = max(max(cover, front * 0.85), edge * 0.95);
+			// Ground too bright to show a colour over is brought down first, all of it from half strength up.
+			let brightest = max(max(colour.r, colour.g), colour.b) * frame.finish.x;
+			colour = mix(colour, colour / max(brightest / 0.2, 1.0), clamp(strength * 2.0, 0.0, 1.0));
 		}
 		colour = mix(colour, ink, clamp(cover * strength, 0.0, 1.0));
 	}

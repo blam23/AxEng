@@ -168,7 +168,7 @@ namespace ax::microvoxel
 
 		std::vector<Part>& parts() noexcept { return m_parts; }
 		std::vector<PointLight>& lights() noexcept { return m_lights; }
-		// Painted in order, the last on top. Past max_marks, or 23 over one 2 m square, the rest are left out.
+		// Painted in order, the last on top. Past max_marks, or 23 over one 2 m square, the first are left out.
 		std::vector<Mark>& marks() noexcept { return m_marks; }
 		View& view() noexcept { return m_view; }
 		Settings& settings() noexcept { return m_settings; }
