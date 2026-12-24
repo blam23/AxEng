@@ -43,6 +43,16 @@ namespace ax::microvoxel
 		bool castsShadow{ true };	// false for things that are lights themselves
 	};
 
+	// See Renderer::add_particles.
+	struct Particle
+	{
+		glm::vec3 position{};	// voxels
+		glm::vec3 velocity{};	// voxels a second
+		float life{ 2.0f };	// seconds
+		float side{ 1.0f };	// voxels
+		MaterialId material{ 1 };
+	};
+
 	struct PointLight
 	{
 		glm::vec3 position{};	// voxels
@@ -80,6 +90,8 @@ namespace ax::microvoxel
 		std::uint32_t lightRays{ 2 };	// 0 to 4 for each face
 		float bounceHistory{ 64.0f }, sunHistory{ 6.0f }, lightHistory{ 8.0f };	// frames
 		float bounceDistance{ 24.0f };	// metres
+		float frameSeconds{ 1.0f / 60.0f };	// how far particles move each frame
+		float particleGravity{ 220.0f };	// voxels a second, each second
 		bool temporalAntiAliasing{ true };
 		float exposure{ 1.0f }, bloom{ 0.06f }, contrast{ 1.05f }, saturation{ 1.05f };
 		DebugView debugView{ DebugView::None };
@@ -87,7 +99,7 @@ namespace ax::microvoxel
 
 	struct RendererStats
 	{
-		std::uint32_t parts{}, lights{}, uploadedBricks{};
+		std::uint32_t parts{}, lights{}, uploadedBricks{}, particles{};
 		std::uint64_t volumeBytes{};
 	};
 
@@ -100,14 +112,21 @@ namespace ax::microvoxel
 		bool init(const wgpu::Device&, const wgpu::Queue&, std::uint32_t faceTableBits = 20);
 
 		void set_material(MaterialId, const Material&);
-		// Models are kept until clear_models.
+		// Models are kept until removed or cleared. A removed one's number goes to a later model, so parts showing it must
+		// change `generation`.
 		std::uint32_t add_model(const PartModel&);
+		void remove_model(std::uint32_t);
+		std::size_t model_count() const noexcept { return m_modelHeaders.size() / 4 - m_freeModels.size(); }
 		void clear_models();
 
 		// Mirrors the volume from now on; it must outlive the renderer or the next call. Null for none.
 		void set_volume(BrickVolume*);
 		// Tells the lighting that the volume changed in a ball, so it settles again quickly there.
 		void note_edit(glm::vec3 centre, float radius);
+
+		// Throws loose voxels into the picture. They fall, bounce off the volume and vanish, on the GPU alone, so nothing can
+		// ask where they went. Past max_particles the oldest go first.
+		void add_particles(std::span<const Particle>);
 
 		std::vector<Part>& parts() noexcept { return m_parts; }
 		std::vector<PointLight>& lights() noexcept { return m_lights; }
@@ -131,6 +150,7 @@ namespace ax::microvoxel
 		static constexpr std::uint32_t max_parts{ 16384 };
 		static constexpr std::uint32_t max_lights{ 1024 };
 		static constexpr std::uint32_t max_models{ 1024 };
+		static constexpr std::uint32_t max_particles{ 65536 };
 
 	private:
 		struct ComputePass
@@ -141,6 +161,7 @@ namespace ax::microvoxel
 
 		void upload_volume();
 		void upload_models();
+		void upload_particles();
 		void upload_frame(const Target&);
 		void upload_lights();
 		void resize(std::uint32_t width, std::uint32_t height);
@@ -160,6 +181,17 @@ namespace ax::microvoxel
 		std::array<glm::vec4, 512> m_palette{};
 		bool m_paletteStale{ true }, m_modelsStale{ true }, m_groupsStale{ true };
 		std::vector<std::uint32_t> m_modelHeaders{}, m_modelData{};
+		struct ModelRange
+		{
+			std::size_t offset{}, words{};
+		};
+		std::vector<ModelRange> m_modelRanges{}, m_freeRanges{}, m_modelUploads{};
+		std::vector<std::uint32_t> m_freeModels{};
+		std::size_t m_modelCapacity{};
+
+		std::vector<Particle> m_newParticles{};
+		std::uint32_t m_nextParticle{}, m_particleCount{};
+		float m_particlesLeft{};	// seconds until the last one is gone
 		View m_view{};
 		Settings m_settings{};
 		RendererStats m_stats{};
@@ -181,7 +213,7 @@ namespace ax::microvoxel
 		gpu::TrackedBuffer m_frameBuffer, m_paletteBuffer, m_gridBuffer, m_occupancyBuffer, m_materialBuffer, m_modelBuffer;
 		std::array<gpu::TrackedBuffer, 2> m_partBuffers;
 		gpu::TrackedBuffer m_moverBuffer, m_lightBuffer, m_lightCellBuffer, m_checkBuffer, m_keyBuffer, m_faceBuffer, m_visibleBuffer, m_indirectBuffer;
-		gpu::TrackedBuffer m_tonemapBuffer, m_exposureBuffer;
+		gpu::TrackedBuffer m_tonemapBuffer, m_exposureBuffer, m_particleBuffer, m_particleStepBuffer;
 
 		gpu::TrackedTexture m_partKeys, m_partDepth, m_seenKeys, m_seenDistance, m_fog, m_colour;
 		std::array<gpu::TrackedTexture, 2> m_history;
@@ -189,14 +221,14 @@ namespace ax::microvoxel
 		wgpu::Sampler m_sampler{};
 
 		wgpu::BindGroupLayout m_sceneLayout{}, m_splatLayout{}, m_faceLayout{}, m_knownLayout{}, m_steadyLayout{}, m_postLayout{}, m_tonemapLayout{};
-		wgpu::BindGroupLayout m_seeLayout{}, m_collectLayout{}, m_scatterLayout{}, m_composeLayout{};
+		wgpu::BindGroupLayout m_seeLayout{}, m_collectLayout{}, m_scatterLayout{}, m_composeLayout{}, m_particleMoveLayout{}, m_particleDrawLayout{};
 		std::array<wgpu::BindGroup, 2> m_sceneGroups{}, m_steadyGroups{};
-		wgpu::BindGroup m_splatGroup{}, m_faceGroup{}, m_knownGroup{}, m_seeGroup{}, m_collectGroup{}, m_scatterGroup{}, m_composeGroup{};
+		wgpu::BindGroup m_splatGroup{}, m_faceGroup{}, m_knownGroup{}, m_seeGroup{}, m_collectGroup{}, m_scatterGroup{}, m_composeGroup{}, m_particleMoveGroup{}, m_particleDrawGroup{};
 		std::vector<wgpu::BindGroup> m_downGroups{}, m_upGroups{};
 		std::array<wgpu::BindGroup, 3> m_tonemapGroups{};
 
-		wgpu::RenderPipeline m_partPipeline{}, m_bloomFirst{}, m_bloomDown{}, m_bloomUp{};
-		ComputePass m_splat{}, m_see{}, m_collect{}, m_sizeDispatch{}, m_light{}, m_filterNear{}, m_filterFar{}, m_scatter{}, m_compose{}, m_steady{};
+		wgpu::RenderPipeline m_partPipeline{}, m_particlePipeline{}, m_bloomFirst{}, m_bloomDown{}, m_bloomUp{};
+		ComputePass m_moveParticles{}, m_splat{}, m_see{}, m_collect{}, m_sizeDispatch{}, m_light{}, m_filterNear{}, m_filterFar{}, m_scatter{}, m_compose{}, m_steady{};
 		wgpu::ShaderModule m_tonemapShader{};
 		wgpu::PipelineLayout m_tonemapPipelineLayout{};
 		struct TonemapPipeline

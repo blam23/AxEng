@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstring>
 #include <string>
+#include <utility>
 
 namespace
 {
@@ -17,6 +18,9 @@ namespace
 	};
 	constexpr unsigned char s_splat_shader[] = {
 #embed "mv_splat.wgsl"
+	};
+	constexpr unsigned char s_particle_shader[] = {
+#embed "mv_particles.wgsl"
 	};
 	constexpr unsigned char s_face_shader[] = {
 #embed "mv_faces.wgsl"
@@ -58,6 +62,12 @@ namespace
 	struct PartGpu
 	{
 		glm::vec4 row0, row1, row2;
+		glm::uvec4 info;
+	};
+
+	struct ParticleGpu
+	{
+		glm::vec4 position, velocity;
 		glm::uvec4 info;
 	};
 
@@ -246,6 +256,8 @@ bool ax::microvoxel::Renderer::init(const wgpu::Device& device, const wgpu::Queu
 	m_faceBuffer = create_buffer(device, "Microvoxel faces", m_faceCapacity * 96ull, Storage);
 	m_visibleBuffer = create_buffer(device, "Microvoxel visible faces", (m_faceCapacity + 8ull) * 4, Storage | CopySrc);
 	m_indirectBuffer = create_buffer(device, "Microvoxel dispatch", 16, Indirect);
+	m_particleBuffer = create_buffer(device, "Microvoxel particles", max_particles * sizeof(ParticleGpu), Storage);
+	m_particleStepBuffer = create_buffer(device, "Microvoxel particle step", 16, Uniform);
 	m_tonemapBuffer = create_buffer(device, "Microvoxel tone map", sizeof(TonemapGpu), Uniform);
 	m_exposureBuffer = create_buffer(device, "Microvoxel exposure", 16, Storage);
 	constexpr std::array<float, 4> exposure{ 1.0f, 1.0f, 1.0f, 0.0f };
@@ -263,6 +275,10 @@ bool ax::microvoxel::Renderer::init(const wgpu::Device& device, const wgpu::Queu
 		buffer_entry(1, wgpu::BufferBindingType::Uniform), buffer_entry(2, ReadOnlyStorage), buffer_entry(3, ReadOnlyStorage),
 		buffer_entry(4, ReadOnlyStorage), buffer_entry(5, ReadOnlyStorage, everywhere), buffer_entry(6, ReadOnlyStorage, everywhere) });
 	m_splatLayout = create_layout(device, "Microvoxel splat", { buffer_entry(0, wgpu::BufferBindingType::Storage) });
+	m_particleMoveLayout = create_layout(device, "Microvoxel particles moving", { buffer_entry(0, wgpu::BufferBindingType::Storage), buffer_entry(1, wgpu::BufferBindingType::Uniform) });
+	m_particleDrawLayout = create_layout(device, "Microvoxel particles", { buffer_entry(2, ReadOnlyStorage, wgpu::ShaderStage::Vertex) });
+	m_particleMoveGroup = create_group(device, m_particleMoveLayout, "Microvoxel particles moving", { bind(0, m_particleBuffer), bind(1, m_particleStepBuffer) });
+	m_particleDrawGroup = create_group(device, m_particleDrawLayout, "Microvoxel particles", { bind(2, m_particleBuffer) });
 	m_faceLayout = create_layout(device, "Microvoxel faces", { buffer_entry(0, ReadOnlyStorage), buffer_entry(1, ReadOnlyStorage),
 		buffer_entry(2, ReadOnlyStorage), buffer_entry(3, wgpu::BufferBindingType::Storage), buffer_entry(4, wgpu::BufferBindingType::Storage),
 		buffer_entry(5, wgpu::BufferBindingType::Storage), buffer_entry(8, wgpu::BufferBindingType::Storage) });
@@ -331,6 +347,17 @@ bool ax::microvoxel::Renderer::init(const wgpu::Device& device, const wgpu::Queu
 		descriptor.depthStencil = &depth;
 		descriptor.fragment = &fragment;
 		m_partPipeline = device.CreateRenderPipeline(&descriptor);
+
+		const auto particles{ create_shader(device, joined({ common, text(s_particle_shader) }), "Microvoxel particles") };
+		m_moveParticles = compute(particles, create_pipeline_layout(device, { m_sceneLayout, m_particleMoveLayout }), "move_particles", "GPU ms: mv particles");
+		fragment.module = particles;
+		fragment.entryPoint = "fs_particle";
+		descriptor.label = "Microvoxel particles";
+		descriptor.layout = create_pipeline_layout(device, { m_sceneLayout, m_particleDrawLayout });
+		descriptor.vertex.module = particles;
+		descriptor.vertex.entryPoint = "vs_particle";
+		descriptor.primitive.cullMode = wgpu::CullMode::None;
+		m_particlePipeline = device.CreateRenderPipeline(&descriptor);
 	}
 	{
 		const auto shader{ create_shader(device, text(s_bloom_shader), "Microvoxel bloom") };
@@ -375,14 +402,26 @@ void ax::microvoxel::Renderer::set_material(MaterialId id, const Material& mater
 std::uint32_t ax::microvoxel::Renderer::add_model(const PartModel& model)
 {
 	const auto count{ static_cast<std::size_t>(model.size.x) * model.size.y * model.size.z };
-	if (m_modelHeaders.size() / 4 >= max_models || glm::any(glm::lessThan(model.size, glm::ivec3{ 1 }))
+	if (model_count() >= max_models || glm::any(glm::lessThan(model.size, glm::ivec3{ 1 }))
 		|| glm::any(glm::greaterThan(model.size, glm::ivec3{ 64 })) || model.voxels.size() != count)
 	{
 		spdlog::error("Microvoxel model of {}x{}x{} with {} voxels refused", model.size.x, model.size.y, model.size.z, model.voxels.size());
 		return 0;
 	}
-	const auto occupancy{ m_modelData.size() }, materials{ occupancy + (count + 31) / 32 };
-	m_modelData.resize(materials + (count + 3) / 4);
+	const auto words{ (count + 31) / 32 + (count + 3) / 4 };
+	// The first gap it fits, or the end.
+	ModelRange range{ .offset = m_modelData.size(), .words = words };
+	const auto gap{ std::ranges::find_if(m_freeRanges, [words](const ModelRange& one) { return one.words >= words; }) };
+	if (gap != m_freeRanges.end())
+	{
+		range.offset = gap->offset;
+		gap->offset += words;
+		gap->words -= words;
+		if (gap->words == 0) m_freeRanges.erase(gap);
+		std::fill_n(m_modelData.begin() + static_cast<std::ptrdiff_t>(range.offset), words, 0u);
+	}
+	else m_modelData.resize(range.offset + words);
+	const auto occupancy{ range.offset }, materials{ occupancy + (count + 31) / 32 };
 	for (std::size_t i{}; i < count; ++i)
 	{
 		if (model.voxels[i] == 0) continue;
@@ -390,23 +429,69 @@ std::uint32_t ax::microvoxel::Renderer::add_model(const PartModel& model)
 		m_modelData[materials + i / 4] |= static_cast<std::uint32_t>(model.voxels[i]) << (i % 4 * 8);
 	}
 	const auto offset{ static_cast<std::uint32_t>(max_models * 4) };
-	m_modelHeaders.insert(m_modelHeaders.end(), { static_cast<std::uint32_t>(model.size.x | model.size.y << 8 | model.size.z << 16),
-		offset + static_cast<std::uint32_t>(occupancy), offset + static_cast<std::uint32_t>(materials), 0u });
+	auto id{ static_cast<std::uint32_t>(m_modelHeaders.size() / 4) };
+	if (m_freeModels.empty())
+	{
+		m_modelHeaders.resize(m_modelHeaders.size() + 4);
+		m_modelRanges.emplace_back();
+	}
+	else
+	{
+		id = m_freeModels.back();
+		m_freeModels.pop_back();
+	}
+	const std::array<std::uint32_t, 4> header{ static_cast<std::uint32_t>(model.size.x | model.size.y << 8 | model.size.z << 16),
+		offset + static_cast<std::uint32_t>(occupancy), offset + static_cast<std::uint32_t>(materials), 0u };
+	std::ranges::copy(header, m_modelHeaders.begin() + id * 4);
+	m_modelRanges[id] = range;
+	m_modelUploads.push_back(range);
 	m_modelsStale = true;
-	return static_cast<std::uint32_t>(m_modelHeaders.size() / 4 - 1);
+	return id;
+}
+
+void ax::microvoxel::Renderer::remove_model(std::uint32_t id)
+{
+	if (id >= m_modelRanges.size() || m_modelRanges[id].words == 0) return;
+	const auto range{ std::exchange(m_modelRanges[id], {}) };
+	m_freeModels.push_back(id);
+	// Kept in order and joined with the gaps beside it.
+	auto at{ std::ranges::lower_bound(m_freeRanges, range.offset, {}, &ModelRange::offset) };
+	at = m_freeRanges.insert(at, range);
+	if (const auto next{ at + 1 }; next != m_freeRanges.end() && at->offset + at->words == next->offset)
+	{
+		at->words += next->words;
+		m_freeRanges.erase(next);
+	}
+	if (at != m_freeRanges.begin())
+		if (const auto before{ at - 1 }; before->offset + before->words == at->offset)
+		{
+			before->words += at->words;
+			m_freeRanges.erase(at);
+		}
 }
 
 void ax::microvoxel::Renderer::clear_models()
 {
 	m_modelHeaders.clear();
 	m_modelData.clear();
+	m_modelRanges.clear();
+	m_freeRanges.clear();
+	m_modelUploads.clear();
+	m_freeModels.clear();
 	m_modelsStale = true;
 }
 
 void ax::microvoxel::Renderer::set_volume(BrickVolume* volume)
 {
+	if (volume && volume->size().y > 1024)
+	{
+		spdlog::error("A microvoxel volume can be at most 1024 voxels high to be drawn");
+		volume = nullptr;
+	}
 	m_volume = volume;
 	m_volumeStale = true;
+	m_newParticles.clear();
+	m_particlesLeft = 0.0f;
 	m_hasHistory = false;
 	m_edits.clear();
 }
@@ -483,11 +568,53 @@ void ax::microvoxel::Renderer::upload_volume()
 void ax::microvoxel::Renderer::upload_models()
 {
 	const auto headerWords{ max_models * 4ull };
-	m_modelBuffer = create_buffer(m_device, "Microvoxel models", (headerWords + m_modelData.size()) * 4, wgpu::BufferUsage::Storage);
+	if (!m_modelBuffer || m_modelData.size() > m_modelCapacity)
+	{
+		m_modelCapacity = m_modelData.size() + m_modelData.size() / 2 + 65536;
+		m_modelBuffer = create_buffer(m_device, "Microvoxel models", (headerWords + m_modelCapacity) * 4, wgpu::BufferUsage::Storage);
+		m_modelUploads.assign(1, { 0, m_modelData.size() });
+		m_groupsStale = true;
+	}
 	if (!m_modelHeaders.empty()) m_queue.WriteBuffer(m_modelBuffer, 0, m_modelHeaders.data(), m_modelHeaders.size() * 4);
-	if (!m_modelData.empty()) m_queue.WriteBuffer(m_modelBuffer, headerWords * 4, m_modelData.data(), m_modelData.size() * 4);
+	for (const auto& range : m_modelUploads)
+		if (range.words > 0) m_queue.WriteBuffer(m_modelBuffer, (headerWords + range.offset) * 4, &m_modelData[range.offset], range.words * 4);
+	m_modelUploads.clear();
 	m_modelsStale = false;
-	m_groupsStale = true;
+}
+
+void ax::microvoxel::Renderer::add_particles(std::span<const Particle> particles)
+{
+	m_newParticles.insert(m_newParticles.end(), particles.begin(), particles.end());
+}
+
+void ax::microvoxel::Renderer::upload_particles()
+{
+	m_particlesLeft -= m_settings.frameSeconds;
+	if (m_particlesLeft <= 0.0f) m_nextParticle = m_particleCount = 0;
+	if (m_newParticles.size() > max_particles) m_newParticles.erase(m_newParticles.begin(), m_newParticles.end() - max_particles);
+	std::vector<ParticleGpu> added;
+	const auto flush{ [&]
+	{
+		if (!added.empty()) m_queue.WriteBuffer(m_particleBuffer, (m_nextParticle - added.size()) * sizeof(ParticleGpu), added.data(), added.size() * sizeof(ParticleGpu));
+		added.clear();
+	} };
+	for (const auto& one : m_newParticles)
+	{
+		if (m_nextParticle == max_particles)
+		{
+			flush();
+			m_nextParticle = 0;
+		}
+		added.push_back({ { one.position, one.life }, { one.velocity, std::min(one.life * 0.5f, 0.6f) }, { one.material, static_cast<std::uint32_t>(std::clamp(one.side, 0.0f, 16.0f) * 256.0f), 0u, 0u } });
+		++m_nextParticle;
+		m_particleCount = std::max(m_particleCount, m_nextParticle);
+		m_particlesLeft = std::max(m_particlesLeft, one.life);
+	}
+	flush();
+	m_newParticles.clear();
+	struct { float seconds, gravity; std::uint32_t count, unused; } const step{ m_settings.frameSeconds, m_settings.particleGravity, m_particleCount, 0u };
+	m_queue.WriteBuffer(m_particleStepBuffer, 0, &step, sizeof step);
+	m_stats.particles = m_particleCount;
 }
 
 void ax::microvoxel::Renderer::upload_lights()
@@ -661,6 +788,7 @@ void ax::microvoxel::Renderer::encode(wgpu::CommandEncoder& encoder, const Targe
 	resize(target.width, target.height);
 	if (m_groupsStale) create_scene_groups();
 	upload_lights();
+	upload_particles();
 	if (m_partCount > 0)
 	{
 		std::vector<PartGpu> parts(m_partCount);
@@ -694,6 +822,7 @@ void ax::microvoxel::Renderer::encode(wgpu::CommandEncoder& encoder, const Targe
 
 	encoder.ClearBuffer(m_visibleBuffer, 0, 32);
 	encoder.ClearBuffer(m_moverBuffer, 0, s_mover_words * 4);
+	if (m_particleCount > 0) dispatch(m_moveParticles, m_particleMoveGroup, nullptr, { (m_particleCount + 63) / 64, 1 });
 	if (m_partCount > 0) dispatch(m_splat, m_splatGroup, nullptr, { m_partCount, 1 });
 	{
 		wgpu::RenderPassColorAttachment colour{};
@@ -714,6 +843,12 @@ void ax::microvoxel::Renderer::encode(wgpu::CommandEncoder& encoder, const Targe
 		pass.SetPipeline(m_partPipeline);
 		pass.SetBindGroup(0, m_sceneGroups[m_flip]);
 		if (m_partCount > 0) pass.Draw(36, m_partCount);
+		if (m_particleCount > 0)
+		{
+			pass.SetPipeline(m_particlePipeline);
+			pass.SetBindGroup(1, m_particleDrawGroup);
+			pass.Draw(18, m_particleCount);
+		}
 		pass.End();
 	}
 	dispatch(m_see, m_knownGroup, &m_seeGroup, tiles);

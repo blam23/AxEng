@@ -221,7 +221,7 @@ fn key_face(key: vec2u) -> u32 { return (key.y >> 18u) & 7u; }
 
 fn key_voxel(key: vec2u) -> vec3i
 {
-	if ((key.y & keyPart) == 0u) { return vec3i(i32(key.x & 0xffffu), i32(key.y & 0x3ffffu), i32(key.x >> 16u)); }
+	if ((key.y & keyPart) == 0u) { return vec3i(i32(key.x & 0xffffu), i32(key.y & 0x3ffu), i32(key.x >> 16u)); }
 	let size = model_size(parts[key.x & 0xffffffu].info.x);
 	let index = key.y & 0x3ffffu;
 	return vec3i(i32(index % size.x), i32(index / (size.x * size.z)), i32(index / size.x % size.z));
@@ -250,7 +250,9 @@ fn surface_of(key: vec2u) -> Surface
 	}
 	else
 	{
-		let material = palette[volume_material(voxel)];
+		// A loose particle's key holds its own material above the height; a voxel of the volume has none there.
+		let carried = (key.y >> 10u) & 255u;
+		let material = palette[select(volume_material(voxel), carried, carried != 0u)];
 		s.point = local + n * 0.52;
 		s.normal = n;
 		s.tangent = u;

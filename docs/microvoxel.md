@@ -60,11 +60,19 @@ list the most important first.
 - `Part::transform` must be a rotation and a translation, without scale.
 - A part keeps its light under its place in `parts()`. Keep places stable, and change `generation` when one is reused.
 - Set `castsShadow` to false for a part that stands for a light, or it blocks its own.
-- Models are at most 64 voxels a side.
+- Models are at most 64 voxels a side. `remove_model` frees one's number and space for a later `add_model`; only new
+  models are uploaded.
+
+### Particles
+`add_particles` throws loose voxels into the picture: chips, sparks, dust. They fall, bounce off the volume, slide and
+shrink away on the GPU, up to 65,536 at once, and are lit like any other surface. Nothing can ask where they went, so
+they suit only what does not matter to the application. Set `Settings::frameSeconds` to the frame's length. They do not
+cast shadows or meet parts.
 
 ### Things to know
 - `note_edit` makes light settle quickly round a change to the volume. Without it, bounced light takes about a second.
 - `cutCentre` / `cutRadius` leave out of the picture what stands between a point and the camera. It still casts shadows.
+- A volume may be up to 1024 voxels high.
 - The view may move and zoom freely. If it turns, call `reset_history`.
 - The face table must hold the faces in view with room to spare: a few hundred thousand at 1440p. Past that, faces are
   drawn with plain ambient light (`DebugView::MissingFaces` shows them).

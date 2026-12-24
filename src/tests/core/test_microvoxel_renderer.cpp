@@ -201,6 +201,68 @@ TEST_F(MicrovoxelRendererTest, PartsAreDrawnTurnedAndHiddenByTheVolume)
 	EXPECT_FALSE(red(48.0f, 32.0f));
 }
 
+TEST_F(MicrovoxelRendererTest, ARemovedModelsPlaceIsUsedAgain)
+{
+	const auto cube{ [](MaterialId material, int side) { return PartModel{ .size = glm::ivec3{ side }, .voxels = std::vector<MaterialId>(static_cast<std::size_t>(side) * side * side, material) }; } };
+	const auto kept{ renderer->add_model(cube(s_red, 6)) }, gone{ renderer->add_model(cube(s_grey, 6)) };
+	const auto last{ renderer->add_model(cube(s_red, 7)) };
+	const auto place{ [&](std::uint32_t model, float x) { renderer->parts().push_back({ .transform = glm::mat4x3{ glm::translate(glm::mat4{ 1.0f }, { x, 10.0f, 29.0f }) }, .model = model }); } };
+	place(kept, 14.0f);
+	place(last, 42.0f);
+	render(2);
+	const auto red{ [this](float x) { return at(x, 32.0f).r > at(x, 32.0f).g * 2; } };
+	EXPECT_TRUE(red(17.0f));
+	EXPECT_TRUE(red(45.0f));
+	renderer->remove_model(gone);
+	renderer->remove_model(gone);
+	EXPECT_EQ(renderer->model_count(), 2u);
+	// Two small ones share the gap it left; a large one makes the buffer grow.
+	EXPECT_EQ(renderer->add_model(cube(s_red, 4)), gone);
+	place(gone, 30.0f);
+	const auto large{ renderer->add_model(cube(s_grey, 64)) };
+	EXPECT_NE(large, gone);
+	render(2);
+	EXPECT_TRUE(red(17.0f));
+	EXPECT_TRUE(red(32.0f));
+	EXPECT_TRUE(red(45.0f));
+	EXPECT_FALSE(red(24.0f));
+}
+
+TEST_F(MicrovoxelRendererTest, ParticlesFallRestOnTheVolumeAndGo)
+{
+	const auto reds{ [this]
+	{
+		int count{};
+		for (std::size_t i{}; i < pixels.size(); i += 4) count += pixels[i] > pixels[i + 1] * 2 && pixels[i] > 30;
+		return count;
+	} };
+	render(1);
+	EXPECT_EQ(reds(), 0);
+	std::vector<Particle> thrown;
+	for (int i{}; i < 40; ++i) thrown.push_back({ .position = { 12.5f + static_cast<float>(i), 20.5f, 32.5f }, .life = 1.0f, .side = 2.0f, .material = s_red });
+	renderer->add_particles(thrown);
+	render(1);
+	EXPECT_EQ(renderer->stats().particles, 40u);
+	EXPECT_GT(reds(), 60);
+	// Half a second on they lie on the floor, where they were dropped.
+	render(29);
+	EXPECT_GT(at(32.0f, 32.5f).r, at(32.0f, 32.5f).g * 2);
+	render(40);
+	EXPECT_EQ(reds(), 0) << "their time is up";
+	EXPECT_EQ(renderer->stats().particles, 0u);
+}
+
+TEST_F(MicrovoxelRendererTest, MoreParticlesThanFitReplaceTheOldest)
+{
+	const std::vector<Particle> many(Renderer::max_particles / 2 + 100, { .position = { 32.0f, 30.0f, 32.0f }, .life = 3.0f, .material = s_red });
+	for (int i{}; i < 5; ++i)
+	{
+		renderer->add_particles(many);
+		render(1);
+	}
+	EXPECT_EQ(renderer->stats().particles, Renderer::max_particles);
+}
+
 TEST_F(MicrovoxelRendererTest, PartsCastShadowsUnlessToldNotTo)
 {
 	const auto block{ renderer->add_model({ .size = { 8, 8, 8 }, .voxels = std::vector<MaterialId>(512, s_grey) }) };
