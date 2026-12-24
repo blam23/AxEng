@@ -20,7 +20,7 @@ namespace ax::microvoxel
 
 	// A bounded volume of small voxels, stored as 8x8x8 bricks: empty bricks and bricks of one material cost nothing but
 	// their grid entry. Integer only, and the result depends only on the edits and their order, so lockstep simulations
-	// can own one. Changed bricks are listed for whoever mirrors the volume (the renderer).
+	// can own one. Changed bricks are listed for whoever follows the volume (a renderer, a simulation's own bookkeeping).
 	class BrickVolume
 	{
 	public:
@@ -55,6 +55,20 @@ namespace ax::microvoxel
 		std::size_t carve(glm::ivec3 centre256, int radius256, int power, std::span<const std::uint8_t, 256> hardness,
 			std::vector<RemovedVoxel>* removed = nullptr);
 
+		// A brick's materials, whole.
+		void read_brick(int index, std::span<MaterialId, brick_voxels> out) const noexcept;
+		// Replaces a brick; nothing happens when it is the same already.
+		void write_brick(int index, std::span<const MaterialId, brick_voxels> materials);
+		// A brick's place in bricks, from its grid index.
+		glm::ivec3 brick_at(int index) const noexcept { return { index % m_bricks.x, index / m_bricks.x / m_bricks.z, index / m_bricks.x % m_bricks.z }; }
+		// A hash of one brick's place and content, 0 when it is empty.
+		std::uint64_t brick_hash(int index) const noexcept;
+
+		// The whole volume as bytes, little-endian, the same for the same content. `read` replaces this volume, and refuses
+		// truncated or inconsistent data, leaving it as it was.
+		void write(std::vector<std::uint8_t>& out) const;
+		bool read(std::span<const std::uint8_t> bytes);
+
 		// A hash of which material is where, whatever edits led to it.
 		std::uint64_t content_hash() const noexcept;
 
@@ -71,9 +85,11 @@ namespace ax::microvoxel
 		}
 		static int voxel_index(glm::ivec3 local) noexcept { return local.x + brick_size * (local.z + brick_size * local.y); }
 
-		// Grid indices of the bricks changed since the last clear, each once, in the order first changed.
-		std::span<const std::uint32_t> dirty() const noexcept { return m_dirty; }
-		void clear_dirty();
+		// Grid indices of the bricks changed since this follower's last clear, each once, in the order first changed. The
+		// renderer is follower 0.
+		static constexpr std::size_t followers{ 2 };
+		std::span<const std::uint32_t> dirty(std::size_t follower = 0) const noexcept { return m_dirty[follower]; }
+		void clear_dirty(std::size_t follower = 0);
 
 	private:
 		Brick& writable(int index);
@@ -87,7 +103,7 @@ namespace ax::microvoxel
 		std::vector<std::uint32_t> m_macros{};
 		std::vector<Brick> m_pool{};
 		std::vector<std::uint32_t> m_free{};
-		std::vector<std::uint32_t> m_dirty{};
-		std::vector<bool> m_isDirty{};
+		std::array<std::vector<std::uint32_t>, followers> m_dirty{};
+		std::vector<std::uint8_t> m_isDirty{};	// a bit for each follower
 	};
 }

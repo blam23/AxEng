@@ -12,7 +12,12 @@ blocks seen to the horizon, use the meshed renderer in [voxels.md](voxels.md) an
   `power * (1 - (distance / radius)^2)` is at least its hardness, and hardness 255 never breaks.
 - It is integer only, and depends only on the edits and their order, so lockstep simulations can own one.
   `content_hash` depends only on the content.
-- `dirty()` lists the changed bricks. The renderer uploads and clears them, so only one mirror can follow a volume.
+- `dirty(follower)` lists the bricks changed since that follower last cleared its list. There are two: the renderer is
+  follower 0, which leaves 1 for the volume's owner.
+- `read_brick` / `write_brick` handle whole bricks, which is far quicker than voxel by voxel for large edits.
+  `brick_hash` lets an owner keep a running hash from the changed bricks alone.
+- `write` / `read` turn the volume into bytes and back. The same content always gives the same bytes, and `read` refuses
+  damaged data.
 
 ## Renderer (`microvoxel_renderer.h`)
 

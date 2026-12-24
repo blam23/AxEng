@@ -156,3 +156,71 @@ TEST(BrickVolume, ListsEachChangedBrickOnce)
 	volume.set({ 1, 1, 1 }, 0);
 	EXPECT_EQ(volume.dirty().size(), 1u);
 }
+TEST(BrickVolume, EachFollowerHasItsOwnListOfChanges)
+{
+	BrickVolume volume{ { 4, 4, 4 } };
+	volume.set({ 1, 1, 1 }, 1);
+	volume.clear_dirty(0);
+	EXPECT_TRUE(volume.dirty(0).empty());
+	EXPECT_EQ(volume.dirty(1).size(), 1u);
+	volume.set({ 2, 1, 1 }, 1);
+	EXPECT_EQ(volume.dirty(0).size(), 1u);
+	EXPECT_EQ(volume.dirty(1).size(), 1u);
+}
+
+TEST(BrickVolume, WholeBricksReadBackAsWritten)
+{
+	BrickVolume volume{ { 4, 4, 4 } };
+	std::array<MaterialId, BrickVolume::brick_voxels> written{}, read{};
+	for (std::size_t i{}; i < written.size(); ++i) written[i] = static_cast<MaterialId>(i % 5);
+	const auto index{ volume.brick_index({ 1, 2, 3 }) };
+	EXPECT_EQ(volume.brick_at(index), glm::ivec3(1, 2, 3));
+	volume.write_brick(index, written);
+	volume.read_brick(index, read);
+	EXPECT_EQ(read, written);
+	EXPECT_EQ(volume.get({ 8 + 1, 16, 24 }), 1);
+	const auto hash{ volume.brick_hash(index) };
+	volume.clear_dirty();
+	volume.write_brick(index, written);
+	EXPECT_TRUE(volume.dirty().empty()) << "the same content is no change";
+	volume.set({ 8, 16, 24 }, 9);
+	EXPECT_NE(volume.brick_hash(index), hash);
+	written.fill(6);
+	volume.write_brick(index, written);
+	EXPECT_EQ(volume.live_bricks(), 0u);
+	written.fill(0);
+	volume.write_brick(index, written);
+	EXPECT_EQ(volume.brick_hash(index), 0u);
+	expect_consistent(volume);
+}
+
+TEST(BrickVolume, SurvivesBeingWrittenAndRead)
+{
+	BrickVolume volume{ { 8, 4, 4 } };
+	std::mt19937 random{ 3 };
+	volume.fill({ 0, 0, 0 }, { 64, 9, 32 }, 4);
+	for (int i{}; i < 3000; ++i)
+	{
+		const auto x{ random() % 64 };
+		const auto y{ random() % 32 };
+		const auto z{ random() % 32 };
+		volume.set({ x, y, z }, static_cast<MaterialId>(random() % 6));
+	}
+	std::vector<std::uint8_t> bytes, again;
+	volume.write(bytes);
+	BrickVolume copy{ { 4, 4, 4 } };
+	ASSERT_TRUE(copy.read(bytes));
+	EXPECT_EQ(copy.size(), volume.size());
+	EXPECT_EQ(copy.content_hash(), volume.content_hash());
+	expect_consistent(copy);
+	copy.write(again);
+	EXPECT_EQ(again, bytes);
+
+	const auto before{ copy.content_hash() };
+	for (const std::size_t length : { std::size_t{ 0 }, std::size_t{ 11 }, bytes.size() / 2, bytes.size() - 1 })
+		EXPECT_FALSE(copy.read(std::span{ bytes }.first(length)));
+	auto longer{ bytes };
+	longer.push_back(0);
+	EXPECT_FALSE(copy.read(longer));
+	EXPECT_EQ(copy.content_hash(), before) << "refused data changes nothing";
+}
