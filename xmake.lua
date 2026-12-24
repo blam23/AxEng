@@ -184,6 +184,7 @@ target("AxEngLib")
     add_files(src .. "/axeng/core/lighting/mist.cpp", {force = {cxxflags = {"-Wno-c23-extensions", "-Wno-c++26-extensions"}}})
     add_files(src .. "/axeng/core/window.cpp", {force = {cxxflags = {"-Wno-c23-extensions", "-Wno-c++26-extensions"}}})
     add_files(src .. "/axeng/core/render3d/*.cpp", {force = {cxxflags = {"-Wno-c23-extensions", "-Wno-c++26-extensions"}}})
+    add_files(src .. "/axeng/core/microvoxel/*.cpp", {force = {cxxflags = {"-Wno-c23-extensions", "-Wno-c++26-extensions"}}})
     -- stb_image.h defines helpers that are only used on some code paths
     add_files(src .. "/axeng/core/texture.cpp", {force = {cxxflags = "-Wno-unused-function"}})
     -- Third-party single file implementations (miniaudio + stb_vorbis)
