@@ -145,26 +145,81 @@ std::size_t ax::microvoxel::BrickVolume::carve(glm::ivec3 centre256, int radius2
 	const auto high{ glm::clamp(((centre256 + radius256) >> 8) + 1, glm::ivec3{ 0 }, limit) };
 	if (low.x >= high.x || low.y >= high.y || low.z >= high.z) return 0;
 	const auto r2{ static_cast<std::int64_t>(radius256) * radius256 };
+	const auto abs64{ [](std::int64_t v) noexcept { return v < 0 ? -v : v; } };
 	std::size_t count{};
 	const auto first{ low / brick_size }, last{ (high - 1) / brick_size };
 	for (int by{ first.y }; by <= last.y; ++by) for (int bz{ first.z }; bz <= last.z; ++bz) for (int bx{ first.x }; bx <= last.x; ++bx)
 	{
 		const auto index{ brick_index({ bx, by, bz }) };
-		if (m_grid[index] == 0) continue;
+		const auto entry{ m_grid[index] };
+		if (entry == 0) continue;
+		const bool uniform{ (entry & uniform_flag) != 0u };
+		const auto uniformMaterial{ static_cast<MaterialId>(entry & 255u) };
+		if (uniform && (hardness[uniformMaterial] == 255 || hardness[uniformMaterial] > power)) continue;
+
 		const auto origin{ glm::ivec3{ bx, by, bz } * brick_size };
 		const auto from{ glm::max(low, origin) }, to{ glm::min(high, origin + brick_size) };
-		Brick* brick{};
-		for (int y{ from.y }; y < to.y; ++y) for (int z{ from.z }; z < to.z; ++z) for (int x{ from.x }; x < to.x; ++x)
+		std::int64_t nearest{};
+		for (int axis{}; axis < 3; ++axis)
 		{
-			const std::int64_t dx{ x * 256 + 128 - centre256.x }, dy{ y * 256 + 128 - centre256.y }, dz{ z * 256 + 128 - centre256.z };
-			const auto d2{ dx * dx + dy * dy + dz * dz };
-			if (d2 > r2) continue;
-			const auto material{ get({ x, y, z }) };
-			if (material == 0 || hardness[material] == 255 || power * (r2 - d2) < hardness[material] * r2) continue;
-			if (!brick) brick = &writable(index);
-			write_voxel(*brick, voxel_index(glm::ivec3{ x, y, z } - origin), 0);
-			if (removed) removed->push_back({ { x, y, z }, material });
-			++count;
+			const auto lo{ static_cast<std::int64_t>(from[axis]) * 256 + 128 };
+			const auto hi{ static_cast<std::int64_t>(to[axis] - 1) * 256 + 128 };
+			const auto c{ static_cast<std::int64_t>(centre256[axis]) };
+			const auto d{ c < lo ? lo - c : (c > hi ? c - hi : 0) };
+			nearest += d * d;
+		}
+		if (nearest > r2 || (uniform && power * (r2 - nearest) < hardness[uniformMaterial] * r2)) continue;
+
+		if (uniform && from == origin && to == origin + brick_size)
+		{
+			std::int64_t furthest{};
+			for (int axis{}; axis < 3; ++axis)
+			{
+				const auto d0{ abs64(static_cast<std::int64_t>(from[axis]) * 256 + 128 - centre256[axis]) };
+				const auto d1{ abs64(static_cast<std::int64_t>(to[axis] - 1) * 256 + 128 - centre256[axis]) };
+				const auto d{ std::max(d0, d1) };
+				furthest += d * d;
+			}
+			if (furthest <= r2 && power * (r2 - furthest) >= hardness[uniformMaterial] * r2)
+			{
+				set_entry(index, 0u);
+				if (removed)
+				{
+					removed->reserve(removed->size() + brick_voxels);
+					for (int y{ from.y }; y < to.y; ++y) for (int z{ from.z }; z < to.z; ++z) for (int x{ from.x }; x < to.x; ++x)
+						removed->push_back({ { x, y, z }, uniformMaterial });
+				}
+				count += brick_voxels;
+				continue;
+			}
+		}
+
+		Brick* brick{};
+		for (int y{ from.y }; y < to.y; ++y)
+		{
+			const std::int64_t dy{ y * 256 + 128 - centre256.y };
+			const auto dy2{ dy * dy };
+			if (dy2 > r2) continue;
+			for (int z{ from.z }; z < to.z; ++z)
+			{
+				const std::int64_t dz{ z * 256 + 128 - centre256.z };
+				const auto dyz2{ dy2 + dz * dz };
+				if (dyz2 > r2) continue;
+				const int base{ (z - origin.z) * brick_size + (y - origin.y) * (brick_size * brick_size) - origin.x };
+				for (int x{ from.x }; x < to.x; ++x)
+				{
+					const std::int64_t dx{ x * 256 + 128 - centre256.x };
+					const auto d2{ dyz2 + dx * dx };
+					if (d2 > r2) continue;
+					const int local{ base + x };
+					const auto material{ uniform ? uniformMaterial : (brick ? brick->materials[local] : m_pool[entry - 1].materials[local]) };
+					if (material == 0 || hardness[material] == 255 || power * (r2 - d2) < hardness[material] * r2) continue;
+					if (!brick) brick = &writable(index);
+					write_voxel(*brick, local, 0);
+					if (removed) removed->push_back({ { x, y, z }, material });
+					++count;
+				}
+			}
 		}
 		if (brick) simplify(index);
 	}

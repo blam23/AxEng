@@ -143,6 +143,41 @@ TEST(BrickVolume, HarderMaterialsBreakLess)
 	EXPECT_EQ(carved(255), 0u);
 }
 
+TEST(BrickVolume, CarveMatchesReferenceAcrossUniformAndMixedBricks)
+{
+	BrickVolume volume{ { 8, 8, 8 } };
+	volume.fill({ 0, 0, 0 }, { 64, 16, 64 }, 3); // unbreakable floor
+	volume.fill({ 0, 16, 0 }, { 64, 56, 64 }, 1); // uniform breakable
+	for (int z{ 12 }; z < 52; z += 5) for (int x{ 12 }; x < 52; x += 5) volume.set({ x, 24, z }, 2);
+	auto hardness{ flat_hardness(25) };
+	hardness[2] = 75;
+	hardness[3] = 255;
+
+	std::vector<MaterialId> before(64 * 64 * 64);
+	for (int y{}; y < 64; ++y) for (int z{}; z < 64; ++z) for (int x{}; x < 64; ++x)
+		before[static_cast<std::size_t>(x + 64 * (z + 64 * y))] = volume.get({ x, y, z });
+
+	const glm::ivec3 centre{ 31 * 256 + 90, 26 * 256 + 40, 33 * 256 + 170 };
+	constexpr int radius{ 18 * 256 }, power{ 110 };
+	std::vector<ax::microvoxel::RemovedVoxel> removed;
+	const auto count{ volume.carve(centre, radius, power, hardness, &removed) };
+	ASSERT_EQ(count, removed.size());
+	expect_consistent(volume);
+
+	const auto r2{ static_cast<std::int64_t>(radius) * radius };
+	std::size_t expectedCount{};
+	for (int y{}; y < 64; ++y) for (int z{}; z < 64; ++z) for (int x{}; x < 64; ++x)
+	{
+		const auto was{ before[static_cast<std::size_t>(x + 64 * (z + 64 * y))] };
+		const std::int64_t dx{ x * 256 + 128 - centre.x }, dy{ y * 256 + 128 - centre.y }, dz{ z * 256 + 128 - centre.z };
+		const auto d2{ dx * dx + dy * dy + dz * dz };
+		const bool broken{ was != 0 && hardness[was] != 255 && d2 <= r2 && power * (r2 - d2) >= hardness[was] * r2 };
+		ASSERT_EQ(volume.get({ x, y, z }), broken ? 0 : was);
+		expectedCount += broken;
+	}
+	EXPECT_EQ(count, expectedCount);
+}
+
 TEST(BrickVolume, ListsEachChangedBrickOnce)
 {
 	BrickVolume volume{ { 4, 4, 4 } };
