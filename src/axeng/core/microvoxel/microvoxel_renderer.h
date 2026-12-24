@@ -83,6 +83,7 @@ namespace ax::microvoxel
 		float life{ 2.0f };	// seconds
 		float side{ 1.0f };	// voxels
 		MaterialId material{ 1 };
+		float weight{ 1.0f };	// how much of the gravity it feels: 0 drifts, below 0 rises
 	};
 
 	struct PointLight
@@ -189,7 +190,7 @@ namespace ax::microvoxel
 		static constexpr std::uint32_t max_parts{ 16384 };
 		static constexpr std::uint32_t max_lights{ 1024 };
 		static constexpr std::uint32_t max_marks{ 512 };
-		static constexpr std::uint32_t max_models{ 1024 };
+		static constexpr std::uint32_t max_models{ 4096 };
 		static constexpr std::uint32_t max_particles{ 65536 };
 
 	private:

@@ -3,6 +3,7 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <string>
@@ -620,7 +621,7 @@ void ax::microvoxel::Renderer::upload_particles()
 			flush();
 			m_nextParticle = 0;
 		}
-		added.push_back({ { one.position, one.life }, { one.velocity, std::min(one.life * 0.5f, 0.6f) }, { one.material, static_cast<std::uint32_t>(std::clamp(one.side, 0.0f, 16.0f) * 256.0f), 0u, 0u } });
+		added.push_back({ { one.position, one.life }, { one.velocity, std::min(one.life * 0.5f, 0.6f) }, { one.material, static_cast<std::uint32_t>(std::clamp(one.side, 0.0f, 16.0f) * 256.0f), std::bit_cast<std::uint32_t>(one.weight), 0u } });
 		++m_nextParticle;
 		m_particleCount = std::max(m_particleCount, m_nextParticle);
 		m_particlesLeft = std::max(m_particlesLeft, one.life);

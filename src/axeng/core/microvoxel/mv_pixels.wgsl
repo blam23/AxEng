@@ -103,7 +103,7 @@ fn group_seen(key: vec2u) -> u32
 // Lines round whichever groups are in front, so figures stand clear of the ground and of one another.
 fn outline(id: vec2u, group: u32, distance: f32) -> vec4f
 {
-	let reach = max(1, i32(round(f32(frame.size.y) / 1080.0)));
+	let reach = max(1, i32(round(f32(frame.size.y) / 840.0)));
 	let last = vec2i(frame.size.xy) - 1;
 	var found = vec4f(0.0);
 	var nearest = distance - 1.0;
