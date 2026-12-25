@@ -303,6 +303,30 @@ TEST_F(MicrovoxelRendererTest, CuttingAwayShowsWhatARoofHides)
 	EXPECT_GT(at(32.0f, 32.0f).r, at(32.0f, 32.0f).g * 2);
 }
 
+TEST_F(MicrovoxelRendererTest, AnOpeningTakesOutOnlyItsBox)
+{
+	volume.fill({ 8, 7, 8 }, { 56, 8, 56 }, s_red);
+	volume.fill({ 0, 40, 0 }, { 64, 42, 64 }, s_grey);
+	renderer->settings().debugView = DebugView::Colour;
+	const auto red{ [this](float x) { return at(x, 32.0f).r > at(x, 32.0f).g * 2; } };
+	render(2);
+	EXPECT_FALSE(red(24.0f));
+	EXPECT_FALSE(red(42.0f));
+	// By itself, with no cut anywhere.
+	renderer->settings().openings[0] = { { 0.0f, 30.0f, 0.0f }, { 32.0f, 64.0f, 64.0f } };
+	render(2);
+	EXPECT_TRUE(red(24.0f));
+	EXPECT_FALSE(red(42.0f));
+	renderer->settings().openings[1] = { { 32.0f, 30.0f, 0.0f }, { 64.0f, 64.0f, 64.0f } };
+	render(2);
+	EXPECT_TRUE(red(42.0f));
+	// One that does not reach the roof takes nothing from it.
+	renderer->settings().openings = {};
+	renderer->settings().openings[0] = { { 0.0f, 10.0f, 0.0f }, { 64.0f, 39.0f, 64.0f } };
+	render(2);
+	EXPECT_FALSE(red(24.0f));
+}
+
 TEST_F(MicrovoxelRendererTest, StaysCleanWithEveryEffectAcrossResizes)
 {
 	auto& settings{ renderer->settings() };

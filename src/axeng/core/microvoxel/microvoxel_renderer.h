@@ -129,6 +129,10 @@ namespace ax::microvoxel
 		float cutRadius{};
 		// More of the same, up to three: xyz centre, w radius.
 		std::array<glm::vec4, 3> moreCuts{};
+		// Boxes left out of the picture in the same way, wherever they are seen from: a roof lifted off, a wall lowered. In
+		// voxels; the first that is empty ends them.
+		struct Opening { glm::vec3 low{}, high{}; };
+		std::array<Opening, 4> openings{};
 		float fogDensity{ 0.02f };	// a metre
 		float fogFalloff{ 1.2f };	// metres
 		float fogBase{};	// voxels

@@ -68,8 +68,9 @@ namespace
 		std::array<glm::vec4, 32> styles;
 		glm::vec4 weather;
 		std::array<glm::vec4, 16> shocks;
+		std::array<glm::vec4, 8> openings;
 	};
-	static_assert(sizeof(FrameGpu) == 81 * 16);
+	static_assert(sizeof(FrameGpu) == 89 * 16);
 
 	struct MarkGpu
 	{
@@ -767,6 +768,13 @@ void ax::microvoxel::Renderer::upload_frame(const Target& target)
 	frame.limits = { settings.bounceHistory, settings.sunHistory, settings.lightHistory, settings.bounceDistance * settings.voxelsPerMetre };
 	for (std::size_t i{}; i < m_edits.size(); ++i) frame.edits[i] = m_edits[i].ball;
 	for (std::size_t i{}; i < frame.cuts.size(); ++i) frame.cuts[i] = settings.moreCuts[i];
+	for (std::size_t i{}; i < settings.openings.size(); ++i)
+	{
+		const auto& one{ settings.openings[i] };
+		if (glm::any(glm::greaterThanEqual(one.low, one.high))) break;
+		frame.openings[i * 2] = { one.low, 1.0f };
+		frame.openings[i * 2 + 1] = { one.high, 0.0f };
+	}
 	m_seconds = std::fmod(m_seconds + settings.frameSeconds, 3600.0f);
 	frame.finish = { std::max(settings.exposure, 1e-3f), settings.vignette, m_seconds, m_marks.empty() ? 0.0f : static_cast<float>(m_lightCells.x) };
 	for (std::size_t i{ 1 }; i < settings.styles.size(); ++i)

@@ -26,7 +26,7 @@ fn see(@builtin(global_invocation_id) id: vec3u)
 	var key = textureLoad(partKeys, id.xy, 0).xy;
 	let depth = textureLoad(partDepth, id.xy, 0);
 	var t = select(1e6, frame.camera.w / max(depth, 1e-9), key.y != 0u);
-	let h = trace_volume(frame.camera.xyz, pixel_ray(vec2f(id.xy) + 0.5), t, frame.cut.w > 0.0);
+	let h = trace_volume(frame.camera.xyz, pixel_ray(vec2f(id.xy) + 0.5), t, frame.cut.w > 0.0 || frame.openings[0].w > 0.0);
 	if (h.hit)
 	{
 		key = volume_key(h.voxel, h.face);

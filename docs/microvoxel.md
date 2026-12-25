@@ -104,6 +104,7 @@ behind, and needs it to be on. It costs nothing while there are none.
 ### Things to know
 - `note_edit` makes light settle quickly round a change to the volume. Without it, bounced light takes about a second.
 - `cutCentre` / `cutRadius` leave out of the picture what stands between a point and the camera. It still casts shadows.
+- `openings` do the same for up to four boxes, wherever they are seen from, such as the roof of a house somebody is in.
 - A volume may be up to 1024 voxels high.
 - The view may move and zoom freely. If it turns, call `reset_history`.
 - The face table must hold the faces in view with room to spare: a few hundred thousand at 1440p. Past that, faces are

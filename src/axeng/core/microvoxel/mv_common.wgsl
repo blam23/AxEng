@@ -29,6 +29,7 @@ struct Frame
 	styles: array<vec4f, 32>,	// how groups of parts stand out: outline colour and strength; lift, fill light
 	weather: vec4f,	// how wet the ground is, how strong bounced light is, shocks
 	shocks: array<vec4f, 16>,	// two each: centre and radius; width, strength, and the centre's place in the picture
+	openings: array<vec4f, 8>,	// two each: the low and high corners of a box left out of the picture; w of the low: 0 for no more
 };
 
 struct Material
@@ -84,11 +85,17 @@ fn inside_cut(point: vec3f, cut: vec4f) -> bool
 fn cut_away(voxel: vec3i) -> bool
 {
 	let p = vec3f(voxel) + 0.5;
-	if (inside_cut(p, frame.cut)) { return true; }
+	if (frame.cut.w > 0.0 && inside_cut(p, frame.cut)) { return true; }
 	for (var i = 0u; i < 3u; i++)
 	{
 		if (frame.cuts[i].w <= 0.0) { break; }
 		if (inside_cut(p, frame.cuts[i])) { return true; }
+	}
+	for (var i = 0u; i < 4u; i++)
+	{
+		let low = frame.openings[i * 2u];
+		if (low.w <= 0.0) { break; }
+		if (all(p >= low.xyz) && all(p < frame.openings[i * 2u + 1u].xyz)) { return true; }
 	}
 	return false;
 }
