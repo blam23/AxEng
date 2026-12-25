@@ -63,8 +63,10 @@ namespace ax::microvoxel
 
 		bool init(const wgpu::Device&, const wgpu::Queue&);
 
-		// Voxels x fastest, then y upwards, then z towards the viewer: red, green, blue, and 255 for plain or less for one that
-		// shines; 0 for none. At most 64 a side. Models stay until cleared. Returns the piece's `a`; w is 0 if there is no room.
+		// Voxels x fastest, then y upwards, then z towards the viewer: red, green, blue, and what it is; 0 for none. 255 is plain
+		// and takes the piece's tint, 254 is plain and keeps its own colour; 1 to 126 shines by so much and takes the tint, 127 to
+		// 253 shines by so much more than 127 and does not. At most 64 a side. Models stay until cleared. Returns the piece's `a`;
+		// w is 0 if there is no room.
 		glm::vec4 add_model(glm::ivec3 size, std::span<const std::uint32_t> voxels);
 		// A map that changes: `slot` 0 to 3. Red, green, blue, then four bits of height and one that makes it shine; 0 for none.
 		glm::vec4 set_field(std::uint32_t slot, glm::ivec2 size, std::span<const std::uint32_t> cells);
@@ -84,7 +86,7 @@ namespace ax::microvoxel
 		// same stretch, as those that lie lower are then hidden.
 		void draw(wgpu::RenderPassEncoder&, const Target&, float low, float high);
 
-		static constexpr std::size_t max_pieces{ 8192 }, model_words{ std::size_t{ 1 } << 21 }, field_words{ std::size_t{ 1 } << 15 };
+		static constexpr std::size_t max_pieces{ 8192 }, model_words{ std::size_t{ 1 } << 22 }, field_words{ std::size_t{ 1 } << 15 };
 
 	private:
 		struct Pipelines

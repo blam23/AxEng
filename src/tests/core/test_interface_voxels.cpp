@@ -5,6 +5,7 @@
 #include "axeng/core/microvoxel/interface_voxels.h"
 
 #include <array>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <string>
@@ -250,6 +251,22 @@ TEST_F(InterfaceVoxelsTest, ModelsTurnAndShineAndEmptyVoxelsAreEmpty)
 	voxels->add(piece);
 	render();
 	EXPECT_GT(at(40, 40).b, at(40, 40).r * 2);
+}
+
+TEST_F(InterfaceVoxelsTest, SomeOfAModelTakesTheTintAndSomeKeepsItsColour)
+{
+	// Four white strips: tinted, not tinted, shining and tinted, shining and not.
+	std::vector<std::uint32_t> cells(8 * 8);
+	constexpr std::array<std::uint32_t, 4> kinds{ 255u, 254u, 60u, 187u };
+	for (std::size_t i{}; i < cells.size(); ++i) cells[i] = 0xa0a0a0u | kinds[i % 8 / 2] << 24;
+	const auto model{ voxels->add_model({ 8, 8, 1 }, cells) };
+	voxels->add({ .rect = { 8.0f, 8.0f, 112.0f, 112.0f }, .core = { 1.0f, 0.2f, 0.2f, 1.0f }, .a = model, .b = { 1.0f, 0.0f, 0.0f, 1.0f }, .turn = { 0.0f, 0.0f, 0.0f, 1.0f }, .cell = 10.0f, .kind = Kind::Model });
+	render();
+	const std::array<Colour, 4> seen{ at(34, 64), at(54, 64), at(74, 64), at(94, 64) };
+	for (const std::size_t i : { std::size_t{ 0 }, std::size_t{ 2 } }) EXPECT_GT(seen[i].r, seen[i].g + 50) << i;
+	for (const std::size_t i : { std::size_t{ 1 }, std::size_t{ 3 } }) EXPECT_LT(std::abs(seen[i].r - seen[i].g), 30) << i;
+	EXPECT_GT(seen[2].r, seen[0].r + 15);
+	EXPECT_GT(seen[3].g, seen[1].g + 15);
 }
 
 TEST_F(InterfaceVoxelsTest, AMapShowsItsCellsTurnedAndNothingWhereItIsUnknown)

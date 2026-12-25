@@ -314,9 +314,12 @@ fn model_voxel(piece: Piece, cell: vec3i) -> Voxel
 	if (word == 0u) { return out; }
 	let kept = unpack4x8unorm(word);
 	out.solid = true;
-	out.colour = linear(kept.rgb * piece.core.rgb) * (0.9 + 0.2 * chance(cell));
-	// 255 is plain; less is how much it shines.
-	if ((word >> 24u) < 255u) { out.glow = linear(kept.rgb * piece.core.rgb) * (kept.a * 2.4); }
+	// The last byte: 255 takes the piece's tint and 254 does not; below that it shines, up to 126 tinted and from 127 not.
+	let last = word >> 24u;
+	let tinted = last == 255u || last < 127u;
+	let plain = linear(kept.rgb * select(vec3f(1.0), piece.core.rgb, tinted));
+	out.colour = plain * (0.9 + 0.2 * chance(cell));
+	if (last < 254u) { out.glow = plain * (f32(select(last - 127u, last, last < 127u)) / 126.0 * 2.4); }
 	out.glow = out.glow * piece.b.x + out.colour * piece.b.y;
 	return out;
 }
