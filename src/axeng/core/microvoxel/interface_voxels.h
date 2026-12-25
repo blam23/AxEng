@@ -24,8 +24,10 @@ namespace ax::microvoxel
 			// b: share filled (below 0 for none), height of the fill, its glow, how many cells the corners are cut by.
 			// turn.x: rows of studs along the top, in `extra` (alpha: how strongly).
 			Plate,
-			// A globe of liquid. core: the back of the glass; rim: the ring; fill: the liquid; extra: the lit part of the ring.
-			// a: share filled, height of the waves in cells, glow. b.x: share of the ring lit. b.w: brightness.
+			// A cube that holds cubes, seen corner on in the middle of the rectangle; `vessel_size` says how large. core: its back;
+			// rim: its edges; fill: what it holds; extra: the lit part of its outline. a: share filled, height of the waves in
+			// cells, glow, and the share it is still seen to have been filled to. b: share of the outline lit, cells a side; b.w:
+			// brightness.
 			Vessel,
 			// A model, about the middle of the rectangle. core: tint; turn: a quaternion. a: from add_model. b: how much of its
 			// glow shows, glow added of its own colour; b.w: brightness.
@@ -75,6 +77,8 @@ namespace ax::microvoxel
 		// Starts a frame's pieces afresh.
 		void begin(const Look&);
 		void add(const Piece&);
+		// Pixels across and down that a vessel of so many cells a side takes.
+		static constexpr glm::vec2 vessel_size(float cells, float cell) noexcept { return { cells * cell * 1.4142136f, cells * cell * 1.5731322f }; }
 		std::size_t count() const noexcept { return m_pieces.size(); }
 
 		struct Target

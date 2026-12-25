@@ -112,7 +112,7 @@ behind, and needs it to be on. It costs nothing while there are none.
 
 ## Interfaces built from voxels (`interface_voxels.h`)
 
-`InterfaceVoxels` draws panels, buttons, bars, globes of liquid, models, maps and lines made of voxels, in among an
+`InterfaceVoxels` draws panels, buttons, bars, cubes that fill up, models, maps and lines made of voxels, in among an
 interface's shapes and text. Each `Piece` is a rectangle whose pixels trace its own voxels, with shade where they meet,
 shadows, and a lamp that can follow the pointer. It needs no volume and no `Renderer`.
 

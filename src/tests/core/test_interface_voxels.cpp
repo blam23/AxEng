@@ -216,18 +216,30 @@ TEST_F(InterfaceVoxelsTest, NothingIsDrawnOutsideTheClip)
 	EXPECT_TRUE(untouched(at(50, 62)));
 }
 
-TEST_F(InterfaceVoxelsTest, AVesselFillsFromTheBottomAndItsRingLights)
+TEST_F(InterfaceVoxelsTest, AVesselFillsFromTheBottomAndItsOutlineLights)
 {
-	InterfaceVoxels::Piece globe{ .rect = { 16.0f, 16.0f, 96.0f, 96.0f }, .core = glm::vec4{ 0.1f, 0.1f, 0.1f, 1.0f }, .rim = { 0.3f, 0.3f, 0.3f, 1.0f }, .fill = { 0.9f, 0.05f, 0.05f, 1.0f },
-		.extra = { 0.1f, 0.3f, 1.0f, 1.0f }, .a = { 0.5f, 0.0f, 0.4f, 0.0f }, .b = { 0.5f, 0.0f, 0.0f, 1.0f }, .cell = 3.0f, .kind = Kind::Vessel };
-	voxels->add(globe);
+	constexpr auto size{ InterfaceVoxels::vessel_size(12.0f, 5.0f) };
+	const InterfaceVoxels::Piece vessel{ .rect = { 64.0f - size.x * 0.5f, 64.0f - size.y * 0.5f, size.x, size.y }, .core = glm::vec4{ 0.1f, 0.1f, 0.1f, 1.0f }, .rim = { 0.3f, 0.3f, 0.3f, 1.0f }, .fill = { 0.9f, 0.05f, 0.05f, 1.0f },
+		.extra = { 0.1f, 0.3f, 1.0f, 1.0f }, .a = { 0.5f, 0.0f, 0.4f, 0.0f }, .b = { 0.5f, 12.0f, 0.0f, 1.0f }, .cell = 5.0f, .kind = Kind::Vessel };
+	voxels->add(vessel);
 	render();
-	EXPECT_GT(at(64, 92).r, at(64, 92).g * 2);
-	EXPECT_LT(at(72, 32).r, at(72, 32).b + 30);
-	// Half of the ring, from the top round by the right.
-	EXPECT_GT(at(109, 64).b, at(109, 64).r + 30);
-	EXPECT_LT(at(18, 64).b, at(18, 64).r + 30);
+	// Full below, on both of the near sides, and empty above.
+	for (const int x : { 45, 83 }) EXPECT_GT(at(x, 80).r, at(x, 80).g * 2) << x;
+	EXPECT_LT(at(64, 30).r, at(64, 30).b + 30);
+	// Half of the outline, from the top round by the right.
+	EXPECT_GT(at(104, 64).b, at(104, 64).r + 30);
+	EXPECT_LT(at(24, 64).b, at(24, 64).r + 30);
 	EXPECT_TRUE(untouched(at(4, 4)));
+
+	// What it has just lost still shows, paler.
+	auto losing{ vessel };
+	losing.a.w = 1.0f;
+	voxels->begin({ .viewport = { 128.0f, 128.0f } });
+	voxels->add(losing);
+	render();
+	EXPECT_GT(at(64, 40).r, 120);
+	EXPECT_GT(at(64, 40).g, 70);
+	EXPECT_GT(at(45, 80).r, at(45, 80).g * 2);
 }
 
 TEST_F(InterfaceVoxelsTest, ModelsTurnAndShineAndEmptyVoxelsAreEmpty)

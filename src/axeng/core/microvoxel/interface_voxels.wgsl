@@ -324,69 +324,73 @@ fn model_voxel(piece: Piece, cell: vec3i) -> Voxel
 	return out;
 }
 
-// A globe of liquid in a metal ring: the back of the glass, what is in it, and how much of the ring is lit. Cells are
-// counted from its middle.
-fn vessel_voxel(piece: Piece, cell: vec3i, reach: f32, toViewer: vec3f, up: vec3f) -> Voxel
+// A cube with metal edges, open in front, seen corner on, holding cubes that go from the top, a row at a time. The near
+// edges are left out, so that what it holds shows. The outline of it can be lit, round from the top.
+fn vessel_voxel(piece: Piece, cell: vec3i, last: i32) -> Voxel
 {
 	var out: Voxel;
-	let q = vec3f(cell);
-	let far = length(q);
-	if (far > reach + 1.9) { return out; }
-	let along = dot(q, toViewer);
+	if (any(cell < vec3i(0)) || any(cell > vec3i(last))) { return out; }
 	let grain = chance(cell);
-	if (far > reach - 0.35)
+	let sides = vec3u(cell == vec3i(0)) + vec3u(cell == vec3i(last));
+	let count = sides.x + sides.y + sides.z;
+	if (count >= 2u)
 	{
-		if (abs(along) > 1.15) { return out; }
-		let share = fract(atan2(q.x, dot(q, up)) / 6.2831853 + 1.0);
+		if ((cell.x == 0 && cell.z == last && cell.y > 0) || (cell.y == last && cell.z == last && cell.x < last) || (cell.y == last && cell.x == 0 && cell.z > 0)) { return out; }
 		out.solid = true;
-		out.colour = linear(piece.rim.rgb) * (0.8 + 0.4 * grain);
-		if (share < piece.b.x)
+		out.colour = linear(piece.rim.rgb) * (0.9 + 0.2 * grain);
+		let behind = (cell.x == last && cell.z == 0 && cell.y < last) || (cell.y == 0 && cell.z == 0 && cell.x > 0) || (cell.y == 0 && cell.x == last && cell.z < last);
+		if (!behind && piece.b.x > 0.0)
 		{
-			out.colour = linear(piece.extra.rgb);
-			out.glow = out.colour * (0.7 + 0.3 * sin(share * 40.0 - view.size.z * 3.0));
+			let q = turned(corner_on, vec3f(cell) - 0.5 * f32(last));
+			let share = fract(atan2(q.x, q.y) / 6.2831853 + 1.0);
+			if (share < piece.b.x)
+			{
+				out.colour = linear(piece.extra.rgb);
+				out.glow = out.colour * (0.7 + 0.3 * sin(share * 40.0 - view.size.z * 3.0));
+			}
 		}
 		return out;
 	}
-	let depth = reach - 1.3;
-	if (far < depth)
-	{
-		let time = view.size.z;
-		let wave = sin(q.x * 0.55 + time * 2.1) * 0.5 + sin(q.z * 0.7 - time * 1.7) * 0.4 + sin((q.x + q.z) * 0.3 + time * 3.1) * 0.3;
-		let level = (piece.a.x * 2.0 - 1.0) * (depth + 0.5) + wave * piece.a.y;
-		if (piece.a.x > 0.0 && q.y < level)
-		{
-			out.solid = true;
-			let top = q.y >= level - 1.0;
-			let swirl = drift(q * 0.24 + vec3f(sin(time * 0.3), -time * 0.55, cos(time * 0.26)));
-			out.colour = linear(piece.fill.rgb) * (0.55 + 0.9 * swirl + select(0.0, 0.5, top));
-			// Bubbles going up, one to a few columns.
-			let lane = chance(vec3i(cell.x, 7, cell.z));
-			let climb = fract(lane * 13.0 + time * (0.12 + lane * 0.16)) * (level + depth) - depth;
-			let bubble = lane > 0.84 && abs(q.y - climb) < 0.6;
-			out.glow = linear(piece.fill.rgb) * (piece.a.z * (0.18 + 0.85 * swirl * swirl + select(0.0, 0.35, top) + select(0.0, 1.4, bubble)));
-		}
-	}
-	else if (along < -reach * 0.2)
+	if (cell.x == last || cell.z == 0 || cell.y == 0)
 	{
 		out.solid = true;
-		out.colour = linear(piece.core.rgb) * (0.7 + 0.6 * grain);
+		out.colour = linear(piece.core.rgb) * (0.85 + 0.3 * grain);
+		return out;
+	}
+	if (count > 0u) { return out; }
+	// Which of the cubes it holds this is, counting from the bottom and then from the back.
+	let wide = last - 1;
+	let time = view.size.z;
+	let most = f32(wide * wide * wide);
+	let wave = (sin(f32(cell.x) * 0.9 + time * 9.0) + sin(f32(cell.z) * 0.8 - time * 7.0)) * 0.5 * piece.a.y * f32(wide * wide);
+	let place = f32((cell.y - 1) * wide * wide + (cell.z - 1) * wide + (last - 1 - cell.x)) + 0.5 + wave;
+	let own = linear(piece.fill.rgb);
+	if (place < piece.a.x * most)
+	{
+		out.solid = true;
+		// A slow swell goes up through them.
+		let swell = 0.5 + 0.5 * sin(f32(cell.y) * 0.7 - time * 1.3 + f32(cell.x - cell.z) * 0.25);
+		out.colour = own * (0.86 + 0.28 * grain);
+		out.glow = own * (piece.a.z * (0.16 + 0.3 * swell + select(0.0, 0.7, chance(vec3i(cell.xz, cell.y + i32(floor(time * 1.5)) * 31)) > 0.985)));
+	}
+	else if (place < piece.a.w * most)
+	{
+		out.solid = true;
+		out.colour = mix(own, vec3f(1.0), 0.32);
+		out.glow = out.colour * 0.25;
 	}
 	return out;
 }
 
-struct Way
-{
-	vessel: bool,
-	reach: f32,
-	toViewer: vec3f,
-	up: vec3f,
-};
+// Turned an eighth and tipped by 30 degrees.
+const corner_on = vec4f(0.2391176, 0.3696438, 0.0990458, 0.8923991);
 
-fn voxel_at(piece: Piece, cell: vec3i, way: Way) -> Voxel
+fn voxel_at(piece: Piece, cell: vec3i, vessel: bool) -> Voxel
 {
-	if (way.vessel) { return vessel_voxel(piece, cell, way.reach, way.toViewer, way.up); }
+	if (vessel) { return vessel_voxel(piece, cell, i32(piece.b.y) - 1); }
 	return model_voxel(piece, cell);
 }
+fn size_of(piece: Piece, vessel: bool) -> vec3f { return select(piece.a.yzw, vec3f(piece.b.y), vessel); }
 
 struct Seen
 {
@@ -398,31 +402,28 @@ struct Seen
 };
 
 // `start` is from the first cell's corner.
-fn follow(piece: Piece, start: vec3f, direction: vec3f, steps: i32, way: Way) -> Seen
+fn follow(piece: Piece, start: vec3f, direction: vec3f, steps: i32, vessel: bool) -> Seen
 {
 	var out: Seen;
 	let d = select(direction, vec3f(1e-5), abs(direction) < vec3f(1e-5));
 	let inv = 1.0 / d;
 	let ahead = vec3i(sign(d));
-	let size = piece.a.yzw;
+	let size = size_of(piece, vessel);
 	var t = 0.0;
 	var axis = 2u;
-	if (!way.vessel)
+	let sides = (select(size, vec3f(0.0), d > vec3f(0.0)) - start) * inv;
+	let entry = max(sides.x, max(sides.y, sides.z));
+	if (entry > 0.0)
 	{
-		let sides = (select(size, vec3f(0.0), d > vec3f(0.0)) - start) * inv;
-		let entry = max(sides.x, max(sides.y, sides.z));
-		if (entry > 0.0)
-		{
-			t = entry;
-			axis = select(select(2u, 0u, sides.x >= sides.z), 1u, sides.y >= sides.x && sides.y >= sides.z);
-		}
+		t = entry;
+		axis = select(select(2u, 0u, sides.x >= sides.z), 1u, sides.y >= sides.x && sides.y >= sides.z);
 	}
 	var cell = vec3i(floor(start + d * (t + 1e-4)));
 	var next = (vec3f(cell + max(ahead, vec3i(0))) - start) * inv;
 	let stride = abs(inv);
 	for (var i = 0; i < steps; i++)
 	{
-		let voxel = voxel_at(piece, cell, way);
+		let voxel = voxel_at(piece, cell, vessel);
 		if (voxel.solid)
 		{
 			out.hit = true;
@@ -435,79 +436,57 @@ fn follow(piece: Piece, start: vec3f, direction: vec3f, steps: i32, way: Way) ->
 		if (next.x <= next.y && next.x <= next.z) { axis = 0u; t = next.x; next.x += stride.x; cell.x += ahead.x; }
 		else if (next.y <= next.z) { axis = 1u; t = next.y; next.y += stride.y; cell.y += ahead.y; }
 		else { axis = 2u; t = next.z; next.z += stride.z; cell.z += ahead.z; }
-		if (!way.vessel && (any(cell < vec3i(-1)) || any(cell > vec3i(size)))) { break; }
+		if (any(cell < vec3i(-1)) || any(cell > vec3i(size))) { break; }
 	}
 	return out;
+}
+
+// How open the side of a voxel is at a place on it: what touches it there, and what stands further off.
+fn openness(piece: Piece, seen: Seen, u: vec3f, v: vec3f, place: vec2f, vessel: bool) -> f32
+{
+	let beside = seen.cell + vec3i(seen.normal);
+	var shut = 0.0;
+	for (var i = 0; i < 8; i++)
+	{
+		let turn = select(i, i + 1, i > 3);
+		let step = vec2i(turn % 3 - 1, turn / 3 - 1);
+		let way = vec3i(u * f32(step.x) + v * f32(step.y));
+		let gap = select(select(1.0 - place, place, step < vec2i(0)), vec2f(0.0), step == vec2i(0));
+		if (voxel_at(piece, beside + way, vessel).solid) { shut += max(0.0, 1.0 - length(gap)) * select(0.24, 0.5, step.x == 0 || step.y == 0); }
+		if (voxel_at(piece, beside + way * 2 + vec3i(seen.normal), vessel).solid) { shut += 0.07; }
+		if (voxel_at(piece, beside + way * 3 + vec3i(seen.normal) * 3, vessel).solid) { shut += 0.055; }
+	}
+	return max(1.0 - shut, 0.12);
 }
 
 fn solids(piece: Piece, pixel: vec2f, vessel: bool) -> vec4f
 {
 	let pixels = piece.look.y;
 	let middle = piece.rect.xy + piece.rect.zw * 0.5;
-	// A vessel is seen from above, so that the top of what is in it shows.
-	const tip = 0.46;
-	var way: Way;
-	way.vessel = vessel;
-	way.reach = piece.rect.z * 0.5 / pixels - 1.9;
-	way.toViewer = select(vec3f(0.0, 0.0, 1.0), vec3f(0.0, sin(tip), cos(tip)), vessel);
-	way.up = select(vec3f(0.0, 1.0, 0.0), vec3f(0.0, cos(tip), -sin(tip)), vessel);
-	let key = vec3f(view.key.x, -view.key.y, view.key.z);
+	let size = size_of(piece, vessel);
+	let turn = select(piece.turn, corner_on, vessel);
+	let light = turned_back(turn, vec3f(view.key.x, -view.key.y, view.key.z));
+	let direction = turned_back(turn, vec3f(0.0, 0.0, -1.0));
 	var colour = vec3f(0.0);
 	var alpha = 0.0;
 	for (var s = 0; s < 4; s++)
 	{
 		let nudge = vec2f(f32((s * 2 + s / 2) % 4), f32(s)) * 0.25 - 0.375;
 		let p = (pixel + nudge - middle) / pixels;
-		var seen: Seen;
-		var light: vec3f;
-		if (vessel)
-		{
-			if (length(p) > way.reach + 2.4) { continue; }
-			let start = vec3f(p.x, 0.0, 0.0) - way.up * p.y + way.toViewer * (way.reach + 3.0) + 0.5;
-			seen = follow(piece, start, -way.toViewer, i32(way.reach) * 5 + 16, way);
-			light = vec3f(key.x, 0.0, 0.0) + way.up * key.y + way.toViewer * key.z;
-		}
-		else
-		{
-			let start = turned_back(piece.turn, vec3f(p.x, -p.y, 80.0)) + piece.a.yzw * 0.5;
-			seen = follow(piece, start, turned_back(piece.turn, vec3f(0.0, 0.0, -1.0)), i32(piece.a.y + piece.a.z + piece.a.w) + 6, way);
-			light = turned_back(piece.turn, key);
-		}
+		let start = turned_back(turn, vec3f(p.x, -p.y, 80.0)) + size * 0.5;
+		let seen = follow(piece, start, direction, i32(size.x + size.y + size.z) + 6, vessel);
 		if (!seen.hit) { continue; }
-		// What stands beside the face, a cell out from it.
-		var open = 1.0;
-		let out_ = seen.cell + vec3i(seen.normal);
 		let u = select(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), abs(seen.normal.x) > 0.5);
 		let v = abs(cross(seen.normal, u));
 		let place = fract(vec2f(dot(seen.at, u), dot(seen.at, v)));
-		for (var i = 0; i < 4; i++)
-		{
-			let along = select(place.x, place.y, i > 1);
-			let onwards = (i & 1) != 0;
-			let step = select(u, v, i > 1) * select(-1.0, 1.0, onwards);
-			if (voxel_at(piece, out_ + vec3i(step), way).solid) { open -= select(1.0 - along, along, onwards) * 0.3; }
-		}
-		let shade = follow(piece, seen.at + seen.normal * 0.03, light, select(14, 9, vessel), way);
-		var n = seen.normal;
-		if (vessel) { n = vec3f(n.x, -dot(n, way.up), dot(n, way.toViewer)); }
-		else { n = turned(piece.turn, n); n.y = -n.y; }
+		let open = openness(piece, seen, u, v, place, vessel);
+		let shade = follow(piece, seen.at + seen.normal * 0.03, light, 14, vessel);
+		var n = turned(turn, seen.normal);
+		n.y = -n.y;
 		let edge = min(min(place.x, 1.0 - place.x), min(place.y, 1.0 - place.y)) * pixels;
-		let bevel = select(1.0, 0.86, edge < 0.6 && pixels >= 4.0);
-		var here = lit(seen.voxel.colour * bevel, n, pixel, pixels * 4.0, max(open, 0.3), select(1.0, 0.0, shade.hit), 0.8, seen.voxel.glow);
-		if (vessel)
-		{
-			// The glass in front: a sheen in blocks, stronger towards the edge.
-			let q = (floor(p * 2.0) + 0.5) * 0.5 / (way.reach + 0.5);
-			let round2 = dot(q, q);
-			if (round2 < 0.93)
-			{
-				let front = vec3f(q, sqrt(1.0 - round2));
-				here += vec3f(0.9, 0.95, 1.0) * (pow(max(dot(front, normalize(view.key.xyz + vec3f(0.0, 0.0, 1.0))), 0.0), 90.0) * 0.9
-					+ pow(max(dot(front, normalize(vec3f(0.55, 0.7, 0.5))), 0.0), 26.0) * 0.12);
-				here += vec3f(0.35, 0.4, 0.5) * (pow(1.0 - front.z, 3.0) * 0.35);
-			}
-		}
-		colour += here;
+		let bevel = select(1.0, select(0.86, 0.5, vessel), edge < select(0.6, 0.75, vessel) && pixels >= 4.0);
+		// Corners take some of the direct light too, or bright things would hide them.
+		colour += lit(seen.voxel.colour * bevel * (0.5 + 0.5 * open), n, pixel, pixels * 4.0, open, select(1.0, 0.0, shade.hit), 0.8, seen.voxel.glow * bevel);
 		alpha += 1.0;
 	}
 	if (alpha <= 0.0) { return vec4f(0.0); }
