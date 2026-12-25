@@ -27,12 +27,15 @@ struct Frame
 	cuts: array<vec4f, 3>,	// more of `cut`, the first with no radius ending them
 	finish: vec4f,	// exposure, vignette, seconds, cells of marks along x (0 for no marks)
 	styles: array<vec4f, 32>,	// how groups of parts stand out: outline colour and strength; lift, fill light
+	weather: vec4f,	// how wet the ground is, how strong bounced light is, shocks
+	shocks: array<vec4f, 16>,	// two each: centre and radius; width, strength, and the centre's place in the picture
 };
 
 struct Material
 {
 	colour: vec4f,	// w: how much brightness varies from voxel to voxel
 	emission: vec4f,	// w: how much it mirrors
+	more: vec4f,	// x: how much its surface ripples
 };
 
 struct Part

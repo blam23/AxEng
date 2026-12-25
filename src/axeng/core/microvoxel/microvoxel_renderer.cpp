@@ -35,6 +35,9 @@ namespace
 	constexpr unsigned char s_steady_shader[] = {
 #embed "mv_steady.wgsl"
 	};
+	constexpr unsigned char s_warp_shader[] = {
+#embed "mv_warp.wgsl"
+	};
 	constexpr unsigned char s_bloom_shader[] = {
 #embed "../render3d/scene_bloom.wgsl"
 	};
@@ -63,8 +66,10 @@ namespace
 		std::array<glm::vec4, 3> cuts;
 		glm::vec4 finish;
 		std::array<glm::vec4, 32> styles;
+		glm::vec4 weather;
+		std::array<glm::vec4, 16> shocks;
 	};
-	static_assert(sizeof(FrameGpu) == 64 * 16);
+	static_assert(sizeof(FrameGpu) == 81 * 16);
 
 	struct MarkGpu
 	{
@@ -308,6 +313,7 @@ bool ax::microvoxel::Renderer::init(const wgpu::Device& device, const wgpu::Queu
 	m_steadyLayout = create_layout(device, "Microvoxel steady", { buffer_entry(0, ReadOnlyStorage), texture_entry(1, Sample::Uint),
 		texture_entry(2, Sample::UnfilterableFloat), texture_entry(3, Sample::Float), texture_entry(4, Sample::Float), sampler_entry(5),
 		storage_entry(6, s_hdr) });
+	m_warpLayout = create_layout(device, "Microvoxel warp", { texture_entry(0, Sample::Float), sampler_entry(1), storage_entry(2, s_hdr) });
 	m_postLayout = create_layout(device, "Microvoxel bloom", { texture_entry(0, Sample::Float, drawn), sampler_entry(1, drawn) });
 	m_tonemapLayout = create_layout(device, "Microvoxel tone map", { texture_entry(0, Sample::Float, drawn),
 		buffer_entry(1, wgpu::BufferBindingType::Uniform, drawn), texture_entry(2, Sample::Float, drawn), sampler_entry(3, drawn),
@@ -338,6 +344,8 @@ bool ax::microvoxel::Renderer::init(const wgpu::Device& device, const wgpu::Queu
 	m_filterFar = compute(pixels, knownLayout, "filter_far", "GPU ms: mv filter");
 	m_steady = compute(create_shader(device, joined({ common, text(s_steady_shader) }), "Microvoxel steady"),
 		create_pipeline_layout(device, { m_sceneLayout, m_steadyLayout }), "steady", "GPU ms: mv anti-aliasing");
+	m_warp = compute(create_shader(device, joined({ common, text(s_warp_shader) }), "Microvoxel warp"),
+		create_pipeline_layout(device, { m_sceneLayout, m_warpLayout }), "warp", "GPU ms: mv shocks");
 
 	{
 		const auto shader{ create_shader(device, joined({ common, text(s_part_shader) }), "Microvoxel parts") };
@@ -408,8 +416,9 @@ bool ax::microvoxel::Renderer::init(const wgpu::Device& device, const wgpu::Queu
 
 void ax::microvoxel::Renderer::set_material(MaterialId id, const Material& material)
 {
-	m_palette[id * 2u] = glm::vec4{ material.colour, material.variation };
-	m_palette[id * 2u + 1u] = glm::vec4{ material.emission, material.gloss };
+	m_palette[id * 3u] = glm::vec4{ material.colour, material.variation };
+	m_palette[id * 3u + 1u] = glm::vec4{ material.emission, material.gloss };
+	m_palette[id * 3u + 2u] = glm::vec4{ material.ripple, 0.0f, 0.0f, 0.0f };
 	m_paletteStale = true;
 }
 
@@ -656,6 +665,27 @@ void ax::microvoxel::Renderer::upload_lights()
 			if (words[0] < s_light_cell_words - 1) words[1 + words[0]++] = static_cast<std::uint32_t>(i);
 		}
 	}
+	// Where the lights give much more or less than they have been giving, bounced light has to catch up. It goes with the
+	// count, above it.
+	const auto cells{ static_cast<std::size_t>(m_lightCells.x) * m_lightCells.y };
+	const bool fresh{ m_cellLight.size() != cells };
+	m_cellLight.resize(cells);
+	for (std::size_t i{}; i < cells; ++i)
+	{
+		auto* words{ &m_lightCellData[i * s_light_cell_words] };
+		if (words[0] == 0 && m_cellLight[i] < 1.0f) { m_cellLight[i] = 0.0f; continue; }
+		float now{};
+		for (std::uint32_t l{}; l < words[0]; ++l)
+		{
+			const auto& light{ m_lights[words[1 + l]] };
+			now += glm::dot(light.colour, glm::vec3{ 0.2126f, 0.7152f, 0.0722f }) * light.reach;
+		}
+		auto& lately{ m_cellLight[i] };
+		if (fresh) lately = now;
+		const float change{ std::abs(now - lately) / (lately + 120.0f) };
+		words[0] |= static_cast<std::uint32_t>(std::clamp((change - 0.25f) * 1.4f, 0.0f, 1.0f) * 255.0f) << 8;
+		lately += (now - lately) * 0.08f;
+	}
 	if (count > 0) m_queue.WriteBuffer(m_lightBuffer, 0, lights.data(), lights.size() * sizeof(LightGpu));
 	m_queue.WriteBuffer(m_lightCellBuffer, 0, m_lightCellData.data(), m_lightCellData.size() * 4);
 	m_stats.lights = static_cast<std::uint32_t>(count);
@@ -745,6 +775,18 @@ void ax::microvoxel::Renderer::upload_frame(const Target& target)
 		frame.styles[i * 2] = { style.outline, style.strength };
 		frame.styles[i * 2 + 1] = { style.lift, style.fill, 0.0f, 0.0f };
 	}
+	const auto shocks{ std::min<std::size_t>(m_shocks.size(), max_shocks) };
+	frame.weather = { std::clamp(settings.wetness, 0.0f, 1.0f), settings.indirect, static_cast<float>(shocks), 0.0f };
+	for (std::size_t i{}; i < shocks; ++i)
+	{
+		const auto& shock{ m_shocks[m_shocks.size() - shocks + i] };
+		const auto away{ shock.centre - m_view.position };
+		const float deep{ std::max(glm::dot(away, forward), 1.0f) };
+		frame.shocks[i * 2] = { shock.centre, shock.radius };
+		frame.shocks[i * 2 + 1] = { std::max(shock.width, 1.0f), shock.strength,
+			(glm::dot(away, right) / (deep * tanX) * 0.5f + 0.5f) * static_cast<float>(target.width),
+			(0.5f - glm::dot(away, up) / (deep * tanY) * 0.5f) * static_cast<float>(target.height) };
+	}
 	m_queue.WriteBuffer(m_frameBuffer, 0, &frame, sizeof frame);
 
 	const TonemapGpu tonemap{ .op = 1, .encodeSrgb = is_srgb(target.format) ? 0u : 1u, .exposure = settings.exposure, .white = 4.0f,
@@ -803,6 +845,9 @@ void ax::microvoxel::Renderer::create_target_groups()
 	for (std::size_t i{}; i < 2; ++i)
 		m_steadyGroups[i] = create_group(m_device, m_steadyLayout, "Microvoxel steady", { bind(0, m_partBuffers[1 - i]), bind(1, m_seenKeys),
 			bind(2, m_seenDistance), bind(3, m_colour), bind(4, m_history[1 - i]), bind(5, m_sampler), bind(6, m_history[i]) });
+	// Out of what is kept for the next frame, into what this one is done with.
+	m_warpGroups[0] = create_group(m_device, m_warpLayout, "Microvoxel warp", { bind(0, m_history[0]), bind(1, m_sampler), bind(2, m_colour) });
+	m_warpGroups[1] = create_group(m_device, m_warpLayout, "Microvoxel warp", { bind(0, m_history[1]), bind(1, m_sampler), bind(2, m_colour) });
 	const std::array<const wgpu::Texture*, 3> sources{ &m_history[0], &m_history[1], &m_colour };
 	m_downGroups.clear();
 	m_upGroups.clear();
@@ -925,6 +970,8 @@ void ax::microvoxel::Renderer::encode(wgpu::CommandEncoder& encoder, const Targe
 	const bool steady{ m_settings.temporalAntiAliasing };
 	if (steady) dispatch(m_steady, m_steadyGroups[m_flip], nullptr, tiles);
 	m_hasHistory = steady;
+	const bool warped{ steady && !m_shocks.empty() };
+	if (warped) dispatch(m_warp, m_warpGroups[m_flip], nullptr, tiles);
 
 	const auto draw{ [&](const wgpu::TextureView& view, const wgpu::RenderPipeline& pipeline, const wgpu::BindGroup& group, bool keep, const char* category)
 	{
@@ -942,7 +989,7 @@ void ax::microvoxel::Renderer::encode(wgpu::CommandEncoder& encoder, const Targe
 		pass.Draw(3);
 		pass.End();
 	} };
-	const std::size_t source{ steady ? m_flip : 2u };
+	const std::size_t source{ steady && !warped ? m_flip : 2u };
 	if (m_settings.bloom > 0.0f)
 	{
 		draw(m_bloom.front().CreateView(), m_bloomFirst, m_downGroups[source], false, "GPU ms: mv bloom");

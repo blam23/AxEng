@@ -81,9 +81,25 @@ Parts with the same `group` are one figure. Its `style` picks an entry of `Setti
 whole (never between its own parts), a lift to the light it gets, and a little light of its own colour, so that it can be
 told from its neighbours and from the ground in any light. Style 0 is plain.
 
-### Shining materials
-`Material::gloss` mirrors what is round a surface of the volume with one ray a pixel: surfaces in the picture as they look,
-others by their colour alone, and the sky. It costs only the pixels that show such a material. Nothing is see-through.
+### Bounced light
+Each face follows one bounce a frame and keeps the average. A surface in the picture gives back what it looks like, so light
+goes on bouncing between those; one that is not is lit there and then by the sun or by one of the lights near it, picked in
+proportion to what it gives. Where a cell's lights change quickly, faces remember less, so a flash is seen to bounce.
+`Settings::indirect` scales what arrives by bouncing.
+
+### Shining and wet surfaces
+- `Material::gloss` mirrors what is round a surface of the volume with one ray a pixel: surfaces in the picture as they look,
+  others by their colour alone, and the sky. Lights show in it as glints. It costs only the pixels that show it. Nothing is
+  see-through.
+- Parts are mirrored by following the ray through the picture, in steps. That suits a view that looks down: a ray off the
+  ground goes up and away from the viewer and meets sides that face the view. What the picture hides is not mirrored.
+- `Material::ripple` makes the top of a material move like water.
+- `Settings::wetness` darkens level ground and fills its hollows with puddles, with drops falling in them.
+
+### Shocks
+`Renderer::shocks()` bends the picture along the edge of a growing ball and sends a ripple over water and puddles. Fill it
+again every frame, growing the radius and fading the strength. It is done after temporal anti-aliasing, so nothing is left
+behind, and needs it to be on. It costs nothing while there are none.
 
 ### Things to know
 - `note_edit` makes light settle quickly round a change to the volume. Without it, bounced light takes about a second.
@@ -95,10 +111,10 @@ others by their colour alone, and the sky. It costs only the pixels that show su
 - It needs 14 storage buffers a shader stage, more than WebGPU's default of 8, so it does not run in every browser.
 
 ### Not done yet
-Reflections, transparent materials, automatic exposure, and light reuse between neighbouring faces (ReSTIR).
+Transparent materials, automatic exposure, and light reuse between neighbouring faces (ReSTIR).
 
 ## Tests
 
 - `test_microvoxel.cpp`: random edits against a plain map, storage, hashes, carving and hardness, dirty lists.
 - `test_microvoxel_renderer.cpp` (needs a D3D12 device): shadows from the volume and from parts, edits, buffer growth,
-  turned and hidden parts, lights and walls, cutting away, and every effect and debug view without GPU errors.
+  turned and hidden parts, lights and walls, light off what is out of the picture, shocks, rain and ripples, cutting away, and every effect and debug view without GPU errors.

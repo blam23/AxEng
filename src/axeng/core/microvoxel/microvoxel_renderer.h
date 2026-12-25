@@ -22,6 +22,7 @@ namespace ax::microvoxel
 		float variation{ 0.06f };	// how much brightness varies from voxel to voxel
 		glm::vec3 emission{};
 		float gloss{};	// how much it mirrors what is round it, 0 to 1
+		float ripple{};	// how much the top of it moves like water, 0 to 1; shows in what it mirrors
 	};
 
 	// A small rigid model: up to 64 voxels a side, x fastest, then z, then y.
@@ -94,6 +95,16 @@ namespace ax::microvoxel
 		float radius{ 2.0f };	// voxels, for the softness of its shadows
 	};
 
+	// A pressure wave: a ball that bends the picture at its edge and sends a ripple over anything that shines. See
+	// Renderer::shocks.
+	struct Shock
+	{
+		glm::vec3 centre{};	// voxels
+		float radius{};	// voxels, for the caller to grow
+		float width{ 24.0f };	// voxels
+		float strength{ 1.0f };	// 0 to 1, for the caller to fade
+	};
+
 	struct View
 	{
 		glm::vec3 position{};	// voxels
@@ -125,6 +136,8 @@ namespace ax::microvoxel
 		std::uint32_t lightRays{ 2 };	// 0 to 4 for each face
 		float bounceHistory{ 64.0f }, sunHistory{ 6.0f }, lightHistory{ 8.0f };	// frames
 		float bounceDistance{ 24.0f };	// metres
+		float indirect{ 1.0f };	// scales bounced light where it is seen
+		float wetness{};	// 0 to 1: darkens level ground, and fills its hollows with puddles that mirror
 		float frameSeconds{ 1.0f / 60.0f };	// how far particles move each frame
 		float particleGravity{ 220.0f };	// voxels a second, each second
 		bool temporalAntiAliasing{ true };
@@ -170,6 +183,8 @@ namespace ax::microvoxel
 		std::vector<PointLight>& lights() noexcept { return m_lights; }
 		// Painted in order, the last on top. Past max_marks, or 23 over one 2 m square, the first are left out.
 		std::vector<Mark>& marks() noexcept { return m_marks; }
+		// Fill again every frame. Past max_shocks the first are left out.
+		std::vector<Shock>& shocks() noexcept { return m_shocks; }
 		View& view() noexcept { return m_view; }
 		Settings& settings() noexcept { return m_settings; }
 
@@ -190,6 +205,7 @@ namespace ax::microvoxel
 		static constexpr std::uint32_t max_parts{ 16384 };
 		static constexpr std::uint32_t max_lights{ 1024 };
 		static constexpr std::uint32_t max_marks{ 512 };
+		static constexpr std::uint32_t max_shocks{ 8 };
 		static constexpr std::uint32_t max_models{ 4096 };
 		static constexpr std::uint32_t max_particles{ 65536 };
 
@@ -221,9 +237,11 @@ namespace ax::microvoxel
 		std::vector<Part> m_parts{};
 		std::vector<PointLight> m_lights{};
 		std::vector<Mark> m_marks{};
+		std::vector<Shock> m_shocks{};
+		std::vector<float> m_cellLight{};	// what each cell of lights has been giving lately
 		std::vector<std::uint32_t> m_markCellData{};
 		float m_seconds{};
-		std::array<glm::vec4, 512> m_palette{};
+		std::array<glm::vec4, 768> m_palette{};
 		bool m_paletteStale{ true }, m_modelsStale{ true }, m_groupsStale{ true };
 		std::vector<std::uint32_t> m_modelHeaders{}, m_modelData{};
 		struct ModelRange
@@ -266,14 +284,14 @@ namespace ax::microvoxel
 		wgpu::Sampler m_sampler{};
 
 		wgpu::BindGroupLayout m_sceneLayout{}, m_splatLayout{}, m_faceLayout{}, m_knownLayout{}, m_steadyLayout{}, m_postLayout{}, m_tonemapLayout{};
-		wgpu::BindGroupLayout m_seeLayout{}, m_collectLayout{}, m_scatterLayout{}, m_composeLayout{}, m_particleMoveLayout{}, m_particleDrawLayout{};
-		std::array<wgpu::BindGroup, 2> m_sceneGroups{}, m_steadyGroups{};
+		wgpu::BindGroupLayout m_seeLayout{}, m_collectLayout{}, m_scatterLayout{}, m_composeLayout{}, m_particleMoveLayout{}, m_particleDrawLayout{}, m_warpLayout{};
+		std::array<wgpu::BindGroup, 2> m_sceneGroups{}, m_steadyGroups{}, m_warpGroups{};
 		wgpu::BindGroup m_splatGroup{}, m_faceGroup{}, m_knownGroup{}, m_seeGroup{}, m_collectGroup{}, m_scatterGroup{}, m_composeGroup{}, m_particleMoveGroup{}, m_particleDrawGroup{};
 		std::vector<wgpu::BindGroup> m_downGroups{}, m_upGroups{};
 		std::array<wgpu::BindGroup, 3> m_tonemapGroups{};
 
 		wgpu::RenderPipeline m_partPipeline{}, m_particlePipeline{}, m_bloomFirst{}, m_bloomDown{}, m_bloomUp{};
-		ComputePass m_moveParticles{}, m_splat{}, m_see{}, m_collect{}, m_sizeDispatch{}, m_light{}, m_filterNear{}, m_filterFar{}, m_scatter{}, m_compose{}, m_steady{};
+		ComputePass m_moveParticles{}, m_splat{}, m_see{}, m_collect{}, m_sizeDispatch{}, m_light{}, m_filterNear{}, m_filterFar{}, m_scatter{}, m_compose{}, m_steady{}, m_warp{};
 		wgpu::ShaderModule m_tonemapShader{};
 		wgpu::PipelineLayout m_tonemapPipelineLayout{};
 		struct TonemapPipeline

@@ -465,6 +465,65 @@ TEST_F(MicrovoxelRendererTest, ShiningFloorsMirrorWhatStandsOnThem)
 	EXPECT_GE(redness(), plain + 8);
 }
 
+TEST_F(MicrovoxelRendererTest, LampsBounceOffWhatIsOutOfThePicture)
+{
+	// A red wall past the edge of the picture, lit by a lamp the floor in view cannot see over the low wall between them.
+	auto& settings{ renderer->settings() };
+	settings.sunColour = {};
+	settings.skyTop = settings.skyHorizon = glm::vec3{ 0.002f };
+	settings.exposure = 6.0f;
+	volume.fill({ 58, 8, 0 }, { 62, 40, 64 }, s_red);
+	volume.fill({ 50, 8, 0 }, { 52, 22, 64 }, s_grey);
+	const auto redness{ [this] { render(90); const auto seen{ at(40.0f, 32.0f) }; return seen.r - (seen.g + seen.b) / 2; } };
+	const int dark{ redness() };
+	renderer->lights() = { { .position = { 55.0f, 16.0f, 32.0f }, .reach = 120.0f, .colour = glm::vec3{ 6.0f }, .radius = 1.0f } };
+	EXPECT_GT(redness(), dark + 3);
+}
+
+TEST_F(MicrovoxelRendererTest, ShocksBendThePictureAndLeaveNothingBehind)
+{
+	for (int x{}; x < 64; x += 8) volume.fill({ x, 7, 0 }, { x + 4, 8, 64 }, s_red);
+	renderer->settings().temporalAntiAliasing = true;
+	render(40);
+	const auto before{ pixels };
+	const auto changed{ [&]
+	{
+		int count{};
+		for (std::size_t i{}; i < pixels.size(); i += 4) count += std::abs(pixels[i] - before[i]) > 24;
+		return count;
+	} };
+	renderer->shocks() = { { .centre = { 32.0f, 8.0f, 32.0f }, .radius = 12.0f, .width = 6.0f, .strength = 1.0f } };
+	render(1);
+	const int bent{ changed() };
+	EXPECT_GT(bent, 300);
+	renderer->shocks().clear();
+	render(1);
+	EXPECT_LT(changed(), bent / 6);
+	// More than there is room for, and one behind the view.
+	renderer->shocks().assign(20, { .centre = { 32.0f, 900.0f, 32.0f }, .radius = 5.0f });
+	render(2);
+}
+
+TEST_F(MicrovoxelRendererTest, RainDarkensTheGroundAndWaterMoves)
+{
+	const auto total{ [this] { int sum{}; for (const auto one : pixels) sum += one; return sum; } };
+	render();
+	const int dry{ total() };
+	renderer->settings().wetness = 1.0f;
+	render();
+	EXPECT_LT(total(), dry * 97 / 100);
+	renderer->settings().wetness = 0.0f;
+	// A light mirrored in it shifts from one moment to the next.
+	renderer->set_material(s_grey, { .colour = glm::vec3{ 0.05f }, .variation = 0.0f, .gloss = 0.9f, .ripple = 1.0f });
+	renderer->lights() = { { .position = { 32.0f, 60.0f, 32.0f }, .reach = 200.0f, .colour = glm::vec3{ 8.0f }, .radius = 1.0f } };
+	render(60);
+	const auto before{ pixels };
+	render(12);
+	int moved{};
+	for (std::size_t i{}; i < pixels.size(); i += 4) moved += std::abs(pixels[i] - before[i]) > 12;
+	EXPECT_GT(moved, 20);
+}
+
 TEST_F(MicrovoxelRendererTest, SeveralPlacesCanBeCutOpen)
 {
 	volume.fill({ 0, 40, 0 }, { 64, 42, 64 }, s_red);

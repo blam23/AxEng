@@ -82,7 +82,7 @@ fn scatter(@builtin(global_invocation_id) id: vec3u)
 		let h = trace_volume(p, frame.sun.xyz, 1e5, false);
 		if (!h.hit) { here += frame.sunColour.rgb * 0.35; }
 		let cell = light_cell(p);
-		let count = min(lightCells[cell], 31u);
+		let count = lights_in(cell);
 		for (var l = 0u; l < count; l++)
 		{
 			let index = lightCells[cell + 1u + l];
@@ -126,11 +126,97 @@ fn outline(id: vec2u, group: u32, distance: f32) -> vec4f
 	return found;
 }
 
-// What a shining surface mirrors: other surfaces in the picture as they look, and the sky.
-fn mirrored(p: vec3f, n: vec3f, d: vec3f) -> vec3f
+fn lattice(p: vec2f) -> f32 { return unit(hash_u32((u32(i32(p.x)) * 73856093u) ^ (u32(i32(p.y)) * 19349663u))); }
+
+fn noise(p: vec2f) -> f32
 {
-	let r = reflect(d, n);
+	let i = floor(p);
+	let f = fract(p);
+	let u = f * f * (3.0 - 2.0 * f);
+	return mix(mix(lattice(i), lattice(i + vec2f(1.0, 0.0)), u.x), mix(lattice(i + vec2f(0.0, 1.0)), lattice(i + 1.0), u.x), u.y);
+}
+
+// The slope of a rippling surface, one for each voxel: waves that cross, rain where it is wet, and shocks going by.
+fn ripples(p: vec3f, waves: f32) -> vec2f
+{
+	let q = floor(p.xz) + 0.5;
+	let time = frame.finish.z;
+	var slope = vec2f(0.0);
+	if (waves > 0.0)
+	{
+		slope += vec2f(0.8, 0.6) * cos(dot(q, vec2f(0.8, 0.6)) * 0.21 + time * 1.9) * 0.05;
+		slope += vec2f(-0.45, 0.89) * cos(dot(q, vec2f(-0.45, 0.89)) * 0.33 + time * 2.6) * 0.05;
+		slope += vec2f(0.95, -0.31) * cos(dot(q, vec2f(0.95, -0.31)) * 0.62 + time * 3.7) * 0.04;
+		slope += (vec2f(noise(q * 0.3 + time * 1.3), noise(q * 0.3 + 40.0 - time * 1.1)) - 0.5) * 0.16;
+		slope *= waves;
+	}
+	if (frame.weather.x > 0.0)
+	{
+		// A drop at a time in each square, its ring spreading for half a second.
+		let square = floor(q / 14.0);
+		let beat = time * 2.0 + lattice(square + 17.0);
+		let at = (square + 0.2 + 0.6 * vec2f(lattice(square + floor(beat) * 7.0), lattice(square - floor(beat) * 5.0))) * 14.0;
+		let away = q - at;
+		let far = length(away);
+		let ring = far - fract(beat) * 7.0;
+		slope += away / max(far, 0.5) * exp(-ring * ring) * (1.0 - fract(beat)) * 0.35 * frame.weather.x;
+	}
+	for (var i = 0u; i < u32(frame.weather.z); i++)
+	{
+		let away = q - frame.shocks[i * 2u].xz;
+		let far = max(length(away), 0.5);
+		let band = (far - frame.shocks[i * 2u].w) / frame.shocks[i * 2u + 1u].x;
+		slope += away / far * exp(-band * band * 4.0) * frame.shocks[i * 2u + 1u].y * 0.5;
+	}
+	return slope;
+}
+
+// The parts a mirrored ray meets, looked for in the picture itself. The view always looks down, so a ray off the ground
+// goes up and away from it and meets sides that face the view, which are there to be found.
+fn mirrored_part(p: vec3f, r: vec3f, tMax: f32, shift: f32) -> vec4f
+{
+	for (var i = 0; i < 16; i++)
+	{
+		let along = (f32(i) + shift) * 5.0 + 1.5;
+		if (along > tMax) { break; }
+		let v = p + r * along - frame.camera.xyz;
+		let z = dot(v, frame.forward.xyz);
+		let ndc = vec2f(dot(v, frame.right.xyz) / frame.right.w, dot(v, frame.up.xyz) / frame.up.w) / z + frame.jitter.xy;
+		if (any(abs(ndc) >= vec2f(1.0))) { break; }
+		let pixel = vec2u((ndc * vec2f(0.5, -0.5) + 0.5) * vec2f(frame.size.xy));
+		let key = textureLoad(seenKeys, pixel, 0).xy;
+		if ((key.y & keyPart) == 0u) { continue; }
+		let behind = z - textureLoad(seenDistance, pixel, 0).x;
+		if (behind < -1.5 || behind > 16.0) { continue; }
+		let slot = known_face(key);
+		if (slot != noFace) { return vec4f(faces[slot].shade.rgb, 1.0); }
+	}
+	return vec4f(0.0);
+}
+
+// The lights themselves, seen in a shining surface.
+fn glints(p: vec3f, r: vec3f, sharp: f32) -> vec3f
+{
+	var out = vec3f(0.0);
+	let cell = light_cell(p);
+	let count = lights_in(cell);
+	for (var i = 0u; i < count; i++)
+	{
+		let light = lights[lightCells[cell + 1u + i]];
+		let to = light.position.xyz - p;
+		let d2 = dot(to, to);
+		let fade = max(0.0, 1.0 - d2 / (light.position.w * light.position.w));
+		out += light.colour.rgb * (pow(max(dot(r, to / sqrt(d2 + 0.01)), 0.0), sharp) * fade);
+	}
+	return out;
+}
+
+// What a shining surface mirrors: other surfaces in the picture as they look, and the sky.
+fn mirrored(p: vec3f, n: vec3f, r: vec3f, shift: f32) -> vec3f
+{
 	let h = trace_volume(p + n * 0.02, r, 480.0, false);
+	let part = mirrored_part(p, r, h.t, shift);
+	if (part.a > 0.0) { return part.rgb; }
 	if (!h.hit) { return sky(r) + frame.sunColour.rgb * (pow(max(dot(r, frame.sun.xyz), 0.0), 90.0) * 6.0); }
 	let key = volume_key(h.voxel, h.face);
 	let slot = known_face(key);
@@ -180,12 +266,37 @@ fn compose(@builtin(global_invocation_id) id: vec3u)
 			}
 			else if ((key.y & keyPart) == 0u && ((key.y >> 10u) & 255u) == 0u)
 			{
-				let gloss = palette[volume_material(key_voxel(key))].emission.w;
-				if (gloss > 0.0)
+				let material = palette[volume_material(key_voxel(key))];
+				var gloss = material.emission.w;
+				let level = key_face(key) == 3u;
+				if (level && material.more.x <= 0.0 && frame.weather.x > 0.0)
+				{
+					// Rain darkens the ground, and stands in its hollows.
+					let puddle = smoothstep(0.55, 0.7, noise(p.xz / 37.0) * 0.75 + noise(p.xz / 9.0) * 0.25);
+					colour *= 1.0 - frame.weather.x * (0.22 + 0.25 * puddle);
+					gloss = max(gloss, frame.weather.x * puddle * 0.8);
+				}
+				if (gloss > 0.02)
 				{
 					let d = normalize(ray);
-					let grazing = pow(1.0 - max(dot(normal, -d), 0.0), 4.0);
-					colour = mix(colour, mirrored(p, normal, d), gloss * (0.35 + 0.65 * grazing));
+					var n = normal;
+					var swell = 0.0;
+					if (level)
+					{
+						let slope = ripples(p, material.more.x);
+						// The sky is much the same wherever a steep view is mirrored to, so waves are told by how they lean.
+						swell = clamp(dot(slope, normalize(vec2f(0.8, 0.6) + frame.sun.xz)) * 3.4, -0.45, 0.9) * material.more.x;
+						// A voxel here and there catches the light on a crest.
+						let glitter = lattice(floor(p.xz) + floor(frame.finish.z * 5.0 + lattice(floor(p.xz)) * 5.0) * 31.0);
+						swell += smoothstep(0.18, 0.6, swell) * step(0.86, glitter) * 1.7;
+						n = normalize(vec3f(-slope.x, 1.0, -slope.y));
+					}
+					var r = reflect(d, n);
+					r = select(r, vec3f(r.x, max(r.y, 0.02), r.z), level);
+					let grazing = pow(1.0 - max(dot(n, -d), 0.0), 4.0);
+					let shift = fract(f32((id.x * 5u + id.y * 3u) & 7u) * 0.125 + f32(frame.size.z & 7u) * 0.381966);
+					colour = mix(colour, mirrored(p, normal, r, shift), gloss * (0.35 + 0.65 * grazing)) * (1.0 + swell);
+					colour += glints(p, r, 160.0) * gloss * 0.55;
 				}
 			}
 		}

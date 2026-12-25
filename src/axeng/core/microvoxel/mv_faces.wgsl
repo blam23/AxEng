@@ -166,6 +166,10 @@ fn light_cell(p: vec3f) -> u32
 	return u32(c.x + c.y * i32(frame.lightGrid.x)) * 32u;
 }
 
+// Lights in a cell, and how sudden the change in what they give is, 0 to 1.
+fn lights_in(cell: u32) -> u32 { return min(lightCells[cell] & 255u, 31u); }
+fn hurry_in(cell: u32) -> f32 { return f32((lightCells[cell] >> 8u) & 255u) / 255.0; }
+
 fn brightness(c: vec3f) -> f32 { return dot(c, vec3f(0.2126, 0.7152, 0.0722)); }
 
 // Evenly spread over frames, and different from face to face.
@@ -221,7 +225,10 @@ fn light_faces(@builtin(global_invocation_id) id: vec3u)
 	var chosenWeight = vec2f(0.0);
 	var pick = random2(slot, 1u);
 	let cell = light_cell(s.point);
-	let count = min(lightCells[cell], 31u);
+	let count = lights_in(cell);
+	// Where light comes and goes quickly, what has been gathered counts for less, so a flash is seen to bounce.
+	let history = mix(frame.limits.x, min(frame.limits.x, 14.0), hurry_in(cell));
+	bounced.w = min(bounced.w, history);
 	for (var i = 0u; i < count; i++)
 	{
 		let index = lightCells[cell + 1u + i];
@@ -245,9 +252,10 @@ fn light_faces(@builtin(global_invocation_id) id: vec3u)
 	var sunShare = 0.0;
 	var second = false;
 	var secondPoint = vec3f(0.0);
-	var secondColour = vec3f(0.0);
+	var secondColour = vec3f(0.0);	// what comes back if nothing is in the way
+	var secondLight = noFace;	// or the sun
 	let skip = select(0.0, 1.5 * f32(frame.movers.w), s.part);
-	// 0: sun, 1: a bounce, 2: sun on what the bounce found, 3 and on: lights. One loop so the trace is compiled once.
+	// 0: sun, 1: a bounce, 2: the sun or a light on what the bounce found, 3 and on: lights. One loop so the trace is compiled once.
 	for (var ray = 0u; ray < frame.table.y; ray++)
 	{
 		var o = start;
@@ -261,9 +269,19 @@ fn light_faces(@builtin(global_invocation_id) id: vec3u)
 			if (ray == 0u && facingSun <= 0.0) { continue; }
 			if (ray == 2u && !second) { continue; }
 			if (ray == 2u) { o = secondPoint; ahead = 0.0; }
-			let spread = sqrt(r.y) * frame.sun.w;
-			d = normalize(frame.sun.xyz + (sunSide * cos(r.x * 6.2831853) + sunUp * sin(r.x * 6.2831853)) * spread);
-			tMax = 1e5;
+			if (ray == 2u && secondLight != noFace)
+			{
+				let aim = lights[secondLight].position.xyz;
+				tMax = max(distance(aim, o), 1e-3);
+				d = (aim - o) / tMax;
+				tMax -= lights[secondLight].colour.w * 0.5;
+			}
+			else
+			{
+				let spread = sqrt(r.y) * frame.sun.w;
+				d = normalize(frame.sun.xyz + (sunSide * cos(r.x * 6.2831853) + sunUp * sin(r.x * 6.2831853)) * spread);
+				tMax = 1e5;
+			}
 		}
 		else if (ray == 1u)
 		{
@@ -286,25 +304,44 @@ fn light_faces(@builtin(global_invocation_id) id: vec3u)
 		if (ray == 0u) { sunShare = select(1.0, 0.0, blocked); }
 		else if (ray == 1u)
 		{
-			if (mover >= 0.0) { light = mover_colour(o + d * (ahead + mover + 0.5)) * 0.6 * frame.skyHorizon.rgb; }
+			if (mover >= 0.0) { light = mover_colour(o + d * (ahead + mover + 0.5)) * (0.6 * frame.skyHorizon.rgb + direct * 0.2); }
 			else if (h.hit)
 			{
 				let key = volume_key(h.voxel, h.face);
 				let known = known_face(key);
-				if (known != noFace && faces[known].shade.w > 0.0) { light = faces[known].shade.rgb; }
+				// One long out of the picture may have been lit by something since gone.
+				if (known != noFace && faces[known].shade.w > 0.0 && frame.size.z - knownKeys[known].x < 120u) { light = faces[known].shade.rgb; }
 				else
 				{
 					let other = surface_of(key);
-					let facing = dot(other.normal, frame.sun.xyz);
-					second = facing > 0.0;
+					// One of the sun and the lights there, picked in proportion to what it would give.
+					let sunThere = frame.sunColour.rgb * max(0.0, dot(other.normal, frame.sun.xyz));
+					var sum = brightness(sunThere);
+					var taken = sum;
+					secondColour = sunThere;
+					var choice = random2(slot, 7u).x;
+					let cellThere = light_cell(other.point);
+					let countThere = lights_in(cellThere);
+					for (var i = 0u; i < countThere; i++)
+					{
+						let index = lightCells[cellThere + 1u + i];
+						let c = light_at(lights[index], other.point, other.normal);
+						let w = brightness(c);
+						if (w <= 0.0) { continue; }
+						sum += w;
+						let p = w / sum;
+						if (choice < p) { choice /= p; secondLight = index; secondColour = c; taken = w; }
+						else { choice = (choice - p) / max(1.0 - p, 1e-6); }
+					}
+					second = taken > 1e-5;
 					secondPoint = other.point;
-					secondColour = other.colour * max(0.0, facing);
+					secondColour *= other.colour * (sum / max(taken, 1e-6));
 					light = other.emission + other.colour * 0.3 * frame.skyHorizon.rgb;
 				}
 			}
 			else { light = sky(d); }
 		}
-		else if (ray == 2u) { if (!blocked) { light += secondColour * frame.sunColour.rgb; } }
+		else if (ray == 2u) { if (!blocked) { light += secondColour; } }
 		else if (!blocked)
 		{
 			arrived += light_at(lights[chosen[which]], s.point, s.normal) * (weights / max(chosenWeight[which], 1e-6));
@@ -320,7 +357,7 @@ fn light_faces(@builtin(global_invocation_id) id: vec3u)
 		let now = min(arrived / (f32(frame.table.y - 3u) * max(direct, vec3f(1e-5))), vec3f(3.0));
 		share = mix(share, now, 1.0 / min(frames, frame.limits.z));
 	}
-	faces[slot].bounced = vec4f(mix(bounced.rgb, light, 1.0 / min(frames, frame.limits.x)), min(frames, 1000.0));
+	faces[slot].bounced = vec4f(mix(bounced.rgb, light, 1.0 / min(frames, history)), min(frames, 1000.0));
 	faces[slot].shadows = vec4f(share, sunNow);
 	faces[slot].direct = vec4f(direct, 0.0);
 }
@@ -413,5 +450,5 @@ fn filter_far(@builtin(global_invocation_id) id: vec3u)
 	}
 	let sunlight = frame.sunColour.rgb * (max(0.0, dot(s.normal, frame.sun.xyz)) * faces[slot].smoothBounced.w);
 	let direct = faces[slot].direct.rgb * share / shareWeight;
-	faces[slot].shade = vec4f(s.colour * (sunlight + bounced / weight + direct) + s.emission, 1.0);
+	faces[slot].shade = vec4f(s.colour * (sunlight + bounced / weight * frame.weather.y + direct) + s.emission, 1.0);
 }
