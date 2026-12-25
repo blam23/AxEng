@@ -1,5 +1,7 @@
 #include "microvoxel_renderer.h"
 
+#include <tracy/Tracy.hpp>
+
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
@@ -425,6 +427,7 @@ void ax::microvoxel::Renderer::set_material(MaterialId id, const Material& mater
 
 std::uint32_t ax::microvoxel::Renderer::add_model(const PartModel& model)
 {
+	ZoneScopedN("Microvoxel::add_model");
 	const auto count{ static_cast<std::size_t>(model.size.x) * model.size.y * model.size.z };
 	if (model_count() >= max_models || glm::any(glm::lessThan(model.size, glm::ivec3{ 1 }))
 		|| glm::any(glm::greaterThan(model.size, glm::ivec3{ 64 })) || model.voxels.size() != count)
@@ -507,6 +510,7 @@ void ax::microvoxel::Renderer::clear_models()
 
 void ax::microvoxel::Renderer::set_volume(BrickVolume* volume)
 {
+	ZoneScopedN("Microvoxel::set_volume");
 	if (volume && volume->size().y > 1024)
 	{
 		spdlog::error("A microvoxel volume can be at most 1024 voxels high to be drawn");
@@ -528,6 +532,7 @@ void ax::microvoxel::Renderer::note_edit(glm::vec3 centre, float radius)
 
 void ax::microvoxel::Renderer::upload_volume()
 {
+	ZoneScopedN("Microvoxel::upload_volume");
 	using enum wgpu::BufferUsage;
 	const auto grid{ m_volume->grid() }, macros{ m_volume->macros() };
 	const auto bricks{ m_volume->bricks() };
@@ -539,6 +544,7 @@ void ax::microvoxel::Renderer::upload_volume()
 	const bool grown{ bricks.size() > m_brickCapacity };
 	if (m_volumeStale || grown)
 	{
+		ZoneScopedN("Microvoxel::upload every brick");
 		if (m_volumeStale)
 		{
 			m_gridBuffer = create_buffer(m_device, "Microvoxel grid", (grid.size() + macros.size()) * 4, Storage);
@@ -593,6 +599,7 @@ void ax::microvoxel::Renderer::upload_volume()
 
 void ax::microvoxel::Renderer::upload_models()
 {
+	ZoneScopedN("Microvoxel::upload_models");
 	const auto headerWords{ max_models * 4ull };
 	if (!m_modelBuffer || m_modelData.size() > m_modelCapacity)
 	{
@@ -615,6 +622,7 @@ void ax::microvoxel::Renderer::add_particles(std::span<const Particle> particles
 
 void ax::microvoxel::Renderer::upload_particles()
 {
+	ZoneScopedN("Microvoxel::upload_particles");
 	m_particlesLeft -= m_settings.frameSeconds;
 	if (m_particlesLeft <= 0.0f) m_nextParticle = m_particleCount = 0;
 	if (m_newParticles.size() > max_particles) m_newParticles.erase(m_newParticles.begin(), m_newParticles.end() - max_particles);
@@ -645,6 +653,7 @@ void ax::microvoxel::Renderer::upload_particles()
 
 void ax::microvoxel::Renderer::upload_lights()
 {
+	ZoneScopedN("Microvoxel::upload_lights");
 	const auto count{ std::min<std::size_t>(m_lights.size(), max_lights) };
 	std::vector<LightGpu> lights(count);
 	std::ranges::fill(m_lightCellData, 0u);
@@ -694,6 +703,7 @@ void ax::microvoxel::Renderer::upload_lights()
 
 void ax::microvoxel::Renderer::upload_marks()
 {
+	ZoneScopedN("Microvoxel::upload_marks");
 	const auto count{ std::min<std::size_t>(m_marks.size(), max_marks) };
 	if (count == 0) return;
 	std::vector<MarkGpu> marks(count);
@@ -728,6 +738,7 @@ void ax::microvoxel::Renderer::upload_marks()
 
 void ax::microvoxel::Renderer::upload_frame(const Target& target)
 {
+	ZoneScopedN("Microvoxel::upload_frame");
 	const auto& settings{ m_settings };
 	const auto forward{ glm::normalize(m_view.forward) };
 	const auto right{ glm::normalize(glm::cross(forward, glm::vec3{ 0.0f, 1.0f, 0.0f })) };
@@ -810,6 +821,7 @@ void ax::microvoxel::Renderer::upload_frame(const Target& target)
 
 void ax::microvoxel::Renderer::resize(std::uint32_t width, std::uint32_t height)
 {
+	ZoneScopedN("Microvoxel::resize");
 	if (m_width == width && m_height == height) return;
 	m_width = width;
 	m_height = height;
@@ -831,6 +843,7 @@ void ax::microvoxel::Renderer::resize(std::uint32_t width, std::uint32_t height)
 
 void ax::microvoxel::Renderer::create_scene_groups()
 {
+	ZoneScopedN("Microvoxel::create_scene_groups");
 	for (std::size_t i{}; i < 2; ++i)
 		m_sceneGroups[i] = create_group(m_device, m_sceneLayout, "Microvoxel scene", { bind(0, m_frameBuffer), bind(1, m_paletteBuffer),
 			bind(2, m_gridBuffer), bind(3, m_occupancyBuffer), bind(4, m_materialBuffer), bind(5, m_modelBuffer), bind(6, m_partBuffers[i]) });
@@ -845,6 +858,7 @@ void ax::microvoxel::Renderer::create_scene_groups()
 
 void ax::microvoxel::Renderer::create_target_groups()
 {
+	ZoneScopedN("Microvoxel::create_target_groups");
 	m_seeGroup = create_group(m_device, m_seeLayout, "Microvoxel see", { bind(0, m_partKeys), bind(1, m_partDepth), bind(2, m_seenKeys), bind(3, m_seenDistance) });
 	m_collectGroup = create_group(m_device, m_collectLayout, "Microvoxel collect", { bind(4, m_seenKeys) });
 	m_scatterGroup = create_group(m_device, m_scatterLayout, "Microvoxel scatter", { bind(5, m_seenDistance), bind(6, m_fog) });
@@ -870,6 +884,7 @@ void ax::microvoxel::Renderer::create_target_groups()
 
 wgpu::RenderPipeline ax::microvoxel::Renderer::tonemap_pipeline(wgpu::TextureFormat format, std::uint32_t samples)
 {
+	ZoneScopedN("Microvoxel::tonemap_pipeline");
 	for (const auto& existing : m_tonemapPipelines) if (existing.format == format && existing.samples == samples) return existing.pipeline;
 	wgpu::ColorTargetState colour{};
 	colour.format = format;
@@ -891,6 +906,7 @@ wgpu::RenderPipeline ax::microvoxel::Renderer::tonemap_pipeline(wgpu::TextureFor
 
 void ax::microvoxel::Renderer::encode(wgpu::CommandEncoder& encoder, const Target& target, const PassTiming& timing)
 {
+	ZoneScopedN("Microvoxel::encode");
 	if (!m_volume || target.width == 0 || target.height == 0) return;
 	++m_frame;
 	m_flip = 1 - m_flip;
