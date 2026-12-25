@@ -2589,7 +2589,11 @@ void ax::Window::run_loop()
 
 	while (!glfwWindowShouldClose(m_window))
 	{
-		glfwPollEvents();
+		{
+			// The system may keep this for as long as it likes: while a title bar is held, for one.
+			ZoneScopedN("Window::poll-events");
+			glfwPollEvents();
+		}
 		if (glfwWindowShouldClose(m_window)) break;
 		// The rate can be changed while the loop runs (from an update callback).
 		if (m_fixedUpdateRate != schedulerRate)
