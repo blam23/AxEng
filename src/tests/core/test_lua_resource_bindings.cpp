@@ -24,6 +24,9 @@ namespace
 	constexpr unsigned char s_test_png_bytes[]{
 		#embed "../../../lua_tests/assets/frilly.png"
 	};
+	constexpr unsigned char s_test_font_bytes[]{
+		#embed "../../../fonts/Montserrat-Medium.ttf"
+	};
 
 	std::string lua_string_literal(const std::string& value)
 	{
@@ -298,6 +301,41 @@ TEST(LuaResourceBindings, IOBindingsAreUnavailableWithoutPermission)
 	ASSERT_TRUE(file.read(reinterpret_cast<char*>(signature), sizeof(signature)));
 	const unsigned char expected_signature[]{ 137, 80, 78, 71, 13, 10, 26, 10 };
 	EXPECT_TRUE(std::equal(signature, signature + sizeof(signature), expected_signature));
+}
+
+TEST(LuaResourceBindings, FontsAreLoadedFromTheirBytes)
+{
+	testlog::LogCapture::instance().expect_total_error_count(1);
+
+	const auto app_name{ make_app_name("axeng_test_fonts_") };
+	const auto user_directory{ get_user_directory(app_name) };
+	ScopedTestFiles cleanup{ {}, user_directory };
+	const std::string entry_point{
+		"local bytes = " + lua_string_literal({ reinterpret_cast<const char*>(s_test_font_bytes), sizeof(s_test_font_bytes) }) + "\n"
+		"local font = app.res.load_sdf_font('test', bytes)\n"
+		"assert(font.valid and font.sdf and font.width > 0 and font.height > 0)\n"
+		"local wide, narrow = font.glyphs[string.byte('M')], font.glyphs[string.byte('i')]\n"
+		"assert(wide.advance > narrow.advance and wide.width > narrow.width)\n"
+		"assert(font.baseline > 0 and font.space_advance > 0 and font.glyph_padding > 0)\n"
+		"local again = app.res.load_sdf_font('test', '')\n"
+		"assert(again.valid and again.ptr == font.ptr and again.glyphs[77].advance == wide.advance)\n"
+		"assert(not app.res.load_sdf_font('broken', 'not a font').valid)\n"
+		"return 0"
+	};
+	const std::string manifest{
+		"manifest = { name = '" + app_name +
+		"', headless = true, permissions = {}, scripts = { main = 'main.lua' }, entry_point = 'main' }"
+	};
+
+	ax::EmbeddedResourceLayout layout;
+	layout.emplace("manifest.luac", ax::EmbeddedResource{
+		reinterpret_cast<const uint8_t*>(manifest.data()), manifest.size() });
+	layout.emplace("main.lua", ax::EmbeddedResource{
+		reinterpret_cast<const uint8_t*>(entry_point.data()), entry_point.size() });
+
+	auto app{ ax::Application::from_embedded({}, std::move(layout)) };
+	app.set_user_directory(user_directory);
+	ASSERT_TRUE(app.try_load({}, wgpu::BackendType::Undefined));
 }
 
 TEST(LuaResourceBindings, InvalidTextureAndAtlasInputsFailGracefully)

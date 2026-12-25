@@ -158,18 +158,16 @@ void ax::lua::bindings::setup_resource_bindings(ax::Application& app, sol::state
 				return ret;
 			};
 
-		resource_lookup_table["get_sdf_font"] =
-			[&app, &state]() -> sol::table
+		const auto sdf_font_table =
+			[&state](Texture* const text, const SdfFont& font) -> sol::table
 			{
 				auto ret{ state.create_table() };
-				auto* const text{ app.m_textures.get(std::string{ sdf_font_texture_name }) };
 				if (text == nullptr)
 				{
 					ret["valid"] = false;
 					return ret;
 				}
 
-				const auto& font{ app.m_msdfFont };
 				auto glyphs{ state.create_table() };
 				for (size_t index{}; index < font_glyph_count; ++index)
 				{
@@ -193,6 +191,36 @@ void ax::lua::bindings::setup_resource_bindings(ax::Application& app, sol::state
 				// Glyph rectangles include the distance field's spread on every side, in reference pixels.
 				ret["glyph_padding"] = static_cast<float>(msdf_font_spread) * font.texelScale;
 				return ret;
+			};
+
+		resource_lookup_table["get_sdf_font"] =
+			[&app, sdf_font_table]() -> sol::table { return sdf_font_table(app.m_textures.get(std::string{ sdf_font_texture_name }), app.m_msdfFont); };
+
+		// A font of the caller's own, from the bytes of a TrueType or OpenType file. The same name gives the same font again.
+		resource_lookup_table["load_sdf_font"] =
+			[&app, sdf_font_table](const std::string& name, const std::string& data) -> sol::table
+			{
+				const auto textureName{ std::string{ sdf_font_texture_name } + ":" + name };
+				if (const auto it{ app.m_loadedFonts.find(name) }; it != app.m_loadedFonts.end())
+					return sdf_font_table(app.m_textures.get(textureName), it->second);
+
+				SdfFont font{};
+				std::vector<uint8_t> encoded{};
+				if (generate_msdf_font({ reinterpret_cast<const uint8_t*>(data.data()), data.size() }, font) != Error::Success ||
+					encode_png(font.width, font.height, 4, font.pixels.data(), font.width * 4, encoded) != Error::Success)
+				{
+					spdlog::error("The font '{}' could not be read.", name);
+					return sdf_font_table(nullptr, font);
+				}
+				auto* const texture{ app.m_textures.load_from_raw(textureName, {}, encoded) };
+				if (texture == nullptr)
+				{
+					spdlog::error("The font '{}' could not be made into a texture.", name);
+					return sdf_font_table(nullptr, font);
+				}
+				texture->set_msdf(true);
+				font.pixels = {};
+				return sdf_font_table(texture, app.m_loadedFonts.emplace(name, std::move(font)).first->second);
 			};
 
 		resource_lookup_table["create_temp_texture"] =
