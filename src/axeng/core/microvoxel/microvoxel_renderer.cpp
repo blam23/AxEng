@@ -37,6 +37,9 @@ namespace
 	constexpr unsigned char s_steady_shader[] = {
 #embed "mv_steady.wgsl"
 	};
+	constexpr unsigned char s_tilt_shader[] = {
+#embed "mv_tilt.wgsl"
+	};
 	constexpr unsigned char s_warp_shader[] = {
 #embed "mv_warp.wgsl"
 	};
@@ -71,8 +74,9 @@ namespace
 		glm::vec4 weather;
 		std::array<glm::vec4, 16> shocks;
 		std::array<glm::vec4, 8> openings;
+		glm::vec4 tilt, tiltDepth;
 	};
-	static_assert(sizeof(FrameGpu) == 89 * 16);
+	static_assert(sizeof(FrameGpu) == 91 * 16);
 
 	struct MarkGpu
 	{
@@ -317,6 +321,7 @@ bool ax::microvoxel::Renderer::init(const wgpu::Device& device, const wgpu::Queu
 		texture_entry(2, Sample::UnfilterableFloat), texture_entry(3, Sample::Float), texture_entry(4, Sample::Float), sampler_entry(5),
 		storage_entry(6, s_hdr) });
 	m_warpLayout = create_layout(device, "Microvoxel warp", { texture_entry(0, Sample::Float), sampler_entry(1), storage_entry(2, s_hdr) });
+	m_tiltLayout = create_layout(device, "Microvoxel tilt-shift", { texture_entry(0, Sample::Float), sampler_entry(1), storage_entry(2, s_hdr), texture_entry(3, Sample::UnfilterableFloat) });
 	m_postLayout = create_layout(device, "Microvoxel bloom", { texture_entry(0, Sample::Float, drawn), sampler_entry(1, drawn) });
 	m_tonemapLayout = create_layout(device, "Microvoxel tone map", { texture_entry(0, Sample::Float, drawn),
 		buffer_entry(1, wgpu::BufferBindingType::Uniform, drawn), texture_entry(2, Sample::Float, drawn), sampler_entry(3, drawn),
@@ -349,6 +354,9 @@ bool ax::microvoxel::Renderer::init(const wgpu::Device& device, const wgpu::Queu
 		create_pipeline_layout(device, { m_sceneLayout, m_steadyLayout }), "steady", "GPU ms: mv anti-aliasing");
 	m_warp = compute(create_shader(device, joined({ common, text(s_warp_shader) }), "Microvoxel warp"),
 		create_pipeline_layout(device, { m_sceneLayout, m_warpLayout }), "warp", "GPU ms: mv shocks");
+	const auto tilt{ create_shader(device, joined({ common, text(s_tilt_shader) }), "Microvoxel tilt-shift") };
+	m_tilt = compute(tilt, create_pipeline_layout(device, { m_sceneLayout, m_tiltLayout }), "tilt", "GPU ms: mv tilt-shift");
+	m_tiltFill = compute(tilt, create_pipeline_layout(device, { m_sceneLayout, m_tiltLayout }), "fill", "GPU ms: mv tilt-shift");
 
 	{
 		const auto shader{ create_shader(device, joined({ common, text(s_part_shader) }), "Microvoxel parts") };
@@ -794,6 +802,8 @@ void ax::microvoxel::Renderer::upload_frame(const Target& target)
 		frame.styles[i * 2] = { style.outline, style.strength };
 		frame.styles[i * 2 + 1] = { style.lift, style.fill, 0.0f, 0.0f };
 	}
+	frame.tilt = { settings.tiltShift.blur, settings.tiltShift.middle, settings.tiltShift.band, settings.tiltShift.falloff };
+	frame.tiltDepth = { std::clamp(settings.tiltShift.depth, 0.0f, 1.0f), 0.0f, 0.0f, 0.0f };
 	const auto shocks{ std::min<std::size_t>(m_shocks.size(), max_shocks) };
 	frame.weather = { std::clamp(settings.wetness, 0.0f, 1.0f), settings.indirect, static_cast<float>(shocks), std::clamp(settings.rain, 0.0f, 1.0f) };
 	for (std::size_t i{}; i < shocks; ++i)
@@ -834,6 +844,8 @@ void ax::microvoxel::Renderer::resize(std::uint32_t width, std::uint32_t height)
 	m_fog = create_texture(m_device, "Microvoxel fog", (width + 3) / 4, (height + 3) / 4, s_hdr, StorageBinding);
 	m_colour = create_texture(m_device, "Microvoxel colour", width, height, s_hdr, StorageBinding);
 	for (auto& history : m_history) history = create_texture(m_device, "Microvoxel history", width, height, s_hdr, StorageBinding);
+	m_canTilt = false;
+	m_tilted = {};
 	m_bloom.clear();
 	for (auto w{ width / 2 }, h{ height / 2 }; m_bloom.size() < 6 && std::min(w, h) >= 4; w /= 2, h /= 2)
 		m_bloom.push_back(create_texture(m_device, "Microvoxel bloom", w, h, s_hdr, RenderAttachment));
@@ -871,6 +883,12 @@ void ax::microvoxel::Renderer::create_target_groups()
 	m_warpGroups[0] = create_group(m_device, m_warpLayout, "Microvoxel warp", { bind(0, m_history[0]), bind(1, m_sampler), bind(2, m_colour) });
 	m_warpGroups[1] = create_group(m_device, m_warpLayout, "Microvoxel warp", { bind(0, m_history[1]), bind(1, m_sampler), bind(2, m_colour) });
 	const std::array<const wgpu::Texture*, 3> sources{ &m_history[0], &m_history[1], &m_colour };
+	if (m_canTilt)
+	{
+		for (std::size_t i{}; i < m_tiltGroups.size(); ++i) m_tiltGroups[i] = create_group(m_device, m_tiltLayout, "Microvoxel tilt-shift", { bind(0, *sources[i]), bind(1, m_sampler), bind(2, m_tilted), bind(3, m_seenDistance) });
+		// Back into what this frame is done with.
+		m_tiltFillGroup = create_group(m_device, m_tiltLayout, "Microvoxel tilt-shift", { bind(0, m_tilted), bind(1, m_sampler), bind(2, m_colour), bind(3, m_seenDistance) });
+	}
 	m_downGroups.clear();
 	m_upGroups.clear();
 	for (std::size_t i{}; i < sources.size(); ++i)
@@ -1013,7 +1031,19 @@ void ax::microvoxel::Renderer::encode(wgpu::CommandEncoder& encoder, const Targe
 		pass.Draw(3);
 		pass.End();
 	} };
-	const std::size_t source{ steady && !warped ? m_flip : 2u };
+	std::size_t source{ steady && !warped ? m_flip : 2u };
+	if (m_settings.tiltShift.blur > 0.0f)
+	{
+		if (!m_canTilt)
+		{
+			m_tilted = create_texture(m_device, "Microvoxel tilt-shift", m_width, m_height, s_hdr, wgpu::TextureUsage::StorageBinding);
+			m_canTilt = true;
+			create_target_groups();
+		}
+		dispatch(m_tilt, m_tiltGroups[source], nullptr, tiles);
+		dispatch(m_tiltFill, m_tiltFillGroup, nullptr, tiles);
+		source = 2;
+	}
 	if (m_settings.bloom > 0.0f)
 	{
 		draw(m_bloom.front().CreateView(), m_bloomFirst, m_downGroups[source], false, "GPU ms: mv bloom");

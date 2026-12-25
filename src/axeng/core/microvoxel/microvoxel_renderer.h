@@ -142,12 +142,25 @@ namespace ax::microvoxel
 		float bounceDistance{ 24.0f };	// metres
 		float indirect{ 1.0f };	// scales bounced light where it is seen
 		float wetness{};	// 0 to 1: darkens level ground, and fills its hollows with puddles that mirror
-	float rain{};	// 0 to 1: drops falling on whatever shines. Apart from wetness, as the ground stays wet after it stops
+		float rain{};	// 0 to 1: drops falling on whatever shines. Apart from wetness, as the ground stays wet after it stops
 		float frameSeconds{ 1.0f / 60.0f };	// how far particles move each frame
 		float particleGravity{ 220.0f };	// voxels a second, each second
 		bool temporalAntiAliasing{ true };
 		float exposure{ 1.0f }, bloom{ 0.06f }, contrast{ 1.05f }, saturation{ 1.05f };
 		float vignette{};	// darkens the corners, 0 to 1
+		// Sharp along a band across the picture and softer above and below it, so that everything looks small. All of these are
+		// shares of the picture's height. No blur, no cost.
+		struct TiltShift
+		{
+			float blur{};	// how far the softest is spread
+			float middle{ 0.5f };	// of the band, from the top
+			float band{ 0.25f };	// how much is sharp
+			float falloff{ 0.35f };	// from there to the softest
+			// 0 goes by the picture alone. 1 goes by where a thing stands on the ground at `fogBase`, so that something tall in the
+			// band is sharp all the way up, and stands out from what is behind its top.
+			float depth{ 1.0f };
+		};
+		TiltShift tiltShift{};
 		// Part::style picks one; the first is for parts of no style and stays plain.
 		std::array<Style, 16> styles{};
 		DebugView debugView{ DebugView::None };
@@ -283,20 +296,23 @@ namespace ax::microvoxel
 		gpu::TrackedBuffer m_moverBuffer, m_lightBuffer, m_lightCellBuffer, m_markBuffer, m_markCellBuffer, m_checkBuffer, m_keyBuffer, m_faceBuffer, m_visibleBuffer, m_indirectBuffer;
 		gpu::TrackedBuffer m_tonemapBuffer, m_exposureBuffer, m_particleBuffer, m_particleStepBuffer;
 
-		gpu::TrackedTexture m_partKeys, m_partDepth, m_seenKeys, m_seenDistance, m_fog, m_colour;
+		gpu::TrackedTexture m_partKeys, m_partDepth, m_seenKeys, m_seenDistance, m_fog, m_colour, m_tilted;
+		bool m_canTilt{};	// whether m_tilted is there: it is only made once it is wanted
 		std::array<gpu::TrackedTexture, 2> m_history;
 		std::vector<gpu::TrackedTexture> m_bloom;
 		wgpu::Sampler m_sampler{};
 
 		wgpu::BindGroupLayout m_sceneLayout{}, m_splatLayout{}, m_faceLayout{}, m_knownLayout{}, m_steadyLayout{}, m_postLayout{}, m_tonemapLayout{};
-		wgpu::BindGroupLayout m_seeLayout{}, m_collectLayout{}, m_scatterLayout{}, m_composeLayout{}, m_particleMoveLayout{}, m_particleDrawLayout{}, m_warpLayout{};
+		wgpu::BindGroupLayout m_seeLayout{}, m_collectLayout{}, m_scatterLayout{}, m_composeLayout{}, m_particleMoveLayout{}, m_particleDrawLayout{}, m_warpLayout{}, m_tiltLayout{};
 		std::array<wgpu::BindGroup, 2> m_sceneGroups{}, m_steadyGroups{}, m_warpGroups{};
+		std::array<wgpu::BindGroup, 3> m_tiltGroups{};
+		wgpu::BindGroup m_tiltFillGroup{};
 		wgpu::BindGroup m_splatGroup{}, m_faceGroup{}, m_knownGroup{}, m_seeGroup{}, m_collectGroup{}, m_scatterGroup{}, m_composeGroup{}, m_particleMoveGroup{}, m_particleDrawGroup{};
 		std::vector<wgpu::BindGroup> m_downGroups{}, m_upGroups{};
 		std::array<wgpu::BindGroup, 3> m_tonemapGroups{};
 
 		wgpu::RenderPipeline m_partPipeline{}, m_particlePipeline{}, m_bloomFirst{}, m_bloomDown{}, m_bloomUp{};
-		ComputePass m_moveParticles{}, m_splat{}, m_see{}, m_collect{}, m_sizeDispatch{}, m_light{}, m_filterNear{}, m_filterFar{}, m_scatter{}, m_compose{}, m_steady{}, m_warp{};
+		ComputePass m_moveParticles{}, m_splat{}, m_see{}, m_collect{}, m_sizeDispatch{}, m_light{}, m_filterNear{}, m_filterFar{}, m_scatter{}, m_compose{}, m_steady{}, m_warp{}, m_tilt{}, m_tiltFill{};
 		wgpu::ShaderModule m_tonemapShader{};
 		wgpu::PipelineLayout m_tonemapPipelineLayout{};
 		struct TonemapPipeline

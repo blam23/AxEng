@@ -528,6 +528,30 @@ TEST_F(MicrovoxelRendererTest, ShocksBendThePictureAndLeaveNothingBehind)
 	render(2);
 }
 
+TEST_F(MicrovoxelRendererTest, TiltShiftSoftensAllButABand)
+{
+	for (int x{}; x < 64; x += 4) volume.fill({ x, 7, 0 }, { x + 2, 8, 64 }, s_red);
+	renderer->settings().temporalAntiAliasing = true;
+	render(40);
+	const auto before{ pixels };
+	// How much a tenth of the picture has changed, from the top.
+	const auto changed{ [&](std::size_t tenth)
+	{
+		const auto part{ pixels.size() / 10 };
+		std::int64_t sum{};
+		for (auto i{ tenth * part }; i < (tenth + 1) * part; ++i) sum += std::abs(pixels[i] - before[i]);
+		return sum;
+	} };
+	for (const float depth : { 0.0f, 1.0f })
+	{
+		renderer->settings().tiltShift = { .blur = 0.04f, .middle = 0.5f, .band = 0.3f, .falloff = 0.1f, .depth = depth };
+		render(1);
+		EXPECT_GT(changed(1) + changed(8), 4 * (changed(4) + changed(5))) << depth;
+	}
+	renderer->settings().tiltShift = {};
+	render(1);
+	EXPECT_LT(changed(1) + changed(8), 6 * (changed(4) + changed(5)) + 2000);
+}
 TEST_F(MicrovoxelRendererTest, RainDarkensTheGroundAndWaterMoves)
 {
 	const auto total{ [this] { int sum{}; for (const auto one : pixels) sum += one; return sum; } };

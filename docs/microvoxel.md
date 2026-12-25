@@ -48,7 +48,7 @@ faces than pixels, and the light neither smears nor starts again as the view mov
 5. **Light rays**, for each listed face: one to the sun, one bounce (and from what it hits to the sun), and up to two to
    lights.
 6. **Filter:** two passes over neighbouring faces of the same plane.
-7. **Fog**, at a quarter of the resolution, then the picture, temporal anti-aliasing, bloom and tone mapping.
+7. **Fog**, at a quarter of the resolution, then the picture, temporal anti-aliasing, tilt-shift if there is any, bloom and tone mapping.
 
 ### Lights
 A `PointLight` costs little: each face adds up the unshadowed light of every light in its 2 m cell exactly, and traces
@@ -95,6 +95,11 @@ proportion to what it gives. Where a cell's lights change quickly, faces remembe
   ground goes up and away from the viewer and meets sides that face the view. What the picture hides is not mirrored.
 - `Material::ripple` makes the top of a material move like water.
 - `Settings::wetness` darkens level ground and fills its hollows with puddles, with drops falling in them.
+
+### Tilt-shift
+`Settings::tiltShift` keeps a band across the picture sharp and softens what is above and below it, so that a world seen from above
+looks like a model of one. By its `depth` it goes by where things stand, so that something tall in the band is sharp all the way up. It is
+off while its `blur` is 0.
 
 ### Shocks
 `Renderer::shocks()` bends the picture along the edge of a growing ball and sends a ripple over water and puddles. Fill it
