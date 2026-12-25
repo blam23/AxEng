@@ -60,7 +60,10 @@ fn scatter(@builtin(global_invocation_id) id: vec3u)
 	if (any(id.xy >= size)) { return; }
 	let pixel = min(id.xy * 4u + 2u, frame.size.xy - 1u);
 	let d = pixel_ray(vec2f(pixel) + 0.5);
-	let end = min(textureLoad(seenDistance, pixel, 0).x, 1e4);
+	let seen = textureLoad(seenDistance, pixel, 0).x;
+	// Past the edge of the volume there is only the background: fog there would gather for ever and shine.
+	if (seen >= 1e4) { textureStore(fogOut, id.xy, vec4f(0.0, 0.0, 0.0, 1.0)); return; }
+	let end = seen;
 	let perMetre = frame.sunColour.w;
 	let top = frame.fog.z + frame.fog.y * 3.0 * perMetre;
 	let begin = clamp((top - frame.camera.y) / min(d.y, -1e-3), 0.0, end);

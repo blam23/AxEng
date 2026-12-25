@@ -319,6 +319,20 @@ TEST_F(MicrovoxelRendererTest, StaysCleanWithEveryEffectAcrossResizes)
 	EXPECT_GT(at(32.0f, 32.0f).sum(), 90);
 }
 
+TEST_F(MicrovoxelRendererTest, FogDoesNotShinePastTheEdge)
+{
+	auto& settings{ renderer->settings() };
+	settings.skyTop = settings.skyHorizon = glm::vec3{ 0.6f };
+	settings.fogDensity = 0.08f;
+	// The volume's corner is in the middle of the picture, so three quarters of it look at nothing.
+	renderer->view().position = { 0.0f, 128.0f, 0.0f };
+	render(4);
+	const auto pixel{ [this](std::size_t x, std::size_t y) { const auto* p{ &pixels[(y * s_size + x) * 4] }; return p[0] + p[1] + p[2]; } };
+	EXPECT_GT(pixel(96, 96), 60);
+	EXPECT_LT(pixel(20, 20), 12);
+	EXPECT_LT(pixel(20, 96), 12);
+}
+
 TEST_F(MicrovoxelRendererTest, MarksShowInTheDarkAndFillUp)
 {
 	auto& settings{ renderer->settings() };
