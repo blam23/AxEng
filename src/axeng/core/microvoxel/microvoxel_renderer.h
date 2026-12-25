@@ -142,6 +142,7 @@ namespace ax::microvoxel
 		float bounceDistance{ 24.0f };	// metres
 		float indirect{ 1.0f };	// scales bounced light where it is seen
 		float wetness{};	// 0 to 1: darkens level ground, and fills its hollows with puddles that mirror
+	float rain{};	// 0 to 1: drops falling on whatever shines. Apart from wetness, as the ground stays wet after it stops
 		float frameSeconds{ 1.0f / 60.0f };	// how far particles move each frame
 		float particleGravity{ 220.0f };	// voxels a second, each second
 		bool temporalAntiAliasing{ true };

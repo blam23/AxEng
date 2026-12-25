@@ -795,7 +795,7 @@ void ax::microvoxel::Renderer::upload_frame(const Target& target)
 		frame.styles[i * 2 + 1] = { style.lift, style.fill, 0.0f, 0.0f };
 	}
 	const auto shocks{ std::min<std::size_t>(m_shocks.size(), max_shocks) };
-	frame.weather = { std::clamp(settings.wetness, 0.0f, 1.0f), settings.indirect, static_cast<float>(shocks), 0.0f };
+	frame.weather = { std::clamp(settings.wetness, 0.0f, 1.0f), settings.indirect, static_cast<float>(shocks), std::clamp(settings.rain, 0.0f, 1.0f) };
 	for (std::size_t i{}; i < shocks; ++i)
 	{
 		const auto& shock{ m_shocks[m_shocks.size() - shocks + i] };

@@ -136,7 +136,7 @@ fn noise(p: vec2f) -> f32
 	return mix(mix(lattice(i), lattice(i + vec2f(1.0, 0.0)), u.x), mix(lattice(i + vec2f(0.0, 1.0)), lattice(i + 1.0), u.x), u.y);
 }
 
-// The slope of a rippling surface, one for each voxel: waves that cross, rain where it is wet, and shocks going by.
+// The slope of a rippling surface, one for each voxel: waves that cross, rain while it falls, and shocks going by.
 fn ripples(p: vec3f, waves: f32) -> vec2f
 {
 	let q = floor(p.xz) + 0.5;
@@ -150,7 +150,7 @@ fn ripples(p: vec3f, waves: f32) -> vec2f
 		slope += (vec2f(noise(q * 0.3 + time * 1.3), noise(q * 0.3 + 40.0 - time * 1.1)) - 0.5) * 0.16;
 		slope *= waves;
 	}
-	if (frame.weather.x > 0.0)
+	if (frame.weather.w > 0.0)
 	{
 		// A drop at a time in each square, its ring spreading for half a second.
 		let square = floor(q / 14.0);
@@ -159,7 +159,7 @@ fn ripples(p: vec3f, waves: f32) -> vec2f
 		let away = q - at;
 		let far = length(away);
 		let ring = far - fract(beat) * 7.0;
-		slope += away / max(far, 0.5) * exp(-ring * ring) * (1.0 - fract(beat)) * 0.35 * frame.weather.x;
+		slope += away / max(far, 0.5) * exp(-ring * ring) * (1.0 - fract(beat)) * 0.35 * frame.weather.w;
 	}
 	for (var i = 0u; i < u32(frame.weather.z); i++)
 	{

@@ -27,7 +27,7 @@ struct Frame
 	cuts: array<vec4f, 3>,	// more of `cut`, the first with no radius ending them
 	finish: vec4f,	// exposure, vignette, seconds, cells of marks along x (0 for no marks)
 	styles: array<vec4f, 32>,	// how groups of parts stand out: outline colour and strength; lift, fill light
-	weather: vec4f,	// how wet the ground is, how strong bounced light is, shocks
+	weather: vec4f,	// how wet the ground is, how strong bounced light is, shocks, how hard it rains
 	shocks: array<vec4f, 16>,	// two each: centre and radius; width, strength, and the centre's place in the picture
 	openings: array<vec4f, 8>,	// two each: the low and high corners of a box left out of the picture; w of the low: 0 for no more
 };
