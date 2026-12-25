@@ -1,0 +1,110 @@
+#pragma once
+
+#include "axeng/debug/gpu_memory.h"
+
+#include <glm/glm.hpp>
+#include <webgpu/webgpu_cpp.h>
+
+#include <cstdint>
+#include <span>
+#include <vector>
+
+namespace ax::microvoxel
+{
+	// Parts of an interface built from voxels, drawn in with an interface's shapes and text and stacked with them by z. Each
+	// piece is a rectangle whose pixels trace its own voxels, lit from one side and by a lamp that can follow the pointer.
+	// See docs/microvoxel.md. Everything is on the window thread.
+	class InterfaceVoxels
+	{
+	public:
+		enum class Kind : std::uint32_t
+		{
+			// A slab. core: its face (alpha 0 leaves it open); rim: its edge, whose alpha is how much it glows; fill: the part of
+			// it that is filled. a: rim width, rim height, face height, roughness (share of cells a step up), in cells.
+			// b: share filled (below 0 for none), height of the fill, its glow, how many cells the corners are cut by.
+			// turn.x: rows of studs along the top, in `extra` (alpha: how strongly).
+			Plate,
+			// A globe of liquid. core: the back of the glass; rim: the ring; fill: the liquid; extra: the lit part of the ring.
+			// a: share filled, height of the waves in cells, glow. b.x: share of the ring lit. b.w: brightness.
+			Vessel,
+			// A model, about the middle of the rectangle. core: tint; turn: a quaternion. a: from add_model. b: how much of its
+			// glow shows, glow added of its own colour; b.w: brightness.
+			Model,
+			// A map of cells seen from above, turned an eighth. a: from set_field. b: the cell in the middle, pixels to a cell,
+			// the most height. core.a: opacity. turn.x: how many cells out it has faded away, 0 for never.
+			Field,
+			// A line of cells. a: from x, y to x, y in pixels from the rectangle's corner. b: share lit, height, glow, thickness.
+			// core and fill: unlit and lit.
+			Chain,
+			Shadow,	// core, fading out over a.x pixels round the rectangle
+			Glow,	// the same, added
+		};
+		struct Piece
+		{
+			glm::vec4 rect{};	// pixels: x, y, width, height
+			glm::vec4 clip{ 0.0f, 0.0f, -1.0f, -1.0f };	// pixels: left, top, right, bottom; none when right < left
+			glm::vec4 core{ 0.1f, 0.1f, 0.1f, 1.0f }, rim{ 0.3f, 0.3f, 0.3f, 0.0f }, fill{}, extra{};	// as they should look
+			glm::vec4 a{}, b{ -1.0f, 0.0f, 0.0f, 0.0f };
+			glm::vec4 turn{};
+			float z{}, cell{ 4.0f };	// cell: pixels
+			Kind kind{};
+			float seed{};
+		};
+		struct Look
+		{
+			glm::vec2 viewport{};
+			glm::vec2 lamp{ -10000.0f };	// pixels
+			float lampReach{ 300.0f }, lampStrength{ 1.0f };
+			glm::vec3 lampColour{ 1.0f, 0.86f, 0.66f };
+			glm::vec3 towardsLight{ -0.5f, -0.62f, 0.9f };	// y down, z out of the screen
+			float lift{ 0.55f };	// how far up the screen a cell of height goes, of its width
+			float seconds{};
+		};
+
+		bool init(const wgpu::Device&, const wgpu::Queue&);
+
+		// Voxels x fastest, then y upwards, then z towards the viewer: red, green, blue, and 255 for plain or less for one that
+		// shines; 0 for none. At most 64 a side. Models stay until cleared. Returns the piece's `a`; w is 0 if there is no room.
+		glm::vec4 add_model(glm::ivec3 size, std::span<const std::uint32_t> voxels);
+		// A map that changes: `slot` 0 to 3. Red, green, blue, then four bits of height and one that makes it shine; 0 for none.
+		glm::vec4 set_field(std::uint32_t slot, glm::ivec2 size, std::span<const std::uint32_t> cells);
+		void clear_models();
+
+		// Starts a frame's pieces afresh.
+		void begin(const Look&);
+		void add(const Piece&);
+		std::size_t count() const noexcept { return m_pieces.size(); }
+
+		struct Target
+		{
+			wgpu::TextureFormat format{};
+			std::uint32_t sampleCount{ 1 };
+		};
+		// Draws the pieces with low <= z < high into a pass with a Depth24Plus depth buffer. Before the shapes and text of the
+		// same stretch, as those that lie lower are then hidden.
+		void draw(wgpu::RenderPassEncoder&, const Target&, float low, float high);
+
+		static constexpr std::size_t max_pieces{ 8192 }, model_words{ std::size_t{ 1 } << 21 }, field_words{ std::size_t{ 1 } << 15 };
+
+	private:
+		struct Pipelines
+		{
+			Target target{};
+			wgpu::RenderPipeline solid{}, shadow{}, glow{};
+		};
+		const Pipelines& pipelines(const Target&);
+		void upload(bool encode);
+
+		wgpu::Device m_device{};
+		wgpu::Queue m_queue{};
+		std::vector<Piece> m_pieces{};
+		Look m_look{};
+		bool m_uploaded{};
+		std::size_t m_modelEnd{};
+		gpu::TrackedBuffer m_viewBuffer, m_pieceBuffer, m_wordBuffer;
+		wgpu::BindGroupLayout m_layout{};
+		wgpu::BindGroup m_group{};
+		wgpu::ShaderModule m_shader{};
+		std::vector<Pipelines> m_pipelines{};
+	};
+}

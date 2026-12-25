@@ -110,11 +110,34 @@ behind, and needs it to be on. It costs nothing while there are none.
   drawn with plain ambient light (`DebugView::MissingFaces` shows them).
 - It needs 14 storage buffers a shader stage, more than WebGPU's default of 8, so it does not run in every browser.
 
+## Interfaces built from voxels (`interface_voxels.h`)
+
+`InterfaceVoxels` draws panels, buttons, bars, globes of liquid, models, maps and lines made of voxels, in among an
+interface's shapes and text. Each `Piece` is a rectangle whose pixels trace its own voxels, with shade where they meet,
+shadows, and a lamp that can follow the pointer. It needs no volume and no `Renderer`.
+
+```cpp
+m_voxels.init(window.device(), window.queue());
+window.get_interface_event_handler().subscribe([this](const ax::WindowInterfaceEvent& event)
+	{ m_voxels.draw(event.pass, { event.format, event.sampleCount }, event.low, event.high); });
+// Every frame, before it is drawn:
+m_voxels.begin({ .viewport = size, .lamp = pointer, .seconds = time });
+m_voxels.add({ .rect = { x, y, w, h }, .core = face, .rim = edge, .a = { 2, 3, 0, 0 }, .z = z, .cell = 4, .kind = Kind::Plate });
+```
+
+- Pieces stack with shapes, sprites and text by z. They write depth, and are drawn before the shapes of the same stretch, so
+  what lies lower is hidden whichever of them it is. `Window::split_interface_at` still works: the event fires once a layer.
+- Colours are given as they should look, and are lit from there: a bright one that is not lit is not as bright.
+- What stands up is drawn higher up the screen by `Look::lift` of a cell for each cell of height, and shows the side below it.
+- A `Plate` is worked out from a few numbers, so its size costs nothing but its pixels. Whole pixels to a cell look best.
+- `Model` takes 4 samples a pixel, as it may be turned; plates and maps lie along their cells and take one.
+
 ### Not done yet
 Transparent materials, automatic exposure, and light reuse between neighbouring faces (ReSTIR).
 
 ## Tests
 
 - `test_microvoxel.cpp`: random edits against a plain map, storage, hashes, carving and hardness, dirty lists.
+- `test_interface_voxels.cpp` (needs a D3D12 device): each kind of piece, stacking by z in one stretch and several, clipping.
 - `test_microvoxel_renderer.cpp` (needs a D3D12 device): shadows from the volume and from parts, edits, buffer growth,
   turned and hidden parts, lights and walls, light off what is out of the picture, shocks, rain and ripples, cutting away, and every effect and debug view without GPU errors.

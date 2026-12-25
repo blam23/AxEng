@@ -3459,6 +3459,7 @@ bool ax::Window::run_wgpu_render_pass(double delta, std::future<wgpu::SurfaceTex
 				blurBackdrop();
 				auto interfacePass{ beginInterfacePass() };
 				drawMaterials(interfacePass, MaterialPass::Backdrop);
+				fire_interface_event(interfacePass, -std::numeric_limits<float>::max(), std::numeric_limits<float>::max());
 				for (const auto& call : m_interfaceShapes.calls())
 					ShapeRenderer::draw(interfacePass, call);
 				if (!m_interfaceOverlayShapes.empty())
@@ -3609,6 +3610,12 @@ std::vector<ax::GpuPassTimer::Timing> ax::Window::gpu_timings() const
 	return timings;
 }
 
+void ax::Window::fire_interface_event(wgpu::RenderPassEncoder& pass, float low, float high)
+{
+	if (m_interfaceEventHandler.has_subscribers())
+		m_interfaceEventHandler.fire({ .pass = pass, .low = low, .high = high, .format = m_surfaceFormat, .sampleCount = m_sampleCount, .width = m_width, .height = m_height });
+}
+
 void ax::Window::handle_render_pass(wgpu::RenderPassEncoder& pass, double delta, bool splitUnlit)
 {
 	{
@@ -3630,6 +3637,7 @@ void ax::Window::handle_render_pass(wgpu::RenderPassEncoder& pass, double delta,
 				ShapeRenderer::set_screen_capture(nullptr);
 			}
 		} capture{ splitUnlit ? &m_unlitShapes : nullptr, m_interfaceActive ? &m_interfaceShapes : nullptr };
+		if (!m_interfaceActive) fire_interface_event(pass, -std::numeric_limits<float>::max(), std::numeric_limits<float>::max());
 		// Send out the draw event
 		m_renderEventHandler.fire
 		({
@@ -3985,6 +3993,7 @@ void ax::Window::encode_interface_layers(const std::vector<InterfaceSegment>& se
 		const auto low{ segments[index].floor };
 		const auto high{ index + 1 < count ? segments[index + 1].floor : top };
 		drawMaterialsIn(pass, true, low, high);
+		fire_interface_event(pass, low, high);
 		for (const auto& call : m_interfaceShapes.calls())
 			ShapeRenderer::draw(pass, call, low, high);
 		if (!m_interfaceOverlayShapes.empty())

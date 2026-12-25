@@ -170,6 +170,10 @@ namespace ax
 		// WindowSceneUnderlayEvent and docs/3d.md).
 		using SceneUnderlayEventHandler = EventHandler<WindowSceneUnderlayEvent>;
 		SceneUnderlayEventHandler& get_scene_underlay_event_handler() { return m_sceneUnderlayEventHandler; }
+		// Fires where the interface is drawn, before its shapes and text, for renderers that draw things in among them (see
+		// WindowInterfaceEvent). Their depth is 0.5 + atan(z) / pi, compared with GreaterEqual.
+		using InterfaceEventHandler = EventHandler<WindowInterfaceEvent>;
+		InterfaceEventHandler& get_interface_event_handler() { return m_interfaceEventHandler; }
 		// Timestamp writes for a pass timed with the frame's other passes (null without timestamp queries).
 		const wgpu::PassTimestampWrites* frame_pass_timing(const char* category) { return m_frameTimer.pass(category); }
 
@@ -453,6 +457,8 @@ namespace ax
 		RenderEventHandler m_renderEventHandler;
 		RenderEventHandler m_postSceneRenderEventHandler;
 		SceneUnderlayEventHandler m_sceneUnderlayEventHandler;
+		InterfaceEventHandler m_interfaceEventHandler;
+		void fire_interface_event(wgpu::RenderPassEncoder& pass, float low, float high);
 		RenderEventHandler m_postUnlitRenderEventHandler;
 		LightingDrawEventHandler m_lightMapDrawEventHandler;
 		LightingDrawEventHandler m_radianceOccluderDrawEventHandler;
