@@ -1,5 +1,7 @@
 #include "axeng/core/msdf_font.h"
 
+#include "axeng/core/job_system.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -18,6 +20,7 @@ ax::Error ax::generate_msdf_font(std::span<const uint8_t> fontData, SdfFont& fon
 		!std::isfinite(settings.pixelHeight) || settings.pixelHeight <= 0.0f || settings.spread <= 0 ||
 		!std::isfinite(settings.thickness) || settings.thickness < 0.0f ||
 		settings.thickness > settings.spread * sdf_font_reference_height / settings.pixelHeight ||
+		(settings.errorCorrection != MsdfErrorCorrection::Disabled && settings.errorCorrection != MsdfErrorCorrection::EdgePriority && settings.errorCorrection != MsdfErrorCorrection::EdgeOnly) ||
 		!std::isfinite(settings.edgeAngleThreshold) || settings.edgeAngleThreshold < 0.0)
 		return Error::InvalidTexture;
 
@@ -52,6 +55,8 @@ ax::Error ax::generate_msdf_font(std::span<const uint8_t> fontData, SdfFont& fon
 		int width{};
 		int height{};
 		std::vector<std::uint8_t> rgba{};
+		int left{}, top{};
+		msdfgen::Shape shape{};
 	};
 	std::vector<Raster> rasters{};
 	rasters.reserve(font_glyph_count);
@@ -99,6 +104,14 @@ ax::Error ax::generate_msdf_font(std::span<const uint8_t> fontData, SdfFont& fon
 		auto& glyph{ font.glyphs[index] };
 		glyph.xOffset = static_cast<float>(left * font.texelScale);
 		glyph.yOffset = static_cast<float>(-top * font.texelScale);
+		rasters.push_back({ .index = index, .width = glyphWidth, .height = glyphHeight, .left = left, .top = top, .shape = std::move(shape) });
+	}
+
+	// The slow part, and every glyph's is its own.
+	const auto fill{ [&](Raster& raster)
+	{
+		const auto& shape{ raster.shape };
+		const int glyphWidth{ raster.width }, glyphHeight{ raster.height }, left{ raster.left }, top{ raster.top };
 		msdfgen::Bitmap<float, 3> bitmap{ glyphWidth, glyphHeight, msdfgen::Y_DOWNWARD };
 		const msdfgen::Projection projection{
 			msdfgen::Vector2(pixelScale, -pixelScale),
@@ -116,13 +129,11 @@ ax::Error ax::generate_msdf_font(std::span<const uint8_t> fontData, SdfFont& fon
 		case MsdfErrorCorrection::EdgeOnly:
 			generatorConfig.errorCorrection.mode = msdfgen::ErrorCorrectionConfig::EDGE_ONLY;
 			break;
-		default:
-			return Error::InvalidTexture;
+		default: break; // turned down above
 		}
 		msdfgen::generateMSDF(bitmap, shape, transformation, generatorConfig);
 
-		Raster raster{ index, glyphWidth, glyphHeight,
-			std::vector<std::uint8_t>(static_cast<std::size_t>(glyphWidth) * glyphHeight * 4) };
+		raster.rgba.resize(static_cast<std::size_t>(glyphWidth) * glyphHeight * 4);
 		for (int y{}; y < glyphHeight; ++y)
 		{
 			for (int x{}; x < glyphWidth; ++x)
@@ -139,8 +150,9 @@ ax::Error ax::generate_msdf_font(std::span<const uint8_t> fontData, SdfFont& fon
 				raster.rgba[offset + 3] = 255;
 			}
 		}
-		rasters.push_back(std::move(raster));
-	}
+	} };
+	JobSystem jobs{};
+	jobs.parallel_for(rasters.size(), 1, [&](std::size_t begin, std::size_t end) { for (auto i{ begin }; i < end; ++i) fill(rasters[i]); });
 
 	std::stable_sort(rasters.begin(), rasters.end(), [](const Raster& lhs, const Raster& rhs)
 	{
