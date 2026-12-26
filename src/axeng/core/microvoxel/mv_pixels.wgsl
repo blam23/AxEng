@@ -136,20 +136,102 @@ fn noise(p: vec2f) -> f32
 	return mix(mix(lattice(i), lattice(i + vec2f(1.0, 0.0)), u.x), mix(lattice(i + vec2f(0.0, 1.0)), lattice(i + 1.0), u.x), u.y);
 }
 
-// The slope of a rippling surface, one for each voxel: waves that cross, rain while it falls, and shocks going by.
-fn ripples(p: vec3f, waves: f32) -> vec2f
+// Waves that run the same way on the whole, each with a crest sharper than its trough. xy: the slope, one for each voxel; z: how
+// high it is, 0 to 1.
+fn waves(p: vec3f) -> vec3f
+{
+	let time = frame.finish.z;
+	var q = (floor(p.xz) + 0.5 - frame.tiltDepth.yz * time) / frame.sunColour.w;
+	// Bent a little, so that no crest is a straight line.
+	q += (vec2f(noise(q * 0.45 + 7.0), noise(q * 0.45 + 31.0)) - 0.5) * 2.2;
+	var out = vec3f(0.0);
+	var often = 1.5;
+	var high = 0.075;
+	var all = 0.0;
+	for (var i = 0u; i < 5u; i++)
+	{
+		let turn = 0.9 + (fract(f32(i) * 0.618 + 0.2) - 0.5) * 2.1;
+		let way = vec2f(cos(turn), sin(turn));
+		let along = dot(q, way) * often + time * sqrt(often) * 1.35 + f32(i) * 1.7;
+		let crest = exp(sin(along) - 1.0) * high;
+		out += vec3f(way * (crest * cos(along) * often), crest);
+		all += high;
+		often *= 1.72;
+		high *= 0.67;
+	}
+	return vec3f(out.xy, out.z / all);
+}
+
+// How near the edge of its water a voxel is: x within a hand, y over a wider reach, both 0 to 1. Whatever stands in it counts.
+fn edges(voxel: vec3i, water: u32) -> vec2f
+{
+	const reaches = array<f32, 5>(2.0, 5.0, 10.0, 17.0, 26.0);
+	const weights = array<f32, 5>(0.3, 0.26, 0.2, 0.14, 0.1);
+	let shift = lattice(vec2f(voxel.xz)) * 0.785;
+	var out = vec2f(0.0);
+	for (var ring = 0u; ring < 5u; ring++)
+	{
+		var met = 0.0;
+		for (var i = 0u; i < 8u; i++)
+		{
+			let turn = f32(i) * 0.7854 + shift;
+			let at = voxel + vec3i(vec3f(cos(turn), 0.0, sin(turn)) * reaches[ring] + vec3f(0.5, 0.0, 0.5));
+			met += select(0.0, 0.125, volume_material(at) != water);
+		}
+		if (ring < 2u) { out.x += met * 0.5; }
+		out.y += min(met * 2.0, 1.0) * weights[ring];
+	}
+	return out;
+}
+
+// Light that waves gather into a net on the bed below them.
+fn caustics(p: vec2f, time: f32) -> f32
+{
+	let q = p * 0.16;
+	let a = noise(q + vec2f(time * 0.55, time * 0.3)) - noise(q * 1.13 + vec2f(9.0 - time * 0.4, 4.0 + time * 0.5));
+	return pow(max(1.0 - abs(a) * 3.4, 0.0), 3.0);
+}
+
+// The sky with what is in it, for whatever mirrors it. The clouds are low, or a narrow view would only ever see one of them.
+fn mirrored_sky(p: vec3f, d: vec3f) -> vec3f
+{
+	var out = sky(d);
+	let time = frame.finish.z;
+	let at = p.xz / frame.sunColour.w + d.xz / max(d.y, 0.25) * 9.0;
+	var cover = 0.0;
+	if (frame.skyTop.w > 0.0)
+	{
+		var q = at * 0.23 + vec2f(time * 0.035, time * 0.02);
+		var part = 0.52;
+		for (var i = 0; i < 4; i++)
+		{
+			cover += noise(q) * part;
+			q = q * 2.07 + 11.0;
+			part *= 0.5;
+		}
+		let edge = 0.66 - frame.skyTop.w * 0.42;
+		let thick = smoothstep(edge + 0.2, edge + 0.55, cover);
+		cover = smoothstep(edge, edge + 0.42, cover);
+		// Bright where they are thin, and in their own shade in the middle.
+		out = mix(out, (frame.skyHorizon.rgb * 1.3 + frame.sunColour.rgb * 0.13) * (1.0 - 0.35 * thick), cover);
+	}
+	if (frame.skyHorizon.w > 0.0)
+	{
+		let q = at * 3.1;
+		let one = lattice(floor(q));
+		let off = fract(q) - 0.5;
+		let glow = max(1.0 - dot(off, off) * 9.0, 0.0) * step(0.93, one) * (0.6 + 0.4 * sin(time * 2.0 + one * 900.0));
+		out += (frame.skyHorizon.rgb * 3.0 + 0.25) * (glow * frame.skyHorizon.w * (1.0 - cover));
+	}
+	return out;
+}
+
+// The slope rain gives a shining surface while it falls, and shocks going by, one for each voxel.
+fn ripples(p: vec3f) -> vec2f
 {
 	let q = floor(p.xz) + 0.5;
 	let time = frame.finish.z;
 	var slope = vec2f(0.0);
-	if (waves > 0.0)
-	{
-		slope += vec2f(0.8, 0.6) * cos(dot(q, vec2f(0.8, 0.6)) * 0.21 + time * 1.9) * 0.05;
-		slope += vec2f(-0.45, 0.89) * cos(dot(q, vec2f(-0.45, 0.89)) * 0.33 + time * 2.6) * 0.05;
-		slope += vec2f(0.95, -0.31) * cos(dot(q, vec2f(0.95, -0.31)) * 0.62 + time * 3.7) * 0.04;
-		slope += (vec2f(noise(q * 0.3 + time * 1.3), noise(q * 0.3 + 40.0 - time * 1.1)) - 0.5) * 0.16;
-		slope *= waves;
-	}
 	if (frame.weather.w > 0.0)
 	{
 		// A drop at a time in each square, its ring spreading for half a second.
@@ -212,12 +294,13 @@ fn glints(p: vec3f, r: vec3f, sharp: f32) -> vec3f
 }
 
 // What a shining surface mirrors: other surfaces in the picture as they look, and the sky.
-fn mirrored(p: vec3f, n: vec3f, r: vec3f, shift: f32) -> vec3f
+// `up` is where the sky is looked for, which may be calmer than the ray.
+fn mirrored(p: vec3f, n: vec3f, r: vec3f, up: vec3f, shift: f32) -> vec3f
 {
 	let h = trace_volume(p + n * 0.02, r, 480.0, false);
 	let part = mirrored_part(p, r, h.t, shift);
 	if (part.a > 0.0) { return part.rgb; }
-	if (!h.hit) { return sky(r) + frame.sunColour.rgb * (pow(max(dot(r, frame.sun.xyz), 0.0), 90.0) * 6.0); }
+	if (!h.hit) { return mirrored_sky(p, up) + frame.sunColour.rgb * (pow(max(dot(r, frame.sun.xyz), 0.0), 90.0) * 6.0); }
 	let key = volume_key(h.voxel, h.face);
 	let slot = known_face(key);
 	if (slot != noFace) { return faces[slot].shade.rgb; }
@@ -280,22 +363,47 @@ fn compose(@builtin(global_invocation_id) id: vec3u)
 				{
 					let d = normalize(ray);
 					var n = normal;
-					var swell = 0.0;
+					var up = reflect(d, normal);
+					var spark = vec3f(0.0);
+					var foam = vec4f(0.0);
 					if (level)
 					{
-						let slope = ripples(p, material.more.x);
-						// The sky is much the same wherever a steep view is mirrored to, so waves are told by how they lean.
-						swell = clamp(dot(slope, normalize(vec2f(0.8, 0.6) + frame.sun.xz)) * 3.4, -0.45, 0.9) * material.more.x;
-						// A voxel here and there catches the light on a crest.
-						let glitter = lattice(floor(p.xz) + floor(frame.finish.z * 5.0 + lattice(floor(p.xz)) * 5.0) * 31.0);
-						swell += smoothstep(0.18, 0.6, swell) * step(0.86, glitter) * 1.7;
+						var slope = ripples(p);
+						if (material.more.x > 0.0)
+						{
+							let time = frame.finish.z;
+							let q = floor(p.xz) + 0.5;
+							let wave = waves(p);
+							let voxel = key_voxel(key);
+							let near = edges(voxel, volume_material(voxel));
+							// What falls on it, whatever colour it is.
+							let light = colour / max(surface_of(key).colour, vec3f(1e-3));
+							let shallow = smoothstep(0.02, 0.75, near.y);
+							colour = light * mix(material.colour.rgb, material.more.yzw, clamp(shallow + (wave.z - 0.4) * 0.3 * material.more.x, 0.0, 1.0));
+							colour *= 1.0 + caustics(q - frame.tiltDepth.yz * time * 0.4, time) * shallow * 1.1;
+							// It laps at whatever it meets, and now and then a crest breaks.
+							let lap = 0.5 + 0.5 * sin(time * 1.1 + noise(q * 0.03) * 9.0 - near.y * 5.0);
+							let froth = noise((q - frame.tiltDepth.yz * time) * 0.21 + vec2f(time * 0.24, -time * 0.17)) * 0.6 + noise(q * 0.55 - time * 0.3) * 0.4;
+							var white = smoothstep(0.62, 0.8, near.x * 0.9 + near.y * lap * 0.55 + froth * 0.42);
+							white = max(white, smoothstep(0.8, 0.95, wave.z + (froth - 0.5) * 0.5) * smoothstep(0.6, 1.0, material.more.x) * 0.7);
+							foam = vec4f(light * vec3f(0.62, 0.68, 0.7), white);
+							slope += wave.xy * material.more.x;
+							// The sun is seldom where a steep view would find it, so a voxel here and there on the side towards it shines.
+							let bright = clamp(dot(light, vec3f(0.33)) / max(dot(frame.sunColour.rgb, vec3f(0.33)), 0.05), 0.0, 1.0);
+							let glitter = lattice(q + floor(time * 4.0 + lattice(q) * 4.0) * 31.0);
+							spark = frame.sunColour.rgb * (smoothstep(0.1, 0.26, dot(wave.xy, normalize(frame.sun.xz + vec2f(1e-4)))) * step(0.9, glitter) * bright * material.more.x);
+							// Crests stand in the light and troughs do not.
+							colour *= 1.0 + clamp(dot(wave.xy, normalize(frame.sun.xz + vec2f(0.4, 0.3))) * 2.9, -0.45, 1.0) * material.more.x;
+						}
 						n = normalize(vec3f(-slope.x, 1.0, -slope.y));
+						up = reflect(d, normalize(vec3f(-slope.x * 0.3, 1.0, -slope.y * 0.3)));
 					}
 					var r = reflect(d, n);
 					r = select(r, vec3f(r.x, max(r.y, 0.02), r.z), level);
 					let grazing = pow(1.0 - max(dot(n, -d), 0.0), 4.0);
 					let shift = fract(f32((id.x * 5u + id.y * 3u) & 7u) * 0.125 + f32(frame.size.z & 7u) * 0.381966);
-					colour = mix(colour, mirrored(p, normal, r, shift), gloss * (0.35 + 0.65 * grazing)) * (1.0 + swell);
+					colour = mix(colour, mirrored(p, normal, r, up, shift), gloss * (select(0.35, 0.52, material.more.x > 0.0) + 0.5 * grazing));
+					colour = mix(colour, foam.rgb, foam.a) + spark;
 					colour += glints(p, r, 160.0) * gloss * 0.55;
 				}
 			}

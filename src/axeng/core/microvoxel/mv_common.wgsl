@@ -12,8 +12,8 @@ struct Frame
 	jitter: vec4f,	// xy: this frame's, in clip space
 	sun: vec4f,	// towards the sun; w: tangent of its angular radius
 	sunColour: vec4f,	// light on a surface facing it, over pi; w: voxels a metre
-	skyTop: vec4f,
-	skyHorizon: vec4f,
+	skyTop: vec4f,	// w: clouds
+	skyHorizon: vec4f,	// w: stars
 	background: vec4f,
 	cut: vec4f,	// what stands between this point and the camera is left out of the picture; w: radius (0 off)
 	fog: vec4f,	// density a metre, height it falls off over (metres), base height (voxels), scatter of lights
@@ -31,14 +31,14 @@ struct Frame
 	shocks: array<vec4f, 16>,	// two each: centre and radius; width, strength, and the centre's place in the picture
 	openings: array<vec4f, 8>,	// two each: the low and high corners of a box left out of the picture; w of the low: 0 for no more
 	tilt: vec4f,	// tilt-shift: the most blur, the middle of what is sharp, how much is, and how far the rest takes to soften; of the picture's height
-	tiltDepth: vec4f,	// x: how much that goes by where a thing stands
+	tiltDepth: vec4f,	// x: how much that goes by where a thing stands; yz: which way water drifts
 };
 
 struct Material
 {
 	colour: vec4f,	// w: how much brightness varies from voxel to voxel
 	emission: vec4f,	// w: how much it mirrors
-	more: vec4f,	// x: how much its surface ripples
+	more: vec4f,	// x: how much its surface ripples; yzw: its colour where it is shallow
 };
 
 struct Part

@@ -572,6 +572,31 @@ TEST_F(MicrovoxelRendererTest, RainDarkensTheGroundAndWaterMoves)
 	EXPECT_GT(moved, 20);
 }
 
+TEST_F(MicrovoxelRendererTest, WaterIsPalerAtItsEdgesAndMirrorsClouds)
+{
+	const auto mean{ [this](float low, float high, int channel) { int sum{}, count{}; for (float x{ low }; x <= high; x += 1.0f) for (float z{ 24.0f }; z <= 40.0f; z += 2.0f) { const auto c{ at(x, z) }; sum += channel == 0 ? c.r : channel == 1 ? c.g : c.b; ++count; } return sum / count; } };
+	auto& settings{ renderer->settings() };
+	renderer->set_material(s_grey, { .colour = { 0.0f, 0.02f, 0.2f }, .variation = 0.0f, .gloss = 0.3f, .ripple = 0.5f, .shallows = { 0.0f, 0.5f, 0.2f } });
+	// A bank along one side.
+	volume.fill({ 0, 0, 0 }, { 18, 10, 64 }, s_red);
+	render();
+	EXPECT_GT(mean(20.0f, 24.0f, 1), mean(48.0f, 54.0f, 1) + 25) << "green where it is shallow";
+	// Clouds and stars are seen in it, and only in what mirrors.
+	const int clear{ mean(46.0f, 54.0f, 0) };
+	settings.clouds = 1.0f;
+	render();
+	EXPECT_GT(mean(46.0f, 54.0f, 0), clear);
+	renderer->set_material(s_grey, { .colour = glm::vec3{ 0.2f }, .variation = 0.0f });
+	settings.clouds = 0.0f;
+	render();
+	const auto plain{ pixels };
+	settings.clouds = settings.stars = 1.0f;
+	render();
+	int changed{};
+	for (std::size_t i{}; i < pixels.size(); i += 4) changed += std::abs(pixels[i] - plain[i]) > 6;
+	EXPECT_LT(changed, 60);
+}
+
 TEST_F(MicrovoxelRendererTest, SeveralPlacesCanBeCutOpen)
 {
 	volume.fill({ 0, 40, 0 }, { 64, 42, 64 }, s_red);

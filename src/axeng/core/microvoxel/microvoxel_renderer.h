@@ -22,7 +22,9 @@ namespace ax::microvoxel
 		float variation{ 0.06f };	// how much brightness varies from voxel to voxel
 		glm::vec3 emission{};
 		float gloss{};	// how much it mirrors what is round it, 0 to 1
-		float ripple{};	// how much the top of it moves like water, 0 to 1; shows in what it mirrors
+		float ripple{};	// how much the top of it moves like water, 0 to 1: waves, foam at its edges, and what it mirrors
+		// What something that ripples looks like where it is shallow, near its edge. Black for the same as `colour`.
+		glm::vec3 shallows{};
 	};
 
 	// A small rigid model: up to 64 voxels a side, x fastest, then z, then y.
@@ -122,6 +124,9 @@ namespace ax::microvoxel
 		float sunSoftness{ 0.015f };	// tangent of the sun's angular radius
 		glm::vec3 skyTop{ 0.32f, 0.45f, 0.75f };
 		glm::vec3 skyHorizon{ 0.55f, 0.6f, 0.7f };
+		// What else there is in the sky, seen only in what mirrors it, 0 to 1.
+		float clouds{}, stars{};
+		glm::vec2 current{};	// which way what ripples drifts, along x and z, in voxels a second
 		glm::vec3 background{ 0.01f, 0.01f, 0.015f };
 		// What stands between this point and the camera, within the radius, is left out of the picture but still casts its
 		// shadow. In voxels; radius 0 for none.

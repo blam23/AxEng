@@ -429,7 +429,7 @@ void ax::microvoxel::Renderer::set_material(MaterialId id, const Material& mater
 {
 	m_palette[id * 3u] = glm::vec4{ material.colour, material.variation };
 	m_palette[id * 3u + 1u] = glm::vec4{ material.emission, material.gloss };
-	m_palette[id * 3u + 2u] = glm::vec4{ material.ripple, 0.0f, 0.0f, 0.0f };
+	m_palette[id * 3u + 2u] = glm::vec4{ material.ripple, material.shallows == glm::vec3{} ? material.colour : material.shallows };
 	m_paletteStale = true;
 }
 
@@ -769,8 +769,8 @@ void ax::microvoxel::Renderer::upload_frame(const Target& target)
 	}
 	frame.sun = { glm::normalize(settings.sunDirection), settings.sunSoftness };
 	frame.sunColour = { settings.sunColour, settings.voxelsPerMetre };
-	frame.skyTop = { settings.skyTop, 0.0f };
-	frame.skyHorizon = { settings.skyHorizon, 0.0f };
+	frame.skyTop = { settings.skyTop, std::clamp(settings.clouds, 0.0f, 1.0f) };
+	frame.skyHorizon = { settings.skyHorizon, std::clamp(settings.stars, 0.0f, 1.0f) };
 	frame.background = { settings.background, 0.0f };
 	frame.cut = { settings.cutCentre, settings.cutRadius };
 	frame.fog = { settings.fogDensity, settings.fogFalloff, settings.fogBase, settings.fogLight };
@@ -803,7 +803,7 @@ void ax::microvoxel::Renderer::upload_frame(const Target& target)
 		frame.styles[i * 2 + 1] = { style.lift, style.fill, 0.0f, 0.0f };
 	}
 	frame.tilt = { settings.tiltShift.blur, settings.tiltShift.middle, settings.tiltShift.band, settings.tiltShift.falloff };
-	frame.tiltDepth = { std::clamp(settings.tiltShift.depth, 0.0f, 1.0f), 0.0f, 0.0f, 0.0f };
+	frame.tiltDepth = { std::clamp(settings.tiltShift.depth, 0.0f, 1.0f), settings.current.x, settings.current.y, 0.0f };
 	const auto shocks{ std::min<std::size_t>(m_shocks.size(), max_shocks) };
 	frame.weather = { std::clamp(settings.wetness, 0.0f, 1.0f), settings.indirect, static_cast<float>(shocks), std::clamp(settings.rain, 0.0f, 1.0f) };
 	for (std::size_t i{}; i < shocks; ++i)
