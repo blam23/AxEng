@@ -433,6 +433,16 @@ TEST_F(MicrovoxelRendererTest, MarksKeepTheirShapes)
 	EXPECT_TRUE(lit(32.0f, 44.0f));
 	EXPECT_FALSE(lit(32.0f, 26.0f));
 	EXPECT_FALSE(lit(40.0f, 44.0f));
+
+	mark = base;
+	mark.pattern = Mark::Pattern::Outline;
+	mark.radius = 18.0f;
+	mark.fill = 0.9f;
+	renderer->marks() = { mark };
+	render(2);
+	EXPECT_FALSE(lit(32.0f, 32.0f)) << "an outline has nothing in it, however full";
+	EXPECT_FALSE(lit(43.0f, 32.0f));
+	EXPECT_TRUE(lit(49.0f, 32.0f));
 }
 
 TEST_F(MicrovoxelRendererTest, GroupsHaveALineRoundThemAsAWhole)

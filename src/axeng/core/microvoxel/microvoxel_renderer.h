@@ -56,8 +56,9 @@ namespace ax::microvoxel
 	{
 		enum class Shape : std::uint32_t { Circle, Ring, Cone, Line };
 		// Plain: an edge, a tint, and a stronger one as far as `fill` has got. Hatched: the same with stripes, to tell it from
-		// others without colour. Glow: soft light with no edge. Dashed: a turning broken edge alone.
-		enum class Pattern : std::uint32_t { Plain, Hatched, Glow, Dashed };
+		// others without colour. Glow: soft light with no edge. Dashed: a turning broken edge alone. Outline: an
+		// unbroken one alone.
+		enum class Pattern : std::uint32_t { Plain, Hatched, Glow, Dashed, Outline };
 		glm::vec3 centre{};	// voxels; a line starts here
 		float radius{ 10.0f };	// or the length of a line
 		glm::vec2 way{ 0.0f, 1.0f };	// along x and z, of length one: cones and lines

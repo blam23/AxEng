@@ -86,6 +86,7 @@ fn paint_marks(under: vec3f, p: vec3f, through: f32) -> vec3f
 			let turn = atan2(away.x, away.y) * max(floor(radius / 6.0), 4.0) + seconds * 1.5;
 			cover = edge * smoothstep(-0.1, 0.1, sin(turn) + 0.35);
 		}
+		else if (mark.look.y == 4u) { cover = edge * 0.95; }
 		else
 		{
 			let filled = mark.way.w - progress;
