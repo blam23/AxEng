@@ -803,7 +803,7 @@ void ax::microvoxel::Renderer::upload_frame(const Target& target)
 		frame.styles[i * 2 + 1] = { style.lift, style.fill, 0.0f, 0.0f };
 	}
 	frame.tilt = { settings.tiltShift.blur, settings.tiltShift.middle, settings.tiltShift.band, settings.tiltShift.falloff };
-	frame.tiltDepth = { std::clamp(settings.tiltShift.depth, 0.0f, 1.0f), settings.current.x, settings.current.y, 0.0f };
+	frame.tiltDepth = { std::clamp(settings.tiltShift.depth, 0.0f, 1.0f), settings.current.x, settings.current.y, settings.surfGlow };
 	const auto shocks{ std::min<std::size_t>(m_shocks.size(), max_shocks) };
 	frame.weather = { std::clamp(settings.wetness, 0.0f, 1.0f), settings.indirect, static_cast<float>(shocks), std::clamp(settings.rain, 0.0f, 1.0f) };
 	for (std::size_t i{}; i < shocks; ++i)

@@ -31,7 +31,7 @@ struct Frame
 	shocks: array<vec4f, 16>,	// two each: centre and radius; width, strength, and the centre's place in the picture
 	openings: array<vec4f, 8>,	// two each: the low and high corners of a box left out of the picture; w of the low: 0 for no more
 	tilt: vec4f,	// tilt-shift: the most blur, the middle of what is sharp, how much is, and how far the rest takes to soften; of the picture's height
-	tiltDepth: vec4f,	// x: how much that goes by where a thing stands; yz: which way water drifts
+	tiltDepth: vec4f,	// x: how much that goes by where a thing stands; yz: which way water drifts; w: how much its foam shines
 };
 
 struct Material

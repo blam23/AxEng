@@ -95,7 +95,7 @@ proportion to what it gives. Where a cell's lights change quickly, faces remembe
   ground goes up and away from the viewer and meets sides that face the view. What the picture hides is not mirrored.
 - `Material::ripple` makes the top of a material water: waves with crests, `shallows` for its colour near whatever stands in it, light
   gathered on the bed there, and foam that laps at its edges and, when it is rough, breaks on the crests. `Settings::current` is the way it
-  drifts. Everything goes by whole voxels, so it moves as the rest of the world is built.
+  drifts, and `surfGlow` lets the foam shine by itself. Everything goes by whole voxels, so it moves as the rest of the world is built.
 - `Settings::clouds` and `Settings::stars` are in the sky for whatever mirrors it, and light nothing.
 - `Settings::wetness` darkens level ground and fills its hollows with puddles, with drops falling in them.
 

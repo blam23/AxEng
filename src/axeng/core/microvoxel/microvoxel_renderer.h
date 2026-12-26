@@ -126,6 +126,7 @@ namespace ax::microvoxel
 		glm::vec3 skyHorizon{ 0.55f, 0.6f, 0.7f };
 		// What else there is in the sky, seen only in what mirrors it, 0 to 1.
 		float clouds{}, stars{};
+		float surfGlow{};	// how much the foam of what ripples shines by itself, in the colour of its shallows
 		glm::vec2 current{};	// which way what ripples drifts, along x and z, in voxels a second
 		glm::vec3 background{ 0.01f, 0.01f, 0.015f };
 		// What stands between this point and the camera, within the radius, is left out of the picture but still casts its

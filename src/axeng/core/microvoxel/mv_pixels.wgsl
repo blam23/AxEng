@@ -386,7 +386,7 @@ fn compose(@builtin(global_invocation_id) id: vec3u)
 							let froth = noise((q - frame.tiltDepth.yz * time) * 0.21 + vec2f(time * 0.24, -time * 0.17)) * 0.6 + noise(q * 0.55 - time * 0.3) * 0.4;
 							var white = smoothstep(0.62, 0.8, near.x * 0.9 + near.y * lap * 0.55 + froth * 0.42);
 							white = max(white, smoothstep(0.8, 0.95, wave.z + (froth - 0.5) * 0.5) * smoothstep(0.6, 1.0, material.more.x) * 0.7);
-							foam = vec4f(light * vec3f(0.62, 0.68, 0.7), white);
+							foam = vec4f(light * vec3f(0.62, 0.68, 0.7) + material.more.yzw * (frame.tiltDepth.w * (0.7 + 0.9 * wave.z)), white);
 							slope += wave.xy * material.more.x;
 							// The sun is seldom where a steep view would find it, so a voxel here and there on the side towards it shines.
 							let bright = clamp(dot(light, vec3f(0.33)) / max(dot(frame.sunColour.rgb, vec3f(0.33)), 0.05), 0.0, 1.0);
