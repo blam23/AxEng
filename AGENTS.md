@@ -42,7 +42,7 @@ DO NOT Update the README for anything except build changes that are relevant to 
 
 - GoogleTest. Sources are globbed from `src/tests/**.cpp`, so new test files are picked up automatically.
 - Run with `xmake run Tests [--gtest_filter=Suite.*]`. You can also run `build\windows\x64\<mode>\Tests.exe` **from its own directory**, because it expects the `lua_tests` / `AxCompiler` folders copied next to it. Wrap it in `cmd /c "... 2>&1"` to capture stderr.
-- `.build.ps1 -Test` runs them all several at a time with [run_tests.py](tools/run_tests.py) (needs Python), which works for any GoogleTest executable. Tests that go by the clock are listed there under `--alone`; add new ones to it. What each process printed is in `build/test_results`.
+- `.\build.ps1 -Test` runs them all several at a time with [run_tests.py](tools/run_tests.py) (needs Python), which works for any GoogleTest executable. Tests that go by the clock are listed there under `--alone`; add new ones to it. What each process printed is in `build/test_results`.
 - [log_capture](src/tests/main/log_capture.h) fails a test if spdlog logs an unexpected error. If an error is expected, call `testlog::LogCapture::instance().expect_total_error_count(n)`.
 - sol2 prints `[sol2] An exception occurred` for Lua errors that tests trigger on purpose. This is harmless.
 - GPU tests (see [test_shape_renderer.cpp](src/tests/core/test_shape_renderer.cpp)) create a headless D3D12 Dawn device and `GTEST_SKIP` if none is available. They render offscreen to 128x128 RGBA8 with 4x MSAA and read pixels back. Copy that fixture for new rendering tests.
