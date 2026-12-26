@@ -136,6 +136,17 @@ fn noise(p: vec2f) -> f32
 	return mix(mix(lattice(i), lattice(i + vec2f(1.0, 0.0)), u.x), mix(lattice(i + vec2f(0.0, 1.0)), lattice(i + 1.0), u.x), u.y);
 }
 
+// Each layer of noise is turned against the one before, or their squares line up and show.
+const turned = mat2x2f(0.8, 0.6, -0.6, 0.8);
+
+// A smooth wandering, each way from -1 to 1. Noise would do it in squares, which show in anything it bends.
+fn wander(q: vec2f) -> vec2f
+{
+	let a = dot(q, vec2f(0.53, 0.31));
+	let b = dot(q, vec2f(-0.29, 0.61));
+	return vec2f(sin(a + 1.3 * sin(b * 0.71 + 1.0)), sin(b + 1.3 * sin(a * 0.83 + 4.0)));
+}
+
 // Waves that run the same way on the whole, each with a crest sharper than its trough. xy: the slope, one for each voxel; z: how
 // high it is, 0 to 1.
 fn waves(p: vec3f) -> vec3f
@@ -143,17 +154,20 @@ fn waves(p: vec3f) -> vec3f
 	let time = frame.finish.z;
 	var q = (floor(p.xz) + 0.5 - frame.tiltDepth.yz * time) / frame.sunColour.w;
 	// Bent a little, so that no crest is a straight line.
-	q += (vec2f(noise(q * 0.45 + 7.0), noise(q * 0.45 + 31.0)) - 0.5) * 2.2;
+	q += wander(q * 1.1) * 0.6 + wander(q.yx * 0.43 + 9.0) * 0.8;
 	var out = vec3f(0.0);
 	var often = 1.5;
 	var high = 0.075;
 	var all = 0.0;
 	for (var i = 0u; i < 5u; i++)
 	{
-		let turn = 0.9 + (fract(f32(i) * 0.618 + 0.2) - 0.5) * 2.1;
+		// Never far from the same way: two that cross widely make a chequer.
+		let turn = 0.9 + (fract(f32(i) * 0.618 + 0.2) - 0.5) * 1.15;
 		let way = vec2f(cos(turn), sin(turn));
-		let along = dot(q, way) * often + time * sqrt(often) * 1.35 + f32(i) * 1.7;
-		let crest = exp(sin(along) - 1.0) * high;
+		let stray = wander(q * (0.7 + 0.45 * f32(i)) + f32(i) * 5.3);
+		let along = dot(q, way) * often + time * sqrt(often) * 1.35 + f32(i) * 1.7 + stray.x * 1.5;
+		// No crest goes on for ever.
+		let crest = exp(sin(along) - 1.0) * high * (1.0 + 0.4 * stray.y);
 		out += vec3f(way * (crest * cos(along) * often), crest);
 		all += high;
 		often *= 1.72;
@@ -188,7 +202,7 @@ fn edges(voxel: vec3i, water: u32) -> vec2f
 fn caustics(p: vec2f, time: f32) -> f32
 {
 	let q = p * 0.16;
-	let a = noise(q + vec2f(time * 0.55, time * 0.3)) - noise(q * 1.13 + vec2f(9.0 - time * 0.4, 4.0 + time * 0.5));
+	let a = noise(q + vec2f(time * 0.55, time * 0.3)) - noise(turned * q * 1.13 + vec2f(9.0 - time * 0.4, 4.0 + time * 0.5));
 	return pow(max(1.0 - abs(a) * 3.4, 0.0), 3.0);
 }
 
@@ -201,12 +215,12 @@ fn mirrored_sky(p: vec3f, d: vec3f) -> vec3f
 	var cover = 0.0;
 	if (frame.skyTop.w > 0.0)
 	{
-		var q = at * 0.23 + vec2f(time * 0.035, time * 0.02);
+		var q = turned * (at * 0.23 + wander(at * 0.55) * 0.3) + vec2f(time * 0.035, time * 0.02);
 		var part = 0.52;
 		for (var i = 0; i < 4; i++)
 		{
 			cover += noise(q) * part;
-			q = q * 2.07 + 11.0;
+			q = turned * q * 2.07 + 11.0;
 			part *= 0.5;
 		}
 		let edge = 0.66 - frame.skyTop.w * 0.42;
@@ -383,7 +397,7 @@ fn compose(@builtin(global_invocation_id) id: vec3u)
 							colour *= 1.0 + caustics(q - frame.tiltDepth.yz * time * 0.4, time) * shallow * 1.1;
 							// It laps at whatever it meets, and now and then a crest breaks.
 							let lap = 0.5 + 0.5 * sin(time * 1.1 + noise(q * 0.03) * 9.0 - near.y * 5.0);
-							let froth = noise((q - frame.tiltDepth.yz * time) * 0.21 + vec2f(time * 0.24, -time * 0.17)) * 0.6 + noise(q * 0.55 - time * 0.3) * 0.4;
+							let froth = noise((q - frame.tiltDepth.yz * time) * 0.21 + vec2f(time * 0.24, -time * 0.17)) * 0.6 + noise(turned * q * 0.55 - time * 0.3) * 0.4;
 							var white = smoothstep(0.62, 0.8, near.x * 0.9 + near.y * lap * 0.55 + froth * 0.42);
 							white = max(white, smoothstep(0.8, 0.95, wave.z + (froth - 0.5) * 0.5) * smoothstep(0.6, 1.0, material.more.x) * 0.7);
 							foam = vec4f(light * vec3f(0.62, 0.68, 0.7) + material.more.yzw * (frame.tiltDepth.w * (0.7 + 0.9 * wave.z)), white);
