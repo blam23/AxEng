@@ -93,6 +93,8 @@ namespace ax::microvoxel
 
 	private:
 		Brick& writable(int index);
+		// Storage for a brick that has none, with whatever was last in it.
+		Brick& stored(int index);
 		// Drops a brick's storage when it is empty or of one material.
 		void simplify(int index);
 		void set_entry(int index, std::uint32_t value);

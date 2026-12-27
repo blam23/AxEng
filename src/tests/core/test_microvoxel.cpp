@@ -229,6 +229,21 @@ TEST(BrickVolume, WholeBricksReadBackAsWritten)
 	expect_consistent(volume);
 }
 
+TEST(BrickVolume, WrittenBricksKnowWhereTheyAreSolid)
+{
+	BrickVolume volume{ { 4, 4, 4 } };
+	std::mt19937 random{ 7 };
+	std::array<MaterialId, BrickVolume::brick_voxels> written{};
+	// Over nothing, over one material and over each other, with every material there is.
+	volume.fill({ 0, 0, 0 }, { 32, 8, 32 }, 255);
+	for (int i{}; i < 400; ++i)
+	{
+		for (auto& one : written) one = random() % 3 == 0 ? static_cast<MaterialId>(0) : static_cast<MaterialId>(random() % 256);
+		volume.write_brick(static_cast<int>(random() % volume.grid().size()), written);
+	}
+	expect_consistent(volume);
+}
+
 TEST(BrickVolume, SurvivesBeingWrittenAndRead)
 {
 	BrickVolume volume{ { 8, 4, 4 } };
