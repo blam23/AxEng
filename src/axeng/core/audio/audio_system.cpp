@@ -357,6 +357,15 @@ namespace
 		}
 	};
 
+	struct StreamVoice
+	{
+		std::shared_ptr<ax::audio::AudioStream> stream{};
+		ax::audio::Bus bus{ ax::audio::Bus::Music };
+		Ramp gain{};
+		bool stopping{};
+		bool finished{};	// let go of on the main thread, so that the audio thread never frees one
+	};
+
 	struct SoundEntry
 	{
 		std::uint32_t id{};
@@ -518,6 +527,7 @@ struct ax::audio::AudioSystem::Impl
 	std::array<float, max_buses> busTargets{};
 	std::array<float, max_buses> busGains{};
 
+	std::vector<StreamVoice> streams{};
 	std::vector<std::unique_ptr<MusicStream>> music{};
 	std::vector<const Music*> playlist{};
 	std::vector<std::size_t> playlistOrder{};
@@ -827,6 +837,24 @@ struct ax::audio::AudioSystem::Impl
 				gapRemaining -= frames;
 			else
 				advance_playlist(0.0f);
+		}
+	}
+
+	void mix_streams(float* out, std::uint32_t frames) noexcept
+	{
+		for (auto& voice : streams)
+		{
+			if (voice.finished || (musicPaused && voice.bus == Bus::Music))
+				continue;
+			const auto more{ voice.stream->read(musicScratch.data(), frames) };
+			const auto busGain{ bus_gain(voice.bus) };
+			for (std::uint32_t f{}; f < frames; ++f)
+			{
+				const auto gain{ voice.gain.tick() * busGain };
+				out[f * 2] += musicScratch[f * 2] * gain;
+				out[f * 2 + 1] += musicScratch[f * 2 + 1] * gain;
+			}
+			voice.finished = !more || (voice.stopping && voice.gain.remaining == 0);
 		}
 	}
 
@@ -1156,6 +1184,7 @@ struct ax::audio::AudioSystem::Impl
 
 			mix_voices(out, count);
 			mix_music(out, count);
+			mix_streams(out, count);
 			mix_arrangements(out, count);
 			for (std::uint32_t i{}; i < count * 2; ++i)
 				out[i] = soft_clip(out[i]);
@@ -1899,6 +1928,36 @@ bool ax::audio::AudioSystem::playlist_active() const
 	m_impl->pump();
 	std::lock_guard lock{ m_impl->mutex };
 	return m_impl->playlistActive;
+}
+
+bool ax::audio::AudioSystem::play_stream(std::shared_ptr<AudioStream> stream, Bus bus, float fade)
+{
+	m_impl->pump();
+	if (!stream || !valid_bus(bus))
+		return false;
+	StreamVoice voice{ .stream = std::move(stream), .bus = bus };
+	voice.gain.value = fade > 0.0f ? 0.0f : 1.0f;
+	voice.gain.set(1.0f, m_impl->frames_for(fade));
+	std::lock_guard lock{ m_impl->mutex };
+	std::erase_if(m_impl->streams, [](const StreamVoice& one) { return one.finished; });
+	if (std::ranges::any_of(m_impl->streams, [&voice](const StreamVoice& one) { return one.stream == voice.stream; }))
+		return false;
+	m_impl->streams.push_back(std::move(voice));
+	return true;
+}
+
+void ax::audio::AudioSystem::stop_stream(const std::shared_ptr<AudioStream>& stream, float fade)
+{
+	m_impl->pump();
+	std::lock_guard lock{ m_impl->mutex };
+	std::erase_if(m_impl->streams, [](const StreamVoice& one) { return one.finished; });
+	for (auto& voice : m_impl->streams)
+	{
+		if (voice.stream != stream || voice.stopping)
+			continue;
+		voice.stopping = true;
+		voice.gain.set(0.0f, std::max<std::uint32_t>(m_impl->frames_for(fade), 32));
+	}
 }
 
 bool ax::audio::AudioSystem::define_arrangement(const std::string& name, Arrangement arrangement,

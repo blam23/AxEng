@@ -1,6 +1,7 @@
 #include "axeng/core/audio/instrument.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
 #include <numbers>
@@ -191,6 +192,31 @@ std::optional<ax::audio::AudioSampleData> ax::audio::decode_audio_sample(std::sp
 	if (readResult != MA_SUCCESS || readFrames != frameCount || !result.valid())
 		return std::nullopt;
 	return result;
+}
+
+std::optional<std::vector<float>> ax::audio::decode_audio_mono(std::span<const std::uint8_t> encoded, std::uint32_t targetRate)
+{
+	if (encoded.empty() || targetRate < 8000 || targetRate > 192000)
+		return std::nullopt;
+	ma_decoder decoder{};
+	const auto config{ ma_decoder_config_init(ma_format_f32, 1, targetRate) };
+	if (ma_decoder_init_memory(encoded.data(), encoded.size(), &config, &decoder) != MA_SUCCESS)
+		return std::nullopt;
+	std::vector<float> samples{};
+	std::array<float, 4096> chunk{};
+	const auto most{ static_cast<std::size_t>(targetRate) * 300 };
+	while (samples.size() <= most)
+	{
+		ma_uint64 read{};
+		ma_decoder_read_pcm_frames(&decoder, chunk.data(), chunk.size(), &read);
+		if (read == 0)
+			break;
+		samples.insert(samples.end(), chunk.begin(), chunk.begin() + static_cast<std::ptrdiff_t>(read));
+	}
+	ma_decoder_uninit(&decoder);
+	if (samples.empty() || samples.size() > most || !std::ranges::all_of(samples, [](float sample) { return std::isfinite(sample); }))
+		return std::nullopt;
+	return samples;
 }
 
 void ax::audio::EnvelopeState::start(const InstrumentEnvelope& envelope, float velocity, std::uint32_t sampleRate) noexcept

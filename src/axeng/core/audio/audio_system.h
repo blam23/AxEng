@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "axeng/core/audio/arrangement.h"
+#include "axeng/core/audio/audio_stream.h"
 #include "axeng/core/audio/instrument.h"
 #include "axeng/core/audio/fm_sfx.h"
 #include "axeng/core/audio/sound_generator.h"
@@ -219,6 +220,11 @@ namespace ax::audio
 		// Name of the track currently playing, or empty if none (including between tracks).
 		std::string current_music() const;
 		bool playlist_active() const;
+
+		// Plays a stream until it ends or is stopped. It is kept alive for as long as it is heard. On the music bus it waits
+		// while music is paused. False for none, one that is playing already, or the master bus.
+		bool play_stream(std::shared_ptr<AudioStream> stream, Bus bus = Bus::Music, float fade = 0.0f);
+		void stop_stream(const std::shared_ptr<AudioStream>& stream, float fade = 0.1f);
 
 		// Main-thread API. Prepared arrangements are immutable and may refer to samples that must outlive playback.
 		bool define_arrangement(const std::string& name, Arrangement arrangement, std::string& error);

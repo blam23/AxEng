@@ -52,6 +52,8 @@ namespace ax::audio
 	};
 
 	std::optional<AudioSampleData> decode_audio_sample(std::span<const std::uint8_t> encoded);
+	// The same, mixed down to one channel at another rate: what a sound's variants are (AudioSystem::set_sound_variants).
+	std::optional<std::vector<float>> decode_audio_mono(std::span<const std::uint8_t> encoded, std::uint32_t targetRate);
 	std::optional<AudioSampleData> render_synth_sample(const SynthInstrumentDefinition& definition,
 		std::uint8_t note, float velocity, float holdSeconds, std::uint32_t sampleRate, std::string& error);
 	constexpr float synth_sample_max_seconds{ 30.0f };
