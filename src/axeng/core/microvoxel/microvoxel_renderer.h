@@ -165,6 +165,11 @@ namespace ax::microvoxel
 		float frameSeconds{ 1.0f / 60.0f };	// how far particles move each frame
 		float particleGravity{ 220.0f };	// voxels a second, each second
 		bool temporalAntiAliasing{ true };
+		// The picture is drawn at this fraction of the target's size in each direction (0.4 to 1), and scaled up as it is tone mapped.
+		float renderScale{ 1.0f };
+		// Each face is lit and filtered once in this many frames (1 to 4). One that has just come into view is lit at once.
+		std::uint32_t lightInterval{ 1 };
+		std::uint32_t fogSteps{ 6 };	// along each ray, up to 6; 0 for no fog
 		float exposure{ 1.0f }, bloom{ 0.06f }, contrast{ 1.05f }, saturation{ 1.05f };
 		float vignette{};	// darkens the corners, 0 to 1
 		// Sharp along a band across the picture and softer above and below it, so that everything looks small. All of these are

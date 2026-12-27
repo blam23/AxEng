@@ -109,6 +109,14 @@ off while its `blur` is 0.
 again every frame, growing the radius and fading the strength. It is done after temporal anti-aliasing, so nothing is left
 behind, and needs it to be on. It costs nothing while there are none.
 
+### Spending less
+- `Settings::renderScale` draws the picture smaller than the target and scales it up as it is tone mapped. It saves on whatever goes by the
+  pixel, and on faces too once they are smaller than one. What is drawn over the scene stays sharp.
+- `Settings::lightInterval` lights and filters each face once in so many frames. These are most of the cost of a frame, and a face just come
+  into view does not wait. Light then trails what moves by a few frames more.
+- `Settings::lightRays` is how many lights each face looks for, and `bounceDistance` how far a bounce goes.
+- `Settings::fogSteps` is how finely fog is followed along each ray. 0 leaves it out.
+
 ### Things to know
 - `note_edit` makes light settle quickly round a change to the volume. Without it, bounced light takes about a second.
 - `cutCentre` / `cutRadius` leave out of the picture what stands between a point and the camera. It still casts shadows.

@@ -33,7 +33,7 @@ struct Frame
 	tilt: vec4f,	// tilt-shift: the most blur, the middle of what is sharp, how much is, and how far the rest takes to soften; of the picture's height
 	tiltDepth: vec4f,	// x: how much that goes by where a thing stands; yz: which way water drifts; w: how much its foam shines
 	maskOrigin: vec4f,	// xy: origin in voxels (x, z); z: cell size; w: 1 when active
-	maskSize: vec4u,	// xy: cells along x and z (up to 32)
+	maskSize: vec4u,	// xy: cells along x and z (up to 32); z: frames from one lighting of a face to the next; w: steps through the fog
 	maskHeights: array<vec4u, 128>,	// two packed u16 cut heights per u32 (0xffff = uncut)
 };
 

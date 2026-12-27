@@ -767,8 +767,8 @@ void ax::microvoxel::Renderer::upload_frame(const Target& target)
 	if (settings.temporalAntiAliasing)
 	{
 		const auto index{ m_frame % 8 + 1 };
-		frame.jitter = { (halton(index, 2) - 0.5f) * 2.0f / static_cast<float>(target.width),
-			(halton(index, 3) - 0.5f) * 2.0f / static_cast<float>(target.height), 0.0f, 0.0f };
+		frame.jitter = { (halton(index, 2) - 0.5f) * 2.0f / static_cast<float>(m_width),
+			(halton(index, 3) - 0.5f) * 2.0f / static_cast<float>(m_height), 0.0f, 0.0f };
 	}
 	frame.sun = { glm::normalize(settings.sunDirection), settings.sunSoftness };
 	frame.sunColour = { settings.sunColour, settings.voxelsPerMetre };
@@ -776,7 +776,7 @@ void ax::microvoxel::Renderer::upload_frame(const Target& target)
 	frame.skyHorizon = { settings.skyHorizon, std::clamp(settings.stars, 0.0f, 1.0f) };
 	frame.background = { settings.background, 0.0f };
 	frame.cut = { settings.cutCentre, settings.cutRadius };
-	frame.fog = { settings.fogDensity, settings.fogFalloff, settings.fogBase, settings.fogLight };
+	frame.fog = { settings.fogSteps > 0 ? settings.fogDensity : 0.0f, settings.fogFalloff, settings.fogBase, settings.fogLight };
 	frame.volume = { glm::uvec3{ m_volume->size() }, static_cast<std::uint32_t>(m_volume->grid().size()) };
 	// The coarse grid is about 12.5 cm a cell, round where the view meets the ground.
 	const int cell{ std::max(static_cast<int>(std::lround(settings.voxelsPerMetre / 8.0f)), 1) };
@@ -784,7 +784,7 @@ void ax::microvoxel::Renderer::upload_frame(const Target& target)
 	auto origin{ glm::ivec3{ glm::floor(ground) } / cell - s_mover_cells / 2 };
 	origin.y = static_cast<int>(settings.fogBase) / cell - 12;
 	frame.movers = { origin / 8 * 8 * cell, cell };
-	frame.size = { target.width, target.height, m_frame, m_partCount };
+	frame.size = { m_width, m_height, m_frame, m_partCount };
 	frame.lightGrid = { m_lightCells, std::max(static_cast<std::uint32_t>(settings.voxelsPerMetre * 2.0f), 1u), m_stats.lights };
 	frame.table = { m_faceCapacity / 16 - 1, 3 + std::min(settings.lightRays, 2u), static_cast<std::uint32_t>(settings.debugView), m_edits.size() };
 	frame.limits = { settings.bounceHistory, settings.sunHistory, settings.lightHistory, settings.bounceDistance * settings.voxelsPerMetre };
@@ -797,13 +797,15 @@ void ax::microvoxel::Renderer::upload_frame(const Target& target)
 		frame.openings[i * 2] = { one.low, 1.0f };
 		frame.openings[i * 2 + 1] = { one.high, 0.0f };
 	}
+	frame.maskSize = { 0u, 0u, std::clamp(settings.lightInterval, 1u, 4u), std::min(settings.fogSteps, 6u) };
 	const auto& mask{ settings.heightMask };
 	const int mw{ std::clamp(mask.size.x, 0, Settings::HeightMask::max_side) };
 	const int mh{ std::clamp(mask.size.y, 0, Settings::HeightMask::max_side) };
 	if (mw > 0 && mh > 0 && mask.cell > 0)
 	{
 		frame.maskOrigin = { static_cast<float>(mask.origin.x), static_cast<float>(mask.origin.y), static_cast<float>(mask.cell), 1.0f };
-		frame.maskSize = { static_cast<std::uint32_t>(mw), static_cast<std::uint32_t>(mh), 0u, 0u };
+		frame.maskSize.x = static_cast<std::uint32_t>(mw);
+		frame.maskSize.y = static_cast<std::uint32_t>(mh);
 		for (int z{}; z < mh; ++z) for (int x{}; x < mw; ++x)
 		{
 			const std::uint32_t idx{ static_cast<std::uint32_t>(z * mw + x) };
@@ -830,14 +832,14 @@ void ax::microvoxel::Renderer::upload_frame(const Target& target)
 		const float deep{ std::max(glm::dot(away, forward), 1.0f) };
 		frame.shocks[i * 2] = { shock.centre, shock.radius };
 		frame.shocks[i * 2 + 1] = { std::max(shock.width, 1.0f), shock.strength,
-			(glm::dot(away, right) / (deep * tanX) * 0.5f + 0.5f) * static_cast<float>(target.width),
-			(0.5f - glm::dot(away, up) / (deep * tanY) * 0.5f) * static_cast<float>(target.height) };
+			(glm::dot(away, right) / (deep * tanX) * 0.5f + 0.5f) * static_cast<float>(m_width),
+			(0.5f - glm::dot(away, up) / (deep * tanY) * 0.5f) * static_cast<float>(m_height) };
 	}
 	m_queue.WriteBuffer(m_frameBuffer, 0, &frame, sizeof frame);
 
 	const TonemapGpu tonemap{ .op = 1, .encodeSrgb = is_srgb(target.format) ? 0u : 1u, .exposure = settings.exposure, .white = 4.0f,
 		.contrast = settings.contrast, .saturation = settings.saturation, .offsetX = 0.0f, .offsetY = 0.0f,
-		.width = static_cast<float>(target.width), .height = static_cast<float>(target.height), .bloom = settings.bloom,
+		.width = static_cast<float>(m_width), .height = static_cast<float>(m_height), .bloom = settings.bloom,
 		.bloomLevels = static_cast<float>(m_bloom.size()), .outputWidth = static_cast<float>(target.width),
 		.outputHeight = static_cast<float>(target.height), .pad = {} };
 	m_queue.WriteBuffer(m_tonemapBuffer, 0, &tonemap, sizeof tonemap);
@@ -950,7 +952,9 @@ void ax::microvoxel::Renderer::encode(wgpu::CommandEncoder& encoder, const Targe
 	if (m_modelsStale) upload_models();
 	if (m_paletteStale) m_queue.WriteBuffer(m_paletteBuffer, 0, m_palette.data(), sizeof m_palette);
 	m_paletteStale = false;
-	resize(target.width, target.height);
+	const float scale{ std::clamp(m_settings.renderScale, 0.4f, 1.0f) };
+	const auto scaled{ [scale](std::uint32_t side) { return std::max(static_cast<std::uint32_t>(std::lround(static_cast<float>(side) * scale)), 1u); } };
+	resize(scaled(target.width), scaled(target.height));
 	if (m_groupsStale) create_scene_groups();
 	upload_lights();
 	upload_marks();
@@ -984,7 +988,7 @@ void ax::microvoxel::Renderer::encode(wgpu::CommandEncoder& encoder, const Targe
 		else compute.DispatchWorkgroupsIndirect(m_indirectBuffer, 0);
 		compute.End();
 	} };
-	const glm::uvec2 tiles{ (target.width + 7) / 8, (target.height + 7) / 8 }, fogTiles{ (target.width / 4 + 8) / 8, (target.height / 4 + 8) / 8 };
+	const glm::uvec2 tiles{ (m_width + 7) / 8, (m_height + 7) / 8 }, fogTiles{ (m_width / 4 + 8) / 8, (m_height / 4 + 8) / 8 };
 
 	encoder.ClearBuffer(m_visibleBuffer, 0, 32);
 	encoder.ClearBuffer(m_moverBuffer, 0, s_mover_words * 4);
@@ -1024,7 +1028,7 @@ void ax::microvoxel::Renderer::encode(wgpu::CommandEncoder& encoder, const Targe
 	dispatch(m_light, m_knownGroup, nullptr, { 0, 0 });
 	dispatch(m_filterNear, m_knownGroup, nullptr, { 0, 0 });
 	dispatch(m_filterFar, m_knownGroup, nullptr, { 0, 0 });
-	if (m_settings.fogDensity > 0.0f) dispatch(m_scatter, m_knownGroup, &m_scatterGroup, fogTiles);
+	if (m_settings.fogDensity > 0.0f && m_settings.fogSteps > 0) dispatch(m_scatter, m_knownGroup, &m_scatterGroup, fogTiles);
 	dispatch(m_compose, m_knownGroup, &m_composeGroup, tiles);
 	const bool steady{ m_settings.temporalAntiAliasing };
 	if (steady) dispatch(m_steady, m_steadyGroups[m_flip], nullptr, tiles);

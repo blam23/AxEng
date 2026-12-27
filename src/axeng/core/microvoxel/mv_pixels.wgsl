@@ -47,7 +47,10 @@ fn collect(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_i
 	if (local.y > 0u && all(textureLoad(seenKeys, id.xy - vec2u(0u, 1u), 0).xy == key)) { return; }
 	let slot = claim_face(key);
 	if (slot == noFace) { return; }
-	if (atomicExchange(&keys[slot].seen, frame.size.z) == frame.size.z) { return; }
+	let before = atomicExchange(&keys[slot].seen, frame.size.z);
+	if (before == frame.size.z) { return; }
+	// Faces take turns to be lit. One that was not in the last picture does not wait for its own.
+	if (before + 1u == frame.size.z && (hash_u32(slot) + frame.size.z) % frame.maskSize.z != 0u) { return; }
 	let place = atomicAdd(&visible[0], 1u);
 	if (place + 8u < arrayLength(&visible)) { atomicStore(&visible[8u + place], slot); }
 }
@@ -67,7 +70,7 @@ fn scatter(@builtin(global_invocation_id) id: vec3u)
 	let perMetre = frame.sunColour.w;
 	let top = frame.fog.z + frame.fog.y * 3.0 * perMetre;
 	let begin = clamp((top - frame.camera.y) / min(d.y, -1e-3), 0.0, end);
-	const steps = 6u;
+	let steps = frame.maskSize.w;
 	let stretch = (end - begin) / f32(steps);
 	// A 4x4 pattern the upsampling averages out.
 	let shift = f32(((id.x & 3u) * 4u + (id.y & 3u) * 9u + frame.size.z * 5u) & 15u) / 16.0;

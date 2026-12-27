@@ -343,6 +343,82 @@ TEST_F(MicrovoxelRendererTest, StaysCleanWithEveryEffectAcrossResizes)
 	EXPECT_GT(at(32.0f, 32.0f).sum(), 90);
 }
 
+TEST_F(MicrovoxelRendererTest, ASmallerPictureIsScaledUpInPlace)
+{
+	volume.fill({ 0, 7, 0 }, { 32, 8, 64 }, s_red);
+	auto& settings{ renderer->settings() };
+	settings.debugView = DebugView::Colour;
+	const auto red{ [this](float x) { return at(x, 32.0f).r > at(x, 32.0f).g * 2; } };
+	for (const float scale : { 1.0f, 0.75f, 0.5f, 0.1f })
+	{
+		settings.renderScale = scale;
+		render(2);
+		EXPECT_TRUE(red(12.0f)) << scale;
+		EXPECT_TRUE(red(30.5f)) << scale;
+		EXPECT_FALSE(red(33.5f)) << scale;
+		EXPECT_FALSE(red(52.0f)) << scale;
+	}
+	// With everything that has a size of its own.
+	settings.debugView = DebugView::None;
+	settings.temporalAntiAliasing = true;
+	settings.bloom = 0.1f;
+	settings.fogDensity = 0.05f;
+	settings.tiltShift.blur = 0.02f;
+	renderer->shocks() = { { .centre = { 32.0f, 8.0f, 32.0f }, .radius = 12.0f, .width = 6.0f, .strength = 1.0f } };
+	settings.renderScale = 0.6f;
+	render(4);
+	EXPECT_GT(at(48.0f, 32.0f).sum(), 60);
+}
+
+TEST_F(MicrovoxelRendererTest, FacesTakeTurnsToBeLit)
+{
+	volume.fill({ 36, 8, 0 }, { 38, 18, 64 }, s_grey);
+	const auto total{ [this]
+	{
+		long long sum{};
+		for (std::size_t i{}; i < pixels.size(); i += 4) sum += pixels[i] + pixels[i + 1] + pixels[i + 2];
+		return static_cast<double>(sum);
+	} };
+	render(120);
+	const auto usual{ total() };
+	renderer = std::make_unique<Renderer>();
+	SetUp();
+	renderer->settings().lightInterval = 4;
+	// Nothing waits for its turn the first time it is seen.
+	render(1);
+	EXPECT_GT(at(20.0f, 32.0f).sum(), at(31.0f, 32.0f).sum() * 2);
+	EXPECT_NEAR(total() / usual, 1.0, 0.1);
+	render(240);
+	EXPECT_NEAR(total() / usual, 1.0, 0.03);
+	// The sun goes out: by the next frame only some have noticed, and after a turn each they all are on their way.
+	renderer->settings().sunColour = {};
+	render(1);
+	const auto some{ total() };
+	EXPECT_LT(some, usual * 0.95);
+	render(3);
+	EXPECT_LT(total(), some * 0.8);
+}
+
+TEST_F(MicrovoxelRendererTest, FogTakesAsManyStepsAsItIsGiven)
+{
+	// Grey fog over a red floor shows in the green.
+	volume.fill({ 0, 7, 0 }, { 64, 8, 64 }, s_red);
+	auto& settings{ renderer->settings() };
+	settings.skyTop = settings.skyHorizon = glm::vec3{ 0.6f };
+	render(4);
+	const auto clear{ at(32.0f, 32.0f).g };
+	settings.fogDensity = 1.0f;
+	settings.fogSteps = 0;
+	render(1);
+	EXPECT_NEAR(at(32.0f, 32.0f).g, clear, 4);
+	settings.fogSteps = 6;
+	render(1);
+	const auto full{ at(32.0f, 32.0f).g };
+	EXPECT_GT(full, clear + 30);
+	settings.fogSteps = 3;
+	render(1);
+	EXPECT_NEAR(at(32.0f, 32.0f).g, full, 15);
+}
 TEST_F(MicrovoxelRendererTest, FogDoesNotShinePastTheEdge)
 {
 	auto& settings{ renderer->settings() };
