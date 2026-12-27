@@ -147,36 +147,37 @@ fn wander(q: vec2f) -> vec2f
 	return vec2f(sin(a + 1.3 * sin(b * 0.71 + 1.0)), sin(b + 1.3 * sin(a * 0.83 + 4.0)));
 }
 
-// Waves that run the same way on the whole, each with a crest sharper than its trough. xy: the slope, one for each voxel; z: how
-// high it is, 0 to 1.
+// Multi-directional wave-dragged swells: golden-angle steps and frequency separation prevent crossing diamond grids.
+// xy: surface slope per voxel; z: normalised crest height in [0, 1].
 fn waves(p: vec3f) -> vec3f
 {
 	let time = frame.finish.z;
 	let storm = clamp(frame.weather.w, 0.0, 1.0);
 	var q = (floor(p.xz) + 0.5 - frame.tiltDepth.yz * time) / frame.sunColour.w;
-	// Gentle non-orthogonal domain warp so crests curve organically without forming a diamond grid.
-	q += wander(turned * q * 0.85) * 0.45 + wander(turned * (turned * q) * 0.37 + 9.0) * 0.65;
-	// Tight spread on the dominant swells (prevents crossing diamond interference), fanning out only on small ripples.
-	const spreads = array<f32, 5>(0.0, 0.14, -0.19, 0.31, -0.36);
-	var out = vec3f(0.0);
-	var often = 1.45;
-	var high = 0.075 * (1.0 + 0.25 * storm);
-	var all = 0.0;
-	for (var i = 0u; i < 5u; i++)
+	var slope = vec2f(0.0);
+	var height = 0.0;
+	var total = 0.0;
+	var freq = 1.15;
+	var weight = 1.0;
+	var angle = 0.9;
+	let speed = 1.35 + 0.35 * storm;
+	for (var i = 0u; i < 7u; i++)
 	{
-		let turn = 0.9 + spreads[i];
-		let way = vec2f(cos(turn), sin(turn));
-		let across = vec2f(-way.y, way.x);
-		// Break crests along their length using rotated coordinates rather than opposing wave trains.
-		let stray = wander(vec2f(dot(q, way) * 0.45, dot(q, across) * (0.75 + 0.35 * f32(i))) + f32(i) * 7.1);
-		let along = dot(q, way) * often + time * sqrt(often) * (1.35 + 0.35 * storm) + f32(i) * 2.13 + stray.x * 1.15;
-		let crest = exp(sin(along) - 1.0) * high * (1.0 + 0.35 * stray.y);
-		out += vec3f(way * (crest * cos(along) * often), crest);
-		all += high;
-		often *= 1.63;
-		high *= 0.64;
+		let way = vec2f(cos(angle), sin(angle));
+		let along = dot(q, way) * freq + time * sqrt(freq) * speed + f32(i) * 1.97;
+		let crest = exp(sin(along) - 1.0);
+		let deriv = crest * cos(along);
+		// Wave-dragging: each swell gently shifts the smaller ripples riding on top of it.
+		q -= way * (deriv * weight * 0.36);
+		slope += way * (deriv * freq * weight);
+		height += crest * weight;
+		total += weight;
+		angle += 2.3999632;
+		freq *= 1.38;
+		weight *= 0.68;
 	}
-	return vec3f(out.xy, out.z / all);
+	let steep = 0.062 * (1.0 + 0.25 * storm);
+	return vec3f(slope * (steep / total) * 2.6, height / total);
 }
 
 // How near the edge of its water a voxel is: x within a hand, y over a wider reach, both 0 to 1. Whatever stands in it counts.
