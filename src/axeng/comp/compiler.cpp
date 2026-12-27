@@ -51,6 +51,37 @@ static ax::Error setup_directory(std::string_view inDir, std::string_view outDir
 	return ax::Error::Success;
 }
 
+// Copies the folders that project.json lists under resource_folders, which the compiler's script leaves a list of.
+static ax::Error copy_resource_folders(const std::filesystem::path& in, const std::filesystem::path& out)
+{
+	const auto listPath{ out / ".resource_folders" };
+	std::ifstream list{ listPath };
+	if (!list) return ax::Error::Success;
+	std::string line{};
+	auto ret{ ax::Error::Success };
+	while (ret == ax::Error::Success && std::getline(list, line))
+	{
+		const auto folder{ std::filesystem::path{ line }.lexically_normal() };
+		std::error_code err;
+		if (folder.empty() || folder.is_absolute() || *folder.begin() == ".." || !std::filesystem::is_directory(in / folder, err))
+		{
+			spdlog::error("Resource folder '{}' is not a folder of the project.", line);
+			ret = ax::Error::InvalidResource;
+			break;
+		}
+		std::filesystem::copy(in / folder, out / folder, std::filesystem::copy_options::recursive | std::filesystem::copy_options::overwrite_existing, err);
+		if (err)
+		{
+			spdlog::error("Failed to copy resource folder '{}': {}", line, err.message());
+			ret = ax::Error::IO;
+		}
+	}
+	list.close();
+	std::error_code err;
+	std::filesystem::remove(listPath, err);
+	return ret;
+}
+
 ax::Error ax::comp::clean(std::string_view outDir)
 {
 	LogTimer tmr{ "clean output dir" };
@@ -166,6 +197,7 @@ ax::Error ax::comp::compile(std::string_view inDir, std::string_view outDir, boo
 	if (sourceScripts)
 		args.emplace_back("--source");
 	AX_RETURN_ERROR_IF_FAIL(ret, ax::run_from_directory({ lua::Permission::IO | lua::Permission::OS }, args, "AxCompiler"));
+	AX_RETURN_ERROR_IF_FAIL(ret, copy_resource_folders(inDir, outDir));
 
 	if (zipItUp)
 		ret = zip(outDir);
