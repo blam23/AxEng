@@ -152,26 +152,29 @@ fn wander(q: vec2f) -> vec2f
 fn waves(p: vec3f) -> vec3f
 {
 	let time = frame.finish.z;
+	let storm = clamp(frame.weather.w, 0.0, 1.0);
 	var q = (floor(p.xz) + 0.5 - frame.tiltDepth.yz * time) / frame.sunColour.w;
-	// Bent a little, so that no crest is a straight line.
-	q += wander(q * 1.1) * 0.6 + wander(q.yx * 0.43 + 9.0) * 0.8;
+	// Gentle non-orthogonal domain warp so crests curve organically without forming a diamond grid.
+	q += wander(turned * q * 0.85) * 0.45 + wander(turned * (turned * q) * 0.37 + 9.0) * 0.65;
+	// Tight spread on the dominant swells (prevents crossing diamond interference), fanning out only on small ripples.
+	const spreads = array<f32, 5>(0.0, 0.14, -0.19, 0.31, -0.36);
 	var out = vec3f(0.0);
-	var often = 1.5;
-	var high = 0.075;
+	var often = 1.45;
+	var high = 0.075 * (1.0 + 0.25 * storm);
 	var all = 0.0;
 	for (var i = 0u; i < 5u; i++)
 	{
-		// Never far from the same way: two that cross widely make a chequer.
-		let turn = 0.9 + (fract(f32(i) * 0.618 + 0.2) - 0.5) * 1.15;
+		let turn = 0.9 + spreads[i];
 		let way = vec2f(cos(turn), sin(turn));
-		let stray = wander(q * (0.7 + 0.45 * f32(i)) + f32(i) * 5.3);
-		let along = dot(q, way) * often + time * sqrt(often) * 1.35 + f32(i) * 1.7 + stray.x * 1.5;
-		// No crest goes on for ever.
-		let crest = exp(sin(along) - 1.0) * high * (1.0 + 0.4 * stray.y);
+		let across = vec2f(-way.y, way.x);
+		// Break crests along their length using rotated coordinates rather than opposing wave trains.
+		let stray = wander(vec2f(dot(q, way) * 0.45, dot(q, across) * (0.75 + 0.35 * f32(i))) + f32(i) * 7.1);
+		let along = dot(q, way) * often + time * sqrt(often) * (1.35 + 0.35 * storm) + f32(i) * 2.13 + stray.x * 1.15;
+		let crest = exp(sin(along) - 1.0) * high * (1.0 + 0.35 * stray.y);
 		out += vec3f(way * (crest * cos(along) * often), crest);
 		all += high;
-		often *= 1.72;
-		high *= 0.67;
+		often *= 1.63;
+		high *= 0.64;
 	}
 	return vec3f(out.xy, out.z / all);
 }
@@ -211,11 +214,13 @@ fn mirrored_sky(p: vec3f, d: vec3f) -> vec3f
 {
 	var out = sky(d);
 	let time = frame.finish.z;
+	let storm = clamp(frame.weather.w, 0.0, 1.0);
 	let at = p.xz / frame.sunColour.w + d.xz / max(d.y, 0.25) * 9.0;
 	var cover = 0.0;
-	if (frame.skyTop.w > 0.0)
+	if (frame.skyTop.w > 0.0 || storm > 0.0)
 	{
-		var q = turned * (at * 0.23 + wander(at * 0.55) * 0.3) + vec2f(time * 0.035, time * 0.02);
+		let speed = 1.0 + storm * 2.4;
+		var q = turned * (at * (0.23 + 0.05 * storm) + wander(at * 0.55) * (0.3 + 0.15 * storm)) + vec2f(time * 0.035 * speed, time * 0.02 * speed);
 		var part = 0.52;
 		for (var i = 0; i < 4; i++)
 		{
@@ -223,11 +228,13 @@ fn mirrored_sky(p: vec3f, d: vec3f) -> vec3f
 			q = turned * q * 2.07 + 11.0;
 			part *= 0.5;
 		}
-		let edge = 0.66 - frame.skyTop.w * 0.42;
-		let thick = smoothstep(edge + 0.2, edge + 0.55, cover);
+		let edge = 0.66 - max(frame.skyTop.w, storm) * 0.42 - storm * 0.16;
+		let thick = smoothstep(edge + 0.16, edge + 0.52, cover);
 		cover = smoothstep(edge, edge + 0.42, cover);
-		// Bright where they are thin, and in their own shade in the middle.
-		out = mix(out, (frame.skyHorizon.rgb * 1.3 + frame.sunColour.rgb * 0.13) * (1.0 - 0.35 * thick), cover);
+		// Bright where they are thin in fair weather; heavy slate-dark underbellies during a storm.
+		let fair = (frame.skyHorizon.rgb * 1.3 + frame.sunColour.rgb * 0.13) * (1.0 - 0.35 * thick);
+		let dark = mix(frame.skyHorizon.rgb * 0.72, frame.skyTop.rgb * 0.22, thick);
+		out = mix(out, mix(fair, dark, storm), cover);
 	}
 	if (frame.skyHorizon.w > 0.0)
 	{
@@ -314,7 +321,11 @@ fn mirrored(p: vec3f, n: vec3f, r: vec3f, up: vec3f, shift: f32) -> vec3f
 	let h = trace_volume(p + n * 0.02, r, 480.0, false);
 	let part = mirrored_part(p, r, h.t, shift);
 	if (part.a > 0.0) { return part.rgb; }
-	if (!h.hit) { return mirrored_sky(p, up) + frame.sunColour.rgb * (pow(max(dot(r, frame.sun.xyz), 0.0), 90.0) * 6.0); }
+	if (!h.hit)
+	{
+		let overcast = max(smoothstep(0.7, 1.0, frame.skyTop.w), clamp(frame.weather.w, 0.0, 1.0));
+		return mirrored_sky(p, up) + frame.sunColour.rgb * (pow(max(dot(r, frame.sun.xyz), 0.0), 90.0) * 6.0 * (1.0 - overcast * 0.92));
+	}
 	let key = volume_key(h.voxel, h.face);
 	let slot = known_face(key);
 	if (slot != noFace) { return faces[slot].shade.rgb; }
@@ -405,7 +416,7 @@ fn compose(@builtin(global_invocation_id) id: vec3u)
 							// The sun is seldom where a steep view would find it, so a voxel here and there on the side towards it shines.
 							let bright = clamp(dot(light, vec3f(0.33)) / max(dot(frame.sunColour.rgb, vec3f(0.33)), 0.05), 0.0, 1.0);
 							let glitter = lattice(q + floor(time * 4.0 + lattice(q) * 4.0) * 31.0);
-							spark = frame.sunColour.rgb * (smoothstep(0.1, 0.26, dot(wave.xy, normalize(frame.sun.xz + vec2f(1e-4)))) * step(0.9, glitter) * bright * material.more.x);
+							spark = frame.sunColour.rgb * (smoothstep(0.1, 0.26, dot(wave.xy, normalize(frame.sun.xz + vec2f(1e-4)))) * step(0.9, glitter) * bright * material.more.x * (1.0 - clamp(frame.weather.w, 0.0, 1.0) * 0.85));
 							// Crests stand in the light and troughs do not.
 							colour *= 1.0 + clamp(dot(wave.xy, normalize(frame.sun.xz + vec2f(0.4, 0.3))) * 2.9, -0.45, 1.0) * material.more.x;
 						}
