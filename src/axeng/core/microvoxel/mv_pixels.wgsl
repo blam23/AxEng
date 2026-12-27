@@ -239,11 +239,15 @@ fn mirrored_sky(p: vec3f, d: vec3f) -> vec3f
 	}
 	if (frame.skyHorizon.w > 0.0)
 	{
-		let q = at * 3.1;
-		let one = lattice(floor(q));
-		let off = fract(q) - 0.5;
-		let glow = max(1.0 - dot(off, off) * 9.0, 0.0) * step(0.93, one) * (0.6 + 0.4 * sin(time * 2.0 + one * 900.0));
-		out += (frame.skyHorizon.rgb * 3.0 + 0.25) * (glow * frame.skyHorizon.w * (1.0 - cover));
+		let q = at * 7.5;
+		let cell = floor(q);
+		let one = lattice(cell);
+		let jitter = vec2f(lattice(cell + 13.7), lattice(cell + 47.3)) - 0.5;
+		let off = fract(q) - 0.5 - jitter * 0.65;
+		let point = pow(max(1.0 - dot(off, off) * 48.0, 0.0), 3.0);
+		let twinkle = 0.55 + 0.45 * sin(time * (1.8 + fract(one * 7.3) * 2.4) + one * 900.0);
+		let glow = point * step(0.945, one) * (0.45 + 0.55 * fract(one * 19.7)) * twinkle;
+		out += (frame.skyHorizon.rgb * 2.6 + 0.35) * (glow * frame.skyHorizon.w * (1.0 - cover) * (1.0 - storm));
 	}
 	return out;
 }
