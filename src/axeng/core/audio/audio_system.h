@@ -183,6 +183,9 @@ namespace ax::audio
 		// Supplies previously rendered variants (from sound_variants with the same render key). Fails unless there is
 		// one buffer per variant.
 		bool set_sound_variants(const std::string& name, std::vector<std::vector<float>> variants);
+		// Supplies interleaved stereo variants (left, right) at sfx_sample_rate, preserving their stereo field when
+		// played centred. Fails unless there is one even-length buffer per variant.
+		bool set_sound_variants_stereo(const std::string& name, std::vector<std::vector<float>> variants);
 		// Min/max sample of variant 0 in `buckets` equal slices, for waveform previews. Empty if unknown.
 		std::vector<std::pair<float, float>> sound_waveform(const std::string& name, std::uint32_t buckets);
 

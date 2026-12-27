@@ -1554,3 +1554,25 @@ TEST(AudioSystem, ApplicationsAddBusesByName)
 		.bus = static_cast<ax::audio::Bus>(ax::audio::max_buses - 1) }));
 	EXPECT_EQ(audio.sound_info("stray")->bus, ax::audio::Bus::Sfx);
 }
+
+TEST(AudioSystem, StereoVariantsPreserveStereoSeparation)
+{
+	auto audio{ make_offline_audio() };
+	constexpr std::size_t frames{ sfx_sample_rate / 10 };
+	std::vector<float> stereo(frames * 2, 0.0f);
+	for (std::size_t i{}; i < frames; ++i)
+		stereo[i * 2] = 0.5f; // Left channel only.
+
+	ASSERT_TRUE(audio.define_sound("wide", { .variants = 1, .volume = 1.0f }));
+	EXPECT_FALSE(audio.set_sound_variants_stereo("wide", { { 0.1f } })); // Odd length rejected.
+	ASSERT_TRUE(audio.set_sound_variants_stereo("wide", { stereo }));
+
+	const auto info{ audio.sound_info("wide") };
+	ASSERT_TRUE(info);
+	EXPECT_NEAR(info->length, 0.1f, 0.005f);
+
+	ASSERT_NE(audio.play("wide", { .pan = 0.0f }), 0u);
+	const auto mixed{ mix_for(audio, 0.12f) };
+	EXPECT_GT(channel_energy(mixed, 0), 1.0f);
+	EXPECT_NEAR(channel_energy(mixed, 1), 0.0f, 1e-6f);
+}
