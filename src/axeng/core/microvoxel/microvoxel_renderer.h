@@ -140,6 +140,18 @@ namespace ax::microvoxel
 		// voxels; the first that is empty ends them.
 		struct Opening { glm::vec3 low{}, high{}; };
 		std::array<Opening, 4> openings{};
+		// Per-cell height cutaway mask: voxels in [origin, origin + size * cell) with y >= height are left out of primary
+		// rays while still casting shadows. Width and depth up to 32 cells; 0 disables the mask.
+		struct HeightMask
+		{
+			static constexpr int max_side{ 32 };
+			glm::ivec2 origin{};
+			int cell{ 24 };
+			glm::ivec2 size{};
+			std::array<std::uint16_t, max_side * max_side> heights{};
+			HeightMask() { heights.fill(0xffffu); }
+		};
+		HeightMask heightMask{};
 		float fogDensity{ 0.02f };	// a metre
 		float fogFalloff{ 1.2f };	// metres
 		float fogBase{};	// voxels

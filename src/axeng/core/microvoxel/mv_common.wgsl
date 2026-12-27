@@ -32,6 +32,9 @@ struct Frame
 	openings: array<vec4f, 8>,	// two each: the low and high corners of a box left out of the picture; w of the low: 0 for no more
 	tilt: vec4f,	// tilt-shift: the most blur, the middle of what is sharp, how much is, and how far the rest takes to soften; of the picture's height
 	tiltDepth: vec4f,	// x: how much that goes by where a thing stands; yz: which way water drifts; w: how much its foam shines
+	maskOrigin: vec4f,	// xy: origin in voxels (x, z); z: cell size; w: 1 when active
+	maskSize: vec4u,	// xy: cells along x and z (up to 32)
+	maskHeights: array<vec4u, 128>,	// two packed u16 cut heights per u32 (0xffff = uncut)
 };
 
 struct Material
@@ -98,6 +101,17 @@ fn cut_away(voxel: vec3i) -> bool
 		let low = frame.openings[i * 2u];
 		if (low.w <= 0.0) { break; }
 		if (all(p >= low.xyz) && all(p < frame.openings[i * 2u + 1u].xyz)) { return true; }
+	}
+	if (frame.maskOrigin.w > 0.0)
+	{
+		let cell = vec2i(floor((vec2f(f32(voxel.x), f32(voxel.z)) - frame.maskOrigin.xy) / frame.maskOrigin.z));
+		if (cell.x >= 0 && cell.y >= 0 && cell.x < i32(frame.maskSize.x) && cell.y < i32(frame.maskSize.y))
+		{
+			let idx = u32(cell.y) * frame.maskSize.x + u32(cell.x);
+			let word = frame.maskHeights[idx >> 3u][(idx >> 1u) & 3u];
+			let cutY = (word >> ((idx & 1u) * 16u)) & 0xffffu;
+			if (cutY < 0xffffu && voxel.y >= i32(cutY)) { return true; }
+		}
 	}
 	return false;
 }

@@ -75,8 +75,11 @@ namespace
 		std::array<glm::vec4, 16> shocks;
 		std::array<glm::vec4, 8> openings;
 		glm::vec4 tilt, tiltDepth;
+		glm::vec4 maskOrigin;
+		glm::uvec4 maskSize;
+		std::array<glm::uvec4, 128> maskHeights;
 	};
-	static_assert(sizeof(FrameGpu) == 91 * 16);
+	static_assert(sizeof(FrameGpu) == 221 * 16);
 
 	struct MarkGpu
 	{
@@ -793,6 +796,20 @@ void ax::microvoxel::Renderer::upload_frame(const Target& target)
 		if (glm::any(glm::greaterThanEqual(one.low, one.high))) break;
 		frame.openings[i * 2] = { one.low, 1.0f };
 		frame.openings[i * 2 + 1] = { one.high, 0.0f };
+	}
+	const auto& mask{ settings.heightMask };
+	const int mw{ std::clamp(mask.size.x, 0, Settings::HeightMask::max_side) };
+	const int mh{ std::clamp(mask.size.y, 0, Settings::HeightMask::max_side) };
+	if (mw > 0 && mh > 0 && mask.cell > 0)
+	{
+		frame.maskOrigin = { static_cast<float>(mask.origin.x), static_cast<float>(mask.origin.y), static_cast<float>(mask.cell), 1.0f };
+		frame.maskSize = { static_cast<std::uint32_t>(mw), static_cast<std::uint32_t>(mh), 0u, 0u };
+		for (int z{}; z < mh; ++z) for (int x{}; x < mw; ++x)
+		{
+			const std::uint32_t idx{ static_cast<std::uint32_t>(z * mw + x) };
+			const std::uint32_t h{ mask.heights[static_cast<std::size_t>(z * Settings::HeightMask::max_side + x)] };
+			frame.maskHeights[idx >> 3u][(idx >> 1u) & 3u] |= h << ((idx & 1u) * 16u);
+		}
 	}
 	m_seconds = std::fmod(m_seconds + settings.frameSeconds, 3600.0f);
 	frame.finish = { std::max(settings.exposure, 1e-3f), settings.vignette, m_seconds, m_marks.empty() ? 0.0f : static_cast<float>(m_lightCells.x) };
