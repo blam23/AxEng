@@ -6,7 +6,7 @@ struct Particle
 {
 	position: vec4f,	// w: seconds left
 	velocity: vec4f,	// voxels a second; w: seconds over which it shrinks at the end
-	info: vec4u,	// material, side in 256ths of a voxel, share of gravity (a float's bits)
+	info: vec4u,	// material, side in 256ths of a voxel, share of gravity and drag (floats' bits)
 };
 
 struct Step
@@ -29,6 +29,8 @@ fn move_particles(@builtin(global_invocation_id) id: vec3u)
 	if (p.position.w <= 0.0) { return; }
 	p.position.w -= step.seconds;
 	p.velocity.y -= step.gravity * step.seconds * bitcast<f32>(p.info.z);
+	let kept = exp(-bitcast<f32>(p.info.w) * step.seconds);
+	p.velocity = vec4f(p.velocity.xyz * kept, p.velocity.w);
 	// One axis at a time, so it slides along what it meets.
 	let way = p.velocity.xyz * step.seconds;
 	var at = p.position.xyz;

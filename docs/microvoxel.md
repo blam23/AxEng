@@ -57,7 +57,11 @@ the same frame. The shadow of a moving light trails by a few frames. A cell hold
 list the most important first.
 
 ### Parts
-- `Part::transform` must be a rotation and a translation, without scale.
+- `Part::transform` is a rotation and a translation, with a scale along the model's own axes if wanted: a model may be
+  drawn finer than the world's voxels, or stretched to fit.
+- `Material::gloss` gives a part's voxels highlights, and `Material::metal` makes them mirror in their own colour: the
+  sky, the lights and a lamp over the viewer's shoulder. Both bend the flat faces towards the way the model's surface
+  runs. `Material::pulse` makes any material's glow swell and fade.
 - A part keeps its light under its place in `parts()`. Keep places stable, and change `generation` when one is reused.
 - Set `castsShadow` to false for a part that stands for a light, or it blocks its own.
 - Models are at most 64 voxels a side. `remove_model` frees one's number and space for a later `add_model`; only new
@@ -67,7 +71,7 @@ list the most important first.
 `add_particles` throws loose voxels into the picture: chips, sparks, dust. They fall, bounce off the volume, slide and
 shrink away on the GPU, up to 65,536 at once, and are lit like any other surface. Nothing can ask where they went, so
 they suit only what does not matter to the application. Set `Settings::frameSeconds` to the frame's length. They do not
-cast shadows or meet parts.
+cast shadows or meet parts. `weight` says how much gravity one feels, below 0 rising, and `drag` how soon it is slowed.
 
 ### Marks
 `Renderer::marks()` paints areas on the volume's surfaces: circles, rings, cones and lines, each with an edge, a tint and a

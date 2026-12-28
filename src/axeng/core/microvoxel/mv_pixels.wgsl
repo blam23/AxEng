@@ -341,6 +341,70 @@ fn mirrored(p: vec3f, n: vec3f, r: vec3f, up: vec3f, shift: f32) -> vec3f
 	return s.colour * frame.skyHorizon.rgb + s.emission;
 }
 
+// A part's voxel faces only point six ways, which would light them all alike. What is filled round a voxel says which way
+// its surface really curves.
+fn rounded_normal(part: Part, index: u32, face: vec3f) -> vec3f
+{
+	let size = vec3i(model_size(part.info.x));
+	let i = i32(index);
+	let voxel = vec3i(i % size.x, i / (size.x * size.z), i / size.x % size.z);
+	var sum = vec3f(0.0);
+	for (var z = -1; z <= 1; z++)
+	{
+		for (var y = -1; y <= 1; y++)
+		{
+			for (var x = -1; x <= 1; x++)
+			{
+				let at = voxel + vec3i(x, y, z);
+				if (all(at >= vec3i(0)) && all(at < size) && !model_solid(part.info.x, u32(at.x + size.x * (at.z + size.z * at.y))))
+				{
+					sum += vec3f(f32(x), f32(y), f32(z));
+				}
+				else if (any(at < vec3i(0)) || any(at >= size)) { sum += vec3f(f32(x), f32(y), f32(z)); }
+			}
+		}
+	}
+	let turned = part_vector(part, sum / part_scale2(part));
+	if (dot(turned, turned) < 1e-4) { return face; }
+	return normalize(mix(face, normalize(turned), 0.65));
+}
+
+// Highlights and reflections on the glossy and metal voxels of a part, over the light its face has gathered.
+fn shine(key: vec2u, colour: vec3f, p: vec3f, ray: vec3f) -> vec3f
+{
+	let part = parts[key.x & 0xffffffu];
+	let index = key.y & 0x3ffffu;
+	let material = palette[model_material(part.info.x, index)];
+	let gloss = material.emission.w;
+	let metal = material.finish.x;
+	if (gloss <= 0.02 && metal <= 0.02) { return colour; }
+	let face = normalize(part_vector(part, face_normal(key_face(key))));
+	let n = rounded_normal(part, index, face);
+	let d = normalize(ray);
+	let r = reflect(d, n);
+	let albedo = material.colour.rgb * unpack4x8unorm(part.info.z).rgb;
+	// Roughly the light that falls on it, so that nothing shines in the dark.
+	let lit = min(colour / max(albedo, vec3f(0.08)), vec3f(6.0));
+	let around = brightness(lit);
+	// What is mirrored: the sky above, the ground's dimmer light below, and a soft lamp over the viewer's shoulder so that
+	// there is always something to catch.
+	let key_way = normalize(-frame.forward.xyz + frame.up.xyz * 0.8 - frame.right.xyz * 0.6);
+	let env = mix(frame.skyHorizon.rgb * 0.25, sky(r) + lit * 0.35, smoothstep(-0.3, 0.7, r.y));
+	let sharp = mix(5.0, 40.0, gloss);
+	let catching = pow(max(dot(r, key_way), 0.0), sharp) * around * 1.6 + pow(max(dot(r, frame.sun.xyz), 0.0), sharp * 2.0) * brightness(frame.sunColour.rgb) * 1.5;
+	let tint = mix(vec3f(1.0), albedo / max(max(albedo.r, max(albedo.g, albedo.b)), 0.05), metal);
+	var out = mix(colour, colour * 0.35 + albedo * (env * 0.9 + lit * 0.7), metal * 0.8);
+	out += tint * (catching * max(gloss, metal * 0.55));
+	out += tint * glints(p, r, sharp * 1.5) * (0.12 * max(gloss, metal * 0.5));
+	// Now and then a bright line runs over what is polished.
+	if (gloss > 0.5)
+	{
+		let along = dot(p, vec3f(0.11, 0.16, 0.07)) - frame.finish.z * 1.7;
+		out += tint * (pow(max(sin(along), 0.0), 60.0) * (gloss - 0.5) * around);
+	}
+	return out;
+}
+
 @compute @workgroup_size(8, 8)
 fn compose(@builtin(global_invocation_id) id: vec3u)
 {
@@ -440,6 +504,7 @@ fn compose(@builtin(global_invocation_id) id: vec3u)
 					colour += glints(p, r, 160.0) * gloss * 0.55;
 				}
 			}
+			if ((key.y & keyPart) != 0u) { colour = shine(key, colour, p, ray); }
 		}
 	}
 	if (frame.fog.x > 0.0 && view == 0u)

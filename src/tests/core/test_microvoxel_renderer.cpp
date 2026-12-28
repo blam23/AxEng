@@ -201,6 +201,39 @@ TEST_F(MicrovoxelRendererTest, PartsAreDrawnTurnedAndHiddenByTheVolume)
 	EXPECT_FALSE(red(48.0f, 32.0f));
 }
 
+TEST_F(MicrovoxelRendererTest, APartMayBeScaledAlongItsOwnAxes)
+{
+	PartModel model{ .size = { 8, 2, 2 }, .voxels = std::vector<MaterialId>(32, s_red) };
+	const auto bar{ renderer->add_model(model) };
+	// Twice as long and as wide, then turned a quarter: along z, sixteen long and four across.
+	auto placed{ glm::rotate(glm::translate(glm::mat4{ 1.0f }, { 32.0f, 12.0f, 32.0f }), glm::radians(90.0f), { 0.0f, 1.0f, 0.0f }) };
+	placed = glm::translate(glm::scale(placed, { 2.0f, 1.0f, 2.0f }), { -4.0f, -1.0f, -1.0f });
+	renderer->parts().push_back({ .transform = glm::mat4x3{ placed }, .model = bar });
+	render();
+	const auto red{ [this](float x, float z) { return at(x, z).r > at(x, z).g * 2; } };
+	EXPECT_TRUE(red(32.0f, 38.0f));
+	EXPECT_TRUE(red(32.0f, 26.0f));
+	EXPECT_TRUE(red(33.0f, 32.0f));
+	EXPECT_FALSE(red(36.0f, 32.0f));
+	EXPECT_FALSE(red(32.0f, 42.0f));
+}
+
+TEST_F(MicrovoxelRendererTest, GlossAndMetalMakeAPartShine)
+{
+	constexpr MaterialId s_plate{ 3 };
+	renderer->set_material(s_plate, { .colour = glm::vec3{ 0.2f }, .variation = 0.0f });
+	const PartModel model{ .size = glm::ivec3{ 8 }, .voxels = std::vector<MaterialId>(512, s_plate) };
+	const auto cube{ renderer->add_model(model) };
+	renderer->parts().push_back({ .transform = glm::mat4x3{ glm::translate(glm::mat4{ 1.0f }, { 28.0f, 8.0f, 28.0f }) }, .model = cube });
+	// A lamp right over it, between it and the eye, so that a mirror looking down catches it.
+	renderer->lights().push_back({ .position = { 32.0f, 40.0f, 32.0f }, .reach = 80.0f, .colour = glm::vec3{ 3.0f } });
+	render();
+	const auto dull{ at(32.0f, 32.0f) };
+	renderer->set_material(s_plate, { .colour = glm::vec3{ 0.2f }, .variation = 0.0f, .gloss = 1.0f, .metal = 1.0f });
+	render();
+	EXPECT_GT(at(32.0f, 32.0f).sum(), dull.sum() + 30);
+}
+
 TEST_F(MicrovoxelRendererTest, ARemovedModelsPlaceIsUsedAgain)
 {
 	const auto cube{ [](MaterialId material, int side) { return PartModel{ .size = glm::ivec3{ side }, .voxels = std::vector<MaterialId>(static_cast<std::size_t>(side) * side * side, material) }; } };

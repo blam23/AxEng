@@ -42,11 +42,12 @@ struct Material
 	colour: vec4f,	// w: how much brightness varies from voxel to voxel
 	emission: vec4f,	// w: how much it mirrors
 	more: vec4f,	// x: how much its surface ripples; yzw: its colour where it is shallow
+	finish: vec4f,	// x: how much it mirrors in its own colour; y: how much its glow swells and fades; z: times a second
 };
 
 struct Part
 {
-	row0: vec4f,	// part voxels to world voxels: rotation and translation
+	row0: vec4f,	// part voxels to world voxels: scale, rotation and translation
 	row1: vec4f,
 	row2: vec4f,
 	info: vec4u,	// model, generation | group << 8 | style << 28, tint, flags (1: seen by light) | emission in 16ths << 8
@@ -218,11 +219,24 @@ fn part_vector(part: Part, v: vec3f) -> vec3f
 	return vec3f(dot(part.row0.xyz, v), dot(part.row1.xyz, v), dot(part.row2.xyz, v));
 }
 
-// The rotation's transpose undoes it.
+// The squared scale of each of the model's axes.
+fn part_scale2(part: Part) -> vec3f
+{
+	return max(part.row0.xyz * part.row0.xyz + part.row1.xyz * part.row1.xyz + part.row2.xyz * part.row2.xyz, vec3f(1e-6));
+}
+
+// The rotation's transpose undoes it, and the scale is divided out.
 fn to_part_point(part: Part, p: vec3f) -> vec3f
 {
 	let v = p - vec3f(part.row0.w, part.row1.w, part.row2.w);
-	return part.row0.xyz * v.x + part.row1.xyz * v.y + part.row2.xyz * v.z;
+	return (part.row0.xyz * v.x + part.row1.xyz * v.y + part.row2.xyz * v.z) / part_scale2(part);
+}
+
+// How much a glow swells and fades just now; `phase` sets one voxel's turn against another's.
+fn pulsing(material: Material, phase: f32) -> f32
+{
+	if (material.finish.y <= 0.0) { return 1.0; }
+	return 1.0 + material.finish.y * sin(frame.finish.z * material.finish.z * 6.2831853 + phase);
 }
 
 fn hash_u32(v: u32) -> u32
@@ -283,11 +297,11 @@ fn surface_of(key: vec2u) -> Surface
 		let part = parts[key.x & 0xffffffu];
 		let material = palette[model_material(part.info.x, key.y & 0x3ffffu)];
 		s.point = part_point(part, local + n * 0.52);
-		s.normal = part_vector(part, n);
-		s.tangent = part_vector(part, u);
-		s.bitangent = part_vector(part, v);
+		s.normal = normalize(part_vector(part, n));
+		s.tangent = normalize(part_vector(part, u));
+		s.bitangent = normalize(part_vector(part, v));
 		s.colour = material.colour.rgb * unpack4x8unorm(part.info.z).rgb * voxel_tint(key.y & 0x3ffffu, material.colour.w);
-		s.emission = material.emission.rgb * unpack4x8unorm(part.info.z).rgb * (f32(part.info.w >> 8u) / 16.0);
+		s.emission = material.emission.rgb * unpack4x8unorm(part.info.z).rgb * (f32(part.info.w >> 8u) / 16.0 * pulsing(material, local.y * -0.35));
 	}
 	else
 	{
@@ -299,7 +313,7 @@ fn surface_of(key: vec2u) -> Surface
 		s.tangent = u;
 		s.bitangent = v;
 		s.colour = material.colour.rgb * voxel_tint(key.x ^ ((key.y & 0x3ffffu) * 2654435761u), material.colour.w);
-		s.emission = material.emission.rgb;
+		s.emission = material.emission.rgb * pulsing(material, f32((voxel.x + voxel.z) & 63) * 0.3);
 	}
 	return s;
 }

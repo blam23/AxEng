@@ -430,9 +430,10 @@ bool ax::microvoxel::Renderer::init(const wgpu::Device& device, const wgpu::Queu
 
 void ax::microvoxel::Renderer::set_material(MaterialId id, const Material& material)
 {
-	m_palette[id * 3u] = glm::vec4{ material.colour, material.variation };
-	m_palette[id * 3u + 1u] = glm::vec4{ material.emission, material.gloss };
-	m_palette[id * 3u + 2u] = glm::vec4{ material.ripple, material.shallows == glm::vec3{} ? material.colour : material.shallows };
+	m_palette[id * 4u] = glm::vec4{ material.colour, material.variation };
+	m_palette[id * 4u + 1u] = glm::vec4{ material.emission, material.gloss };
+	m_palette[id * 4u + 2u] = glm::vec4{ material.ripple, material.shallows == glm::vec3{} ? material.colour : material.shallows };
+	m_palette[id * 4u + 3u] = glm::vec4{ material.metal, material.pulse, material.pulseSpeed, 0.0f };
 	m_paletteStale = true;
 }
 
@@ -650,7 +651,7 @@ void ax::microvoxel::Renderer::upload_particles()
 			flush();
 			m_nextParticle = 0;
 		}
-		added.push_back({ { one.position, one.life }, { one.velocity, std::min(one.life * 0.5f, 0.6f) }, { one.material, static_cast<std::uint32_t>(std::clamp(one.side, 0.0f, 16.0f) * 256.0f), std::bit_cast<std::uint32_t>(one.weight), 0u } });
+		added.push_back({ { one.position, one.life }, { one.velocity, std::min(one.life * 0.5f, 0.6f) }, { one.material, static_cast<std::uint32_t>(std::clamp(one.side, 0.0f, 16.0f) * 256.0f), std::bit_cast<std::uint32_t>(one.weight), std::bit_cast<std::uint32_t>(std::max(one.drag, 0.0f)) } });
 		++m_nextParticle;
 		m_particleCount = std::max(m_particleCount, m_nextParticle);
 		m_particlesLeft = std::max(m_particlesLeft, one.life);

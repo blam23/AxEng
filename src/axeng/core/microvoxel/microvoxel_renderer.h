@@ -25,6 +25,9 @@ namespace ax::microvoxel
 		float ripple{};	// how much the top of it moves like water, 0 to 1: waves, foam at its edges, and what it mirrors
 		// What something that ripples looks like where it is shallow, near its edge. Black for the same as `colour`.
 		glm::vec3 shallows{};
+		float metal{};	// 0 to 1: a part's voxels mirror in their own colour. Parts only, as `gloss` also gives them highlights.
+		float pulse{};	// 0 to 1: how much `emission` swells and fades
+		float pulseSpeed{ 1.0f };	// times a second
 	};
 
 	// A small rigid model: up to 64 voxels a side, x fastest, then z, then y.
@@ -34,8 +37,8 @@ namespace ax::microvoxel
 		std::vector<MaterialId> voxels{};
 	};
 
-	// A model placed in the world. `transform` takes the model's voxels to the volume's; its linear part must be a pure
-	// rotation. A part keeps its light from frame to frame under its place in the list, so keep places stable, and change
+	// A model placed in the world. `transform` takes the model's voxels to the volume's; its linear part must be a rotation,
+	// with a scale along the model's own axes before it if wanted. A part keeps its light from frame to frame under its place in the list, so keep places stable, and change
 	// `generation` when one is given to something else.
 	struct Part
 	{
@@ -88,6 +91,7 @@ namespace ax::microvoxel
 		float side{ 1.0f };	// voxels
 		MaterialId material{ 1 };
 		float weight{ 1.0f };	// how much of the gravity it feels: 0 drifts, below 0 rises
+		float drag{};	// how soon the air takes its speed, a second
 	};
 
 	struct PointLight
@@ -283,7 +287,7 @@ namespace ax::microvoxel
 		std::vector<float> m_cellLight{};	// what each cell of lights has been giving lately
 		std::vector<std::uint32_t> m_markCellData{};
 		float m_seconds{};
-		std::array<glm::vec4, 768> m_palette{};
+		std::array<glm::vec4, 1024> m_palette{};
 		bool m_paletteStale{ true }, m_modelsStale{ true }, m_groupsStale{ true };
 		std::vector<std::uint32_t> m_modelHeaders{}, m_modelData{};
 		struct ModelRange
