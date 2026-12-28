@@ -83,14 +83,23 @@ glm::vec4 ax::microvoxel::InterfaceVoxels::add_model(glm::ivec3 size, std::span<
 {
 	const bool fits{ glm::all(glm::greaterThan(size, glm::ivec3{ 0 })) && glm::all(glm::lessThanEqual(size, glm::ivec3{ 64 })) };
 	const auto count{ fits ? static_cast<std::size_t>(size.x) * static_cast<std::size_t>(size.y) * static_cast<std::size_t>(size.z) : std::size_t{} };
-	if (!fits || voxels.size() != count || m_modelEnd + count > model_words)
+	// The first gap it fits, or the end.
+	const auto gap{ std::ranges::find_if(m_gaps, [count](const Gap& one) { return one.words >= count; }) };
+	if (!fits || voxels.size() != count || (gap == m_gaps.end() && m_modelEnd + count > model_words))
 	{
 		spdlog::error("An interface model of {}x{}x{} could not be added", size.x, size.y, size.z);
 		return {};
 	}
-	const auto place{ m_modelEnd };
+	auto place{ m_modelEnd };
+	if (gap != m_gaps.end())
+	{
+		place = gap->offset;
+		gap->offset += count;
+		gap->words -= count;
+		if (gap->words == 0) m_gaps.erase(gap);
+	}
+	else m_modelEnd += count;
 	m_queue.WriteBuffer(m_wordBuffer, place * 4, voxels.data(), voxels.size_bytes());
-	m_modelEnd += count;
 	return { static_cast<float>(place), glm::vec3{ size } };
 }
 
@@ -103,7 +112,43 @@ glm::vec4 ax::microvoxel::InterfaceVoxels::set_field(std::uint32_t slot, glm::iv
 	return { static_cast<float>(place), glm::vec2{ size }, 0.0f };
 }
 
-void ax::microvoxel::InterfaceVoxels::clear_models() { m_modelEnd = 0; }
+void ax::microvoxel::InterfaceVoxels::remove_model(glm::vec4 model)
+{
+	const Gap freed{ static_cast<std::size_t>(model.x), static_cast<std::size_t>(model.y) * static_cast<std::size_t>(model.z) * static_cast<std::size_t>(model.w) };
+	if (freed.words == 0 || freed.offset + freed.words > m_modelEnd) return;
+	auto at{ std::ranges::lower_bound(m_gaps, freed.offset, {}, &Gap::offset) };
+	// Already given back, wholly or in part.
+	if ((at != m_gaps.end() && at->offset < freed.offset + freed.words) || (at != m_gaps.begin() && (at - 1)->offset + (at - 1)->words > freed.offset)) return;
+	at = m_gaps.insert(at, freed);
+	if (const auto next{ at + 1 }; next != m_gaps.end() && at->offset + at->words == next->offset)
+	{
+		at->words += next->words;
+		m_gaps.erase(next);
+	}
+	if (at != m_gaps.begin() && (at - 1)->offset + (at - 1)->words == at->offset)
+	{
+		(at - 1)->words += at->words;
+		at = m_gaps.erase(at) - 1;
+	}
+	if (at->offset + at->words == m_modelEnd)
+	{
+		m_modelEnd = at->offset;
+		m_gaps.erase(at);
+	}
+}
+
+void ax::microvoxel::InterfaceVoxels::clear_models()
+{
+	m_modelEnd = 0;
+	m_gaps.clear();
+}
+
+std::size_t ax::microvoxel::InterfaceVoxels::free_words() const noexcept
+{
+	auto out{ model_words - m_modelEnd };
+	for (const auto& gap : m_gaps) out += gap.words;
+	return out;
+}
 
 void ax::microvoxel::InterfaceVoxels::begin(const Look& look)
 {

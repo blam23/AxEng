@@ -67,12 +67,16 @@ namespace ax::microvoxel
 
 		// Voxels x fastest, then y upwards, then z towards the viewer: red, green, blue, and what it is; 0 for none. 255 is plain
 		// and takes the piece's tint, 254 is plain and keeps its own colour; 1 to 126 shines by so much and takes the tint, 127 to
-		// 253 shines by so much more than 127 and does not. At most 64 a side. Models stay until cleared. Returns the piece's `a`;
-		// w is 0 if there is no room.
+		// 253 shines by so much more than 127 and does not. At most 64 a side. Models stay until removed or cleared. Returns the
+		// piece's `a`; w is 0 if there is no room.
 		glm::vec4 add_model(glm::ivec3 size, std::span<const std::uint32_t> voxels);
 		// A map that changes: `slot` 0 to 3. Red, green, blue, then four bits of height and one that makes it shine; 0 for none.
 		glm::vec4 set_field(std::uint32_t slot, glm::ivec2 size, std::span<const std::uint32_t> cells);
+		// Gives back the room of one model, by what `add_model` returned. A piece already added this frame that shows it would
+		// show whatever takes its place, so remove only what is not being drawn.
+		void remove_model(glm::vec4 model);
 		void clear_models();
+		std::size_t free_words() const noexcept;
 
 		// Starts a frame's pieces afresh.
 		void begin(const Look&);
@@ -107,6 +111,8 @@ namespace ax::microvoxel
 		Look m_look{};
 		bool m_uploaded{};
 		std::size_t m_modelEnd{};
+		struct Gap { std::size_t offset{}, words{}; };
+		std::vector<Gap> m_gaps{};	// below m_modelEnd, in order, none touching another
 		gpu::TrackedBuffer m_viewBuffer, m_pieceBuffer, m_wordBuffer;
 		wgpu::BindGroupLayout m_layout{};
 		wgpu::BindGroup m_group{};

@@ -3,6 +3,7 @@
 #include "axeng/core/windows_include.h"
 
 #include "axeng/core/microvoxel/interface_voxels.h"
+#include "tests/main/log_capture.h"
 
 #include <array>
 #include <cstdlib>
@@ -263,6 +264,25 @@ TEST_F(InterfaceVoxelsTest, ModelsTurnAndShineAndEmptyVoxelsAreEmpty)
 	voxels->add(piece);
 	render();
 	EXPECT_GT(at(40, 40).b, at(40, 40).r * 2);
+}
+
+TEST_F(InterfaceVoxelsTest, ARemovedModelsRoomIsUsedAgain)
+{
+	const std::vector<std::uint32_t> cells(64 * 64 * 64, 0xfe0000ffu);
+	const auto all{ voxels->free_words() };
+	std::vector<glm::vec4> added{};
+	for (auto model{ voxels->add_model({ 64, 64, 64 }, cells) }; model.w > 0.0f; model = voxels->add_model({ 64, 64, 64 }, cells)) added.push_back(model);
+	ASSERT_GT(added.size(), 3u);
+	// Full, as the last refusal said, until something is given back.
+	testlog::LogCapture::instance().expect_total_error_count(1);
+	voxels->remove_model(added[1]);
+	voxels->remove_model(added[1]);
+	const std::span<const std::uint32_t> half{ cells.data(), 64 * 64 * 32 };
+	EXPECT_EQ(voxels->add_model({ 64, 64, 32 }, half).x, added[1].x);
+	EXPECT_EQ(voxels->add_model({ 64, 64, 32 }, half).x, added[1].x + 64.0f * 64.0f * 32.0f);
+	// Neighbours join, and what is at the end goes back to it.
+	for (const auto& model : added) voxels->remove_model(model);
+	EXPECT_EQ(voxels->free_words(), all);
 }
 
 TEST_F(InterfaceVoxelsTest, SomeOfAModelTakesTheTintAndSomeKeepsItsColour)
