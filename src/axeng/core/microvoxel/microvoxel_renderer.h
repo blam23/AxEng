@@ -28,6 +28,7 @@ namespace ax::microvoxel
 		float metal{};	// 0 to 1: a part's voxels mirror in their own colour. Parts only, as `gloss` also gives them highlights.
 		float pulse{};	// 0 to 1: how much `emission` swells and fades
 		float pulseSpeed{ 1.0f };	// times a second
+		float flow{};	// 0 to 1: slow viscous crust drifting over an emissive surface
 	};
 
 	// A small rigid model: up to 64 voxels a side, x fastest, then z, then y.
@@ -112,6 +113,14 @@ namespace ax::microvoxel
 		float strength{ 1.0f };	// 0 to 1, for the caller to fade
 	};
 
+	// A ring ripple on glossy or water surfaces (no screen warp). See Renderer::wakes.
+	struct Wake
+	{
+		glm::vec2 centre{};	// x, z in voxels
+		float radius{};	// voxels, for the caller to grow
+		float strength{ 1.0f };	// 0 to 1, for the caller to fade
+	};
+
 	struct View
 	{
 		glm::vec3 position{};	// voxels
@@ -176,6 +185,9 @@ namespace ax::microvoxel
 		std::uint32_t fogSteps{ 6 };	// along each ray, up to 6; 0 for no fog
 		float exposure{ 1.0f }, bloom{ 0.06f }, contrast{ 1.05f }, saturation{ 1.05f };
 		float vignette{};	// darkens the corners, 0 to 1
+		glm::vec3 shadowTint{ 1.0f };	// split-tone multiplier for darker areas
+		glm::vec3 highlightTint{ 1.0f };	// split-tone multiplier for brighter areas
+		float heatHaze{};	// 0 to 1: rising air shimmer above hot emissive surfaces
 		// Sharp along a band across the picture and softer above and below it, so that everything looks small. All of these are
 		// shares of the picture's height. No blur, no cost.
 		struct TiltShift
@@ -231,6 +243,8 @@ namespace ax::microvoxel
 		std::vector<Mark>& marks() noexcept { return m_marks; }
 		// Fill again every frame. Past max_shocks the first are left out.
 		std::vector<Shock>& shocks() noexcept { return m_shocks; }
+		// Fill again every frame. Past max_wakes the first are left out.
+		std::vector<Wake>& wakes() noexcept { return m_wakes; }
 		View& view() noexcept { return m_view; }
 		Settings& settings() noexcept { return m_settings; }
 
@@ -252,6 +266,7 @@ namespace ax::microvoxel
 		static constexpr std::uint32_t max_lights{ 1024 };
 		static constexpr std::uint32_t max_marks{ 512 };
 		static constexpr std::uint32_t max_shocks{ 8 };
+		static constexpr std::uint32_t max_wakes{ 16 };
 		static constexpr std::uint32_t max_models{ 4096 };
 		static constexpr std::uint32_t max_particles{ 65536 };
 
@@ -284,6 +299,7 @@ namespace ax::microvoxel
 		std::vector<PointLight> m_lights{};
 		std::vector<Mark> m_marks{};
 		std::vector<Shock> m_shocks{};
+		std::vector<Wake> m_wakes{};
 		std::vector<float> m_cellLight{};	// what each cell of lights has been giving lately
 		std::vector<std::uint32_t> m_markCellData{};
 		float m_seconds{};

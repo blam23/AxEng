@@ -423,6 +423,32 @@ fn filter_near(@builtin(global_invocation_id) id: vec3u)
 	faces[slot].smoothShadows = vec4f(shares / count, 0.0);
 }
 
+// Local crevice occlusion for a world voxel face: checks the 8 neighbours in the air plane just in front of it.
+fn face_ao(key: vec2u) -> f32
+{
+	if ((key.y & keyPart) != 0u || ((key.y >> 10u) & 255u) != 0u) { return 1.0; }
+	let voxel = key_voxel(key);
+	if (palette[volume_material(voxel)].more.x > 0.0) { return 1.0; }
+	let face = key_face(key);
+	let axis = face >> 1u;
+	let step = select(-1, 1, (face & 1u) != 0u);
+	var air = voxel;
+	if (axis == 0u) { air.x += step; }
+	else if (axis == 1u) { air.y += step; }
+	else { air.z += step; }
+	var occ = 0.0;
+	for (var i = 0u; i < 8u; i++)
+	{
+		let off = around(i);
+		var probe = air;
+		if (axis == 0u) { probe += vec3i(0, off.x, off.y); }
+		else if (axis == 1u) { probe += vec3i(off.x, 0, off.y); }
+		else { probe += vec3i(off.x, off.y, 0); }
+		if (volume_solid(probe)) { occ += select(1.0, 0.5, i >= 4u); }
+	}
+	return 1.0 - clamp(occ * 0.13, 0.0, 0.48);
+}
+
 @compute @workgroup_size(64)
 fn filter_far(@builtin(global_invocation_id) id: vec3u)
 {
@@ -448,7 +474,8 @@ fn filter_far(@builtin(global_invocation_id) id: vec3u)
 		share += faces[other].smoothShadows.rgb * w * 0.5;
 		shareWeight += w * 0.5;
 	}
-	let sunlight = frame.sunColour.rgb * (max(0.0, dot(s.normal, frame.sun.xyz)) * faces[slot].smoothBounced.w);
+	let ao = face_ao(key);
+	let sunlight = frame.sunColour.rgb * (max(0.0, dot(s.normal, frame.sun.xyz)) * faces[slot].smoothBounced.w * cloud_sun(s.point));
 	let direct = faces[slot].direct.rgb * share / shareWeight;
-	faces[slot].shade = vec4f(s.colour * (sunlight + bounced / weight * frame.weather.y + direct) + s.emission, 1.0);
+	faces[slot].shade = vec4f(s.colour * ((sunlight + direct) * mix(1.0, ao, 0.4) + bounced / weight * frame.weather.y * ao) + s.emission, 1.0);
 }

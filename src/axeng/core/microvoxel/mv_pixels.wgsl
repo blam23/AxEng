@@ -83,7 +83,7 @@ fn scatter(@builtin(global_invocation_id) id: vec3u)
 		let passed = exp(-density * stretch / perMetre);
 		var here = frame.skyHorizon.rgb * 0.5;
 		let h = trace_volume(p, frame.sun.xyz, 1e5, false);
-		if (!h.hit) { here += frame.sunColour.rgb * 0.35; }
+		if (!h.hit) { here += frame.sunColour.rgb * (0.35 * cloud_sun(p)); }
 		let cell = light_cell(p);
 		let count = lights_in(cell);
 		for (var l = 0u; l < count; l++)
@@ -127,27 +127,6 @@ fn outline(id: vec2u, group: u32, distance: f32) -> vec4f
 		}
 	}
 	return found;
-}
-
-fn lattice(p: vec2f) -> f32 { return unit(hash_u32((u32(i32(p.x)) * 73856093u) ^ (u32(i32(p.y)) * 19349663u))); }
-
-fn noise(p: vec2f) -> f32
-{
-	let i = floor(p);
-	let f = fract(p);
-	let u = f * f * (3.0 - 2.0 * f);
-	return mix(mix(lattice(i), lattice(i + vec2f(1.0, 0.0)), u.x), mix(lattice(i + vec2f(0.0, 1.0)), lattice(i + 1.0), u.x), u.y);
-}
-
-// Each layer of noise is turned against the one before, or their squares line up and show.
-const turned = mat2x2f(0.8, 0.6, -0.6, 0.8);
-
-// A smooth wandering, each way from -1 to 1. Noise would do it in squares, which show in anything it bends.
-fn wander(q: vec2f) -> vec2f
-{
-	let a = dot(q, vec2f(0.53, 0.31));
-	let b = dot(q, vec2f(-0.29, 0.61));
-	return vec2f(sin(a + 1.3 * sin(b * 0.71 + 1.0)), sin(b + 1.3 * sin(a * 0.83 + 4.0)));
 }
 
 // Multi-directional wave-dragged swells: golden-angle steps and frequency separation prevent crossing diamond grids.
@@ -223,18 +202,9 @@ fn mirrored_sky(p: vec3f, d: vec3f) -> vec3f
 	var cover = 0.0;
 	if (frame.skyTop.w > 0.0 || storm > 0.0)
 	{
-		let speed = 1.0 + storm * 2.4;
-		var q = turned * (at * (0.23 + 0.05 * storm) + wander(at * 0.55) * (0.3 + 0.15 * storm)) + vec2f(time * 0.035 * speed, time * 0.02 * speed);
-		var part = 0.52;
-		for (var i = 0; i < 4; i++)
-		{
-			cover += noise(q) * part;
-			q = turned * q * 2.07 + 11.0;
-			part *= 0.5;
-		}
-		let edge = 0.66 - max(frame.skyTop.w, storm) * 0.42 - storm * 0.16;
-		let thick = smoothstep(edge + 0.16, edge + 0.52, cover);
-		cover = smoothstep(edge, edge + 0.42, cover);
+		let cc = cloud_cover(at, time, frame.skyTop.w, storm);
+		cover = cc.x;
+		let thick = cc.y;
 		// Bright where they are thin in fair weather; heavy slate-dark underbellies during a storm.
 		let fair = (frame.skyHorizon.rgb * 1.3 + frame.sunColour.rgb * 0.13) * (1.0 - 0.35 * thick);
 		let dark = mix(frame.skyHorizon.rgb * 0.72, frame.skyTop.rgb * 0.22, thick);
@@ -278,6 +248,17 @@ fn ripples(p: vec3f) -> vec2f
 		let far = max(length(away), 0.5);
 		let band = (far - frame.shocks[i * 2u].w) / frame.shocks[i * 2u + 1u].x;
 		slope += away / far * exp(-band * band * 4.0) * frame.shocks[i * 2u + 1u].y * 0.5;
+	}
+	for (var i = 0u; i < u32(frame.background.w); i++)
+	{
+		let w = frame.wakes[i];
+		let away = q - w.xy;
+		let far = max(length(away), 0.5);
+		let band = (far - w.z) / 3.5;
+		if (abs(band) < 2.2)
+		{
+			slope += away / far * sin(band * 2.4) * exp(-band * band * 1.4) * w.w * 0.45;
+		}
 	}
 	return slope;
 }
@@ -449,6 +430,21 @@ fn compose(@builtin(global_invocation_id) id: vec3u)
 				let material = palette[volume_material(key_voxel(key))];
 				var gloss = material.emission.w;
 				let level = key_face(key) == 3u;
+				if (material.finish.w > 0.0)
+				{
+					// Viscous cooling crust drifting apart to reveal incandescent veins underneath.
+					let time = frame.finish.z;
+					let q = p.xz / frame.sunColour.w;
+					let drift = wander(q * 0.6 + vec2f(time * 0.06, -time * 0.04)) * 0.65;
+					let plate = noise(q * 1.1 + drift + vec2f(time * 0.045, time * 0.03)) * 0.62
+						+ noise(turned * q * 2.35 - drift * 0.45 - vec2f(time * 0.07, -time * 0.035)) * 0.38;
+					let crust = smoothstep(0.42, 0.72, plate);
+					let vein = 1.0 - smoothstep(0.18, 0.46, plate);
+					let pulse = 0.88 + 0.12 * sin(time * 2.2 + plate * 9.0);
+					let hot = material.emission.rgb * (0.45 + 1.35 * vein) * pulse + vec3f(1.0, 0.72, 0.3) * (vein * vein * 1.8);
+					let cooled = material.colour.rgb * 0.22 + material.emission.rgb * 0.08;
+					colour = mix(colour, mix(hot, cooled, crust), material.finish.w);
+				}
 				if (level && material.more.x <= 0.0 && frame.weather.x > 0.0)
 				{
 					// Rain darkens the ground, and stands in its hollows.
@@ -521,6 +517,9 @@ fn compose(@builtin(global_invocation_id) id: vec3u)
 	{
 		let aside = (vec2f(id.xy) + 0.5) / vec2f(frame.size.xy) * 2.0 - 1.0;
 		colour *= 1.0 - frame.finish.y * smoothstep(0.35, 1.9, dot(aside, aside));
+		// Split-tone grading before marks and outlines so indicator colours stay exact.
+		let luma = brightness(colour) * frame.finish.x;
+		colour *= mix(frame.shadowTint.rgb, frame.highlightTint.rgb, smoothstep(0.05, 0.85, luma));
 		// Over everything that light does, so they read the same in the dark and under a hundred flashes.
 		if (key.y != 0u && (key.y & keyPart) == 0u) { colour = paint_marks(colour, p, select(0.5, 1.0, key_face(key) == 3u)); }
 		let line = outline(id.xy, group, distance);

@@ -27,6 +27,34 @@ fn mark_noise(p: vec2f) -> f32
 	return mix(mix(a, b, s.x), mix(c, d, s.x), s.y);
 }
 
+fn mark_inside(mark: Mark, p: vec3f) -> vec2f
+{
+	if (abs(p.y - mark.centre.y) > 60.0) { return vec2f(-1.0, 0.0); }
+	let away = p.xz - mark.centre.xz;
+	let far = length(away);
+	let radius = mark.centre.w;
+	let along = dot(away, mark.way.xy);
+	let side = abs(away.x * mark.way.y - away.y * mark.way.x);
+	var inside = radius - far;	// how deep in it is
+	var progress = far / radius;	// where the fill has to have got to
+	switch (mark.look.x)
+	{
+		case 1u:
+		{
+			inside = min(inside, far - mark.way.z);
+			progress = (far - mark.way.z) / max(radius - mark.way.z, 1.0);
+		}
+		case 2u: { inside = min(inside, (mark.way.z * 0.5 - atan2(side, along)) * far); }
+		case 3u:
+		{
+			inside = min(min(along, radius - along), mark.way.z * 0.5 - side);
+			progress = along / radius;
+		}
+		default: {}
+	}
+	return vec2f(inside, progress);
+}
+
 // `through` is how much of the surface is a floor: walls take marks faintly.
 fn paint_marks(under: vec3f, p: vec3f, through: f32) -> vec3f
 {
@@ -38,33 +66,16 @@ fn paint_marks(under: vec3f, p: vec3f, through: f32) -> vec3f
 	let count = min(markCells[first], markCellWords - 1u);
 	let seconds = frame.finish.z;
 	var glowing = 0.0;	// how much glow is here already
+	var tinted = 0.0;	// how much solid mark fill has already been painted here
 	for (var i = 0u; i < count; i++)
 	{
 		let mark = marks[markCells[first + 1u + i]];
-		if (abs(p.y - mark.centre.y) > 60.0) { continue; }
-		let away = p.xz - mark.centre.xz;
-		let far = length(away);
-		let radius = mark.centre.w;
-		let along = dot(away, mark.way.xy);
-		let side = abs(away.x * mark.way.y - away.y * mark.way.x);
-		var inside = radius - far;	// how deep in it is
-		var progress = far / radius;	// where the fill has to have got to
-		switch (mark.look.x)
-		{
-			case 1u:
-			{
-				inside = min(inside, far - mark.way.z);
-				progress = (far - mark.way.z) / max(radius - mark.way.z, 1.0);
-			}
-			case 2u: { inside = min(inside, (mark.way.z * 0.5 - atan2(side, along)) * far); }
-			case 3u:
-			{
-				inside = min(min(along, radius - along), mark.way.z * 0.5 - side);
-				progress = along / radius;
-			}
-			default: {}
-		}
+		let hit = mark_inside(mark, p);
+		let inside = hit.x;
+		let progress = hit.y;
 		if (inside <= 0.0) { continue; }
+		let away = p.xz - mark.centre.xz;
+		let radius = mark.centre.w;
 		let ink = mark.colour.rgb / frame.finish.x;
 		let strength = mark.colour.w * through;
 		if (mark.look.y == 2u)
@@ -78,7 +89,7 @@ fn paint_marks(under: vec3f, p: vec3f, through: f32) -> vec3f
 			glowing += glow;
 			continue;
 		}
-		let edge = 1.0 - smoothstep(1.6, 2.4, inside);
+		var edge = 1.0 - smoothstep(1.6, 2.4, inside);
 		var cover = 0.0;
 		if (mark.look.y == 3u)
 		{
@@ -89,18 +100,36 @@ fn paint_marks(under: vec3f, p: vec3f, through: f32) -> vec3f
 		else if (mark.look.y == 4u) { cover = edge * 0.95; }
 		else
 		{
+			// Suppress interior crossing borders where same-colour solid marks overlap, leaving a clean union silhouette.
+			var maxOther = 0.0;
+			for (var j = 0u; j < count; j++)
+			{
+				if (j == i) { continue; }
+				let other = marks[markCells[first + 1u + j]];
+				if (other.look.y > 1u || other.colour.w < mark.colour.w * 0.5) { continue; }
+				let diff = other.colour.rgb - mark.colour.rgb;
+				if (dot(diff, diff) > 0.002) { continue; }
+				maxOther = max(maxOther, mark_inside(other, p).x);
+			}
+			let overlap = smoothstep(0.0, 2.2, maxOther);
+			edge *= 1.0 - overlap;
 			let filled = mark.way.w - progress;
 			let front = 1.0 - smoothstep(0.0, 1.6, abs(filled) * radius);
-			cover = select(0.2, 0.46, filled > 0.0);
+			let baseCover = select(0.2, 0.46, filled > 0.0);
+			cover = baseCover / (1.0 + tinted * 1.6);
 			if (mark.look.y == 1u)
 			{
 				let stripe = fract((p.x + p.z) / 13.0);
 				cover += 0.2 * smoothstep(0.0, 0.08, stripe) * (1.0 - smoothstep(0.4, 0.48, stripe));
 			}
-			cover = max(max(cover, front * 0.85), edge * 0.95);
+			cover = max(max(cover, front * mix(0.85, 0.55, overlap)), edge * 0.95);
 			// Ground too bright to show a colour over is brought down first, all of it from half strength up.
-			let brightest = max(max(colour.r, colour.g), colour.b) * frame.finish.x;
-			colour = mix(colour, colour / max(brightest / 0.2, 1.0), clamp(strength * 2.0, 0.0, 1.0));
+			if (tinted < 0.01)
+			{
+				let brightest = max(max(colour.r, colour.g), colour.b) * frame.finish.x;
+				colour = mix(colour, colour / max(brightest / 0.2, 1.0), clamp(strength * 2.0, 0.0, 1.0));
+			}
+			tinted += baseCover * strength;
 		}
 		colour = mix(colour, ink, clamp(cover * strength, 0.0, 1.0));
 	}

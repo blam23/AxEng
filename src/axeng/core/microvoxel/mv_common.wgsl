@@ -14,7 +14,7 @@ struct Frame
 	sunColour: vec4f,	// light on a surface facing it, over pi; w: voxels a metre
 	skyTop: vec4f,	// w: clouds
 	skyHorizon: vec4f,	// w: stars
-	background: vec4f,
+	background: vec4f,	// w: active wake count
 	cut: vec4f,	// what stands between this point and the camera is left out of the picture; w: radius (0 off)
 	fog: vec4f,	// density a metre, height it falls off over (metres), base height (voxels), scatter of lights
 	volume: vec4u,	// size in voxels; w: where macro cells start in `grid`
@@ -35,6 +35,9 @@ struct Frame
 	maskOrigin: vec4f,	// xy: origin in voxels (x, z); z: cell size; w: 1 when active
 	maskSize: vec4u,	// xy: cells along x and z (up to 32); z: frames from one lighting of a face to the next; w: steps through the fog
 	maskHeights: array<vec4u, 128>,	// two packed u16 cut heights per u32 (0xffff = uncut)
+	wakes: array<vec4f, 16>,	// xy: centre xz (voxels), z: radius, w: strength
+	shadowTint: vec4f,	// rgb: split-tone tint for shadows; w: heat haze strength
+	highlightTint: vec4f,	// rgb: split-tone tint for highlights
 };
 
 struct Material
@@ -42,7 +45,7 @@ struct Material
 	colour: vec4f,	// w: how much brightness varies from voxel to voxel
 	emission: vec4f,	// w: how much it mirrors
 	more: vec4f,	// x: how much its surface ripples; yzw: its colour where it is shallow
-	finish: vec4f,	// x: how much it mirrors in its own colour; y: how much its glow swells and fades; z: times a second
+	finish: vec4f,	// x: how much it mirrors in its own colour; y: how much its glow swells and fades; z: times a second; w: viscous crust flow
 };
 
 struct Part
@@ -179,6 +182,19 @@ fn trace_volume(o: vec3f, direction: vec3f, tMax: f32, cutting: bool) -> Hit
 	return out;
 }
 
+fn volume_solid(voxel: vec3i) -> bool
+{
+	if (any(voxel < vec3i(0)) || any(voxel >= vec3i(frame.volume.xyz))) { return false; }
+	let bricks = vec3i(frame.volume.xyz) / 8;
+	let b = voxel >> vec3u(3u);
+	let brick = grid[u32(b.x + bricks.x * (b.z + bricks.z * b.y))];
+	if (brick == 0u) { return false; }
+	if ((brick & uniformBrick) != 0u) { return true; }
+	let l = vec3u(voxel & vec3i(7));
+	let bit = l.x + 8u * (l.z + 8u * l.y);
+	return (occupancy[(brick - 1u) * 16u + (bit >> 5u)] & (1u << (bit & 31u))) != 0u;
+}
+
 fn volume_material(voxel: vec3i) -> u32
 {
 	if (any(voxel < vec3i(0)) || any(voxel >= vec3i(frame.volume.xyz))) { return 0u; }
@@ -247,6 +263,56 @@ fn hash_u32(v: u32) -> u32
 }
 
 fn unit(v: u32) -> f32 { return f32(v >> 8u) / 16777216.0; }
+
+fn lattice(p: vec2f) -> f32 { return unit(hash_u32((u32(i32(p.x)) * 73856093u) ^ (u32(i32(p.y)) * 19349663u))); }
+
+fn noise(p: vec2f) -> f32
+{
+	let i = floor(p);
+	let f = fract(p);
+	let u = f * f * (3.0 - 2.0 * f);
+	return mix(mix(lattice(i), lattice(i + vec2f(1.0, 0.0)), u.x), mix(lattice(i + vec2f(0.0, 1.0)), lattice(i + 1.0), u.x), u.y);
+}
+
+// Each layer of noise is turned against the one before, or their squares line up and show.
+const turned = mat2x2f(0.8, 0.6, -0.6, 0.8);
+
+// A smooth wandering, each way from -1 to 1. Noise would do it in squares, which show in anything it bends.
+fn wander(q: vec2f) -> vec2f
+{
+	let a = dot(q, vec2f(0.53, 0.31));
+	let b = dot(q, vec2f(-0.29, 0.61));
+	return vec2f(sin(a + 1.3 * sin(b * 0.71 + 1.0)), sin(b + 1.3 * sin(a * 0.83 + 4.0)));
+}
+
+// Cloud cover (x) and thickness (y) at a horizontal point in metres, both 0 to 1.
+fn cloud_cover(at: vec2f, time: f32, clouds: f32, storm: f32) -> vec2f
+{
+	let speed = 1.0 + storm * 2.4;
+	var q = turned * (at * (0.23 + 0.05 * storm) + wander(at * 0.55) * (0.3 + 0.15 * storm)) + vec2f(time * 0.035 * speed, time * 0.02 * speed);
+	var cover = 0.0;
+	var part = 0.52;
+	for (var i = 0; i < 4; i++)
+	{
+		cover += noise(q) * part;
+		q = turned * q * 2.07 + 11.0;
+		part *= 0.5;
+	}
+	let edge = 0.66 - max(clouds, storm) * 0.42 - storm * 0.16;
+	let thick = smoothstep(edge + 0.16, edge + 0.52, cover);
+	return vec2f(smoothstep(edge, edge + 0.42, cover), thick);
+}
+
+// How much of the sun gets past the drifting clouds at a world point in voxels.
+fn cloud_sun(p: vec3f) -> f32
+{
+	let clouds = frame.skyTop.w;
+	let storm = clamp(frame.weather.w, 0.0, 1.0);
+	if (clouds <= 0.0 && storm <= 0.0) { return 1.0; }
+	let at = p.xz / frame.sunColour.w + frame.sun.xz / max(frame.sun.y, 0.25) * 9.0;
+	let cover = cloud_cover(at, frame.finish.z, clouds, storm).x;
+	return 1.0 - cover * clamp(max(clouds, storm), 0.0, 1.0) * 0.42;
+}
 
 fn sky(d: vec3f) -> vec3f
 {
