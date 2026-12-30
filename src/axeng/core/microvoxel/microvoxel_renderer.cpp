@@ -609,6 +609,12 @@ void ax::microvoxel::Renderer::upload_volume()
 	}
 	m_volume->clear_dirty();
 	m_volumeStale = false;
+	// Rays need not look above the highest cell with anything in it.
+	const auto cells{ m_volume->size_in_macros() };
+	const auto layer{ static_cast<std::size_t>(cells.x) * static_cast<std::size_t>(cells.z) };
+	auto top{ static_cast<std::size_t>(cells.y) };
+	while (top > 1 && std::ranges::all_of(macros.subspan((top - 1) * layer, layer), [](std::uint32_t one) { return one == 0; })) --top;
+	m_ceiling = std::min(static_cast<int>(top) * BrickVolume::macro_bricks * 8, m_volume->size().y);
 }
 
 void ax::microvoxel::Renderer::upload_models()
@@ -766,7 +772,7 @@ void ax::microvoxel::Renderer::upload_frame(const Target& target)
 	frame.right = { right, tanX };
 	frame.up = { up, tanY };
 	frame.previousCamera = { m_previousCamera, 0.0f };
-	frame.previousTangents = { m_previousTangents, m_hasHistory ? 1.0f : 0.0f, 0.0f };
+	frame.previousTangents = { m_previousTangents, m_hasHistory ? 1.0f : 0.0f, static_cast<float>(std::clamp(settings.settledInterval, 1u, 4u)) };
 	if (settings.temporalAntiAliasing)
 	{
 		const auto index{ m_frame % 8 + 1 };
@@ -845,7 +851,7 @@ void ax::microvoxel::Renderer::upload_frame(const Target& target)
 			(0.5f - glm::dot(away, up) / (deep * tanY) * 0.5f) * static_cast<float>(m_height) };
 	}
 	frame.shadowTint = { settings.shadowTint, std::clamp(settings.heatHaze, 0.0f, 1.0f) };
-	frame.highlightTint = { settings.highlightTint, 0.0f };
+	frame.highlightTint = { settings.highlightTint, static_cast<float>(m_ceiling) };
 	m_queue.WriteBuffer(m_frameBuffer, 0, &frame, sizeof frame);
 
 	const TonemapGpu tonemap{ .op = 1, .encodeSrgb = is_srgb(target.format) ? 0u : 1u, .exposure = settings.exposure, .white = 4.0f,

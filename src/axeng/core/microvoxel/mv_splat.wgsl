@@ -15,7 +15,15 @@ fn splat(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) l
 	let part = parts[group.x];
 	if ((part.info.w & 1u) == 0u) { return; }
 	let size = model_size(part.info.x);
-	let step = u32(max(1, frame.movers.w / 2));
+	// Most parts there are lie nowhere near the grid.
+	let scale = sqrt(part_scale2(part));
+	let middle = part_point(part, vec3f(size) * 0.5) - vec3f(frame.movers.xyz);
+	let reach = length(vec3f(size) * scale) * 0.5;
+	if (any(middle < vec3f(-reach)) || any(middle > vec3f(moverCells * frame.movers.w) + reach)) { return; }
+	// A model finer than the volume needs no more looks at it than its size is worth.
+	// A great one is thick enough to be looked at more coarsely, as long as no cell is passed over: it is walked by one group alone.
+	let great = max(size.x, max(size.y, size.z)) >= 32u;
+	let step = u32(max(1.0, floor(f32(frame.movers.w) * select(0.5, 0.95, great) / max(scale.x, max(scale.y, scale.z)))));
 	let counts = (size + step - 1u) / step;
 	let total = counts.x * counts.y * counts.z;
 	for (var i = lane; i < total; i += 64u)

@@ -8,7 +8,7 @@ struct Frame
 	right: vec4f,	// w: tangent of half the horizontal field of view
 	up: vec4f,	// w: tangent of half the vertical field of view
 	previousCamera: vec4f,
-	previousTangents: vec4f,	// xy: last frame's; z: 0 when there is no last frame
+	previousTangents: vec4f,	// xy: last frame's; z: 0 when there is no last frame; w: how many times as long a settled face waits to be lit
 	jitter: vec4f,	// xy: this frame's, in clip space
 	sun: vec4f,	// towards the sun; w: tangent of its angular radius
 	sunColour: vec4f,	// light on a surface facing it, over pi; w: voxels a metre
@@ -37,7 +37,7 @@ struct Frame
 	maskHeights: array<vec4u, 128>,	// two packed u16 cut heights per u32 (0xffff = uncut)
 	wakes: array<vec4f, 16>,	// xy: centre xz (voxels), z: radius, w: strength
 	shadowTint: vec4f,	// rgb: split-tone tint for shadows; w: heat haze strength
-	highlightTint: vec4f,	// rgb: split-tone tint for highlights
+	highlightTint: vec4f,	// rgb: split-tone tint for highlights; w: the height nothing in the volume reaches
 };
 
 struct Material
@@ -128,9 +128,10 @@ fn trace_volume(o: vec3f, direction: vec3f, tMax: f32, cutting: bool) -> Hit
 	let d = safe_direction(direction);
 	let inv = 1.0 / d;
 	let positive = select(vec3i(0), vec3i(1), d > vec3f(0.0));
-	let limit = vec3i(frame.volume.xyz);
-	let bricks = limit / 8;
-	let macros = limit / 32;
+	let bricks = vec3i(frame.volume.xyz) / 8;
+	let macros = bricks / 4;
+	// There is nothing to find above the highest thing there is.
+	let limit = vec3i(i32(frame.volume.x), i32(frame.highlightTint.w), i32(frame.volume.z));
 	var out: Hit;
 	out.hit = false;
 	out.t = tMax;

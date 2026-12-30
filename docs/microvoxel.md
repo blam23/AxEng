@@ -100,7 +100,7 @@ proportion to what it gives. Where a cell's lights change quickly, faces remembe
 - `Material::ripple` makes the top of a material water: waves with crests, `shallows` for its colour near whatever stands in it, light
   gathered on the bed there, and foam that laps at its edges and, when it is rough, breaks on the crests. `Settings::current` is the way it
   drifts, and `surfGlow` lets the foam shine by itself. Everything goes by whole voxels, so it moves as the rest of the world is built.
-- `Settings::clouds` and `Settings::stars` are in the sky for whatever mirrors it, and light nothing.
+- `Settings::clouds` and `Settings::stars` are in the sky for whatever mirrors it, and light nothing. Clouds shade the ground and the fog as they drift.
 - `Settings::wetness` darkens level ground and fills its hollows with puddles, with drops falling in them.
 
 ### Tilt-shift
@@ -118,6 +118,8 @@ behind, and needs it to be on. It costs nothing while there are none.
   pixel, and on faces too once they are smaller than one. What is drawn over the scene stays sharp.
 - `Settings::lightInterval` lights and filters each face once in so many frames. These are most of the cost of a frame, and a face just come
   into view does not wait. Light then trails what moves by a few frames more.
+- `Settings::settledInterval` lets faces of the volume wait so many times longer once their light has settled: nothing sudden in the lights near by, and no
+  shadow's edge on them. Whatever is changing is lit as often as ever.
 - `Settings::lightRays` is how many lights each face looks for, and `bounceDistance` how far a bounce goes.
 - `Settings::fogSteps` is how finely fog is followed along each ray. 0 leaves it out.
 

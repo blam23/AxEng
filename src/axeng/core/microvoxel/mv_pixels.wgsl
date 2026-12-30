@@ -50,7 +50,17 @@ fn collect(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_i
 	let before = atomicExchange(&keys[slot].seen, frame.size.z);
 	if (before == frame.size.z) { return; }
 	// Faces take turns to be lit. One that was not in the last picture does not wait for its own.
-	if (before + 1u == frame.size.z && (hash_u32(slot) + frame.size.z) % frame.maskSize.z != 0u) { return; }
+	if (before + 1u == frame.size.z)
+	{
+		var wait = frame.maskSize.z;
+		// Ground whose light has not changed for a while waits longer. Not where a shadow's edge lies, nor where lights come and go.
+		if (frame.previousTangents.w > 1.0 && (key.y & keyPart) == 0u && faces[slot].bounced.w >= 24.0)
+		{
+			let sun = faces[slot].shadows.w;
+			if ((sun < 0.02 || sun > 0.98) && hurry_in(light_cell(vec3f(key_voxel(key)))) == 0.0) { wait *= u32(frame.previousTangents.w); }
+		}
+		if ((hash_u32(slot) + frame.size.z) % wait != 0u) { return; }
+	}
 	let place = atomicAdd(&visible[0], 1u);
 	if (place + 8u < arrayLength(&visible)) { atomicStore(&visible[8u + place], slot); }
 }
@@ -81,6 +91,13 @@ fn scatter(@builtin(global_invocation_id) id: vec3u)
 		let p = frame.camera.xyz + d * (begin + (f32(i) + shift) * stretch);
 		let density = frame.fog.x * exp(-max(p.y - frame.fog.z, 0.0) / (frame.fog.y * perMetre));
 		let passed = exp(-density * stretch / perMetre);
+		// Not worth a ray where there is next to nothing to light.
+		if (through * (1.0 - passed) < 0.004)
+		{
+			light += (frame.skyHorizon.rgb * 0.5 + frame.sunColour.rgb * 0.28) * (through * (1.0 - passed));
+			through *= passed;
+			continue;
+		}
 		var here = frame.skyHorizon.rgb * 0.5;
 		let h = trace_volume(p, frame.sun.xyz, 1e5, false);
 		if (!h.hit) { here += frame.sunColour.rgb * (0.35 * cloud_sun(p)); }

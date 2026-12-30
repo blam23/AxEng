@@ -709,11 +709,16 @@ TEST_F(MicrovoxelRendererTest, WaterIsPalerAtItsEdgesAndMirrorsClouds)
 	settings.clouds = 0.0f;
 	render();
 	const auto plain{ pixels };
-	settings.clouds = settings.stars = 1.0f;
+	const auto count{ [&](auto&& differs) { int out{}; for (std::size_t i{}; i < pixels.size(); i += 4) out += differs(static_cast<int>(pixels[i]), static_cast<int>(plain[i])); return out; } };
+	settings.stars = 1.0f;
 	render();
-	int changed{};
-	for (std::size_t i{}; i < pixels.size(); i += 4) changed += std::abs(pixels[i] - plain[i]) > 6;
-	EXPECT_LT(changed, 60);
+	EXPECT_LT(count([](int now, int before) { return std::abs(now - before) > 6; }), 60) << "stars light nothing";
+	// Clouds stand between it and the sun: they take light away, and never all of it.
+	settings.clouds = 1.0f;
+	render();
+	EXPECT_GT(count([](int now, int before) { return now < before - 6; }), 60) << "their shadows are seen";
+	EXPECT_LT(count([](int now, int before) { return now > before + 6; }), 60) << "nothing is brighter for them";
+	EXPECT_LT(count([](int now, int before) { return before > 20 && now < before / 3; }), 60) << "nor is it dark";
 }
 
 TEST_F(MicrovoxelRendererTest, SeveralPlacesCanBeCutOpen)

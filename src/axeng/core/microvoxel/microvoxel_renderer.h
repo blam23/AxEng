@@ -182,6 +182,9 @@ namespace ax::microvoxel
 		float renderScale{ 1.0f };
 		// Each face is lit and filtered once in this many frames (1 to 4). One that has just come into view is lit at once.
 		std::uint32_t lightInterval{ 1 };
+		// How many times as long a face of the volume waits whose light has settled: nothing sudden in the lights near it, no shadow's
+		// edge on it, and enough gathered already. 1 for no longer than any other.
+		std::uint32_t settledInterval{ 1 };
 		std::uint32_t fogSteps{ 6 };	// along each ray, up to 6; 0 for no fog
 		float exposure{ 1.0f }, bloom{ 0.06f }, contrast{ 1.05f }, saturation{ 1.05f };
 		float vignette{};	// darkens the corners, 0 to 1
@@ -295,6 +298,7 @@ namespace ax::microvoxel
 		BrickVolume* m_volume{};
 		bool m_volumeStale{};
 		std::uint32_t m_brickCapacity{};
+		int m_ceiling{};	// in voxels: nothing in the volume is higher
 		std::vector<Part> m_parts{};
 		std::vector<PointLight> m_lights{};
 		std::vector<Mark> m_marks{};
