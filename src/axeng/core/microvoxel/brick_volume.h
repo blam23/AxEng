@@ -4,6 +4,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <span>
 #include <vector>
 
@@ -59,6 +60,10 @@ namespace ax::microvoxel
 		void read_brick(int index, std::span<MaterialId, brick_voxels> out) const noexcept;
 		// Replaces a brick; nothing happens when it is the same already.
 		void write_brick(int index, std::span<const MaterialId, brick_voxels> materials);
+		// Many at once, each index only once: the same as one after another, but most of the work is handed to `run(count, body)`, which calls
+		// body(begin, end) over all of [0, count) in pieces, on as many threads as it likes.
+		using Work = std::function<void(std::size_t, const std::function<void(std::size_t, std::size_t)>&)>;
+		void write_bricks(std::span<const int> indices, std::span<const std::array<MaterialId, brick_voxels>> materials, const Work& run);
 		// A brick's place in bricks, from its grid index.
 		glm::ivec3 brick_at(int index) const noexcept { return { index % m_bricks.x, index / m_bricks.x / m_bricks.z, index / m_bricks.x % m_bricks.z }; }
 		// A hash of one brick's place and content, 0 when it is empty.

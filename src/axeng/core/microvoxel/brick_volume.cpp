@@ -1,6 +1,7 @@
 #include "brick_volume.h"
 
 #include <algorithm>
+#include <cstring>
 
 ax::microvoxel::BrickVolume::BrickVolume(glm::ivec3 bricks)
 	: m_bricks{ (glm::max(bricks, glm::ivec3{ 1 }) + macro_bricks - 1) / macro_bricks * macro_bricks }
@@ -238,6 +239,27 @@ void ax::microvoxel::BrickVolume::read_brick(int index, std::span<MaterialId, br
 	else std::ranges::copy(m_pool[entry - 1].materials, out.begin());
 }
 
+namespace
+{
+	void fill_brick(ax::microvoxel::BrickVolume::Brick& brick, std::span<const ax::microvoxel::MaterialId, ax::microvoxel::BrickVolume::brick_voxels> materials)
+	{
+		std::ranges::copy(materials, brick.materials.begin());
+		// Eight voxels at a time: the top bit of each byte that is not 0, and then those bits side by side.
+		for (std::size_t word{}; word < brick.occupancy.size(); ++word)
+		{
+			std::uint32_t bits{};
+			for (std::size_t part{}; part < 4; ++part)
+			{
+				std::uint64_t row{};
+				for (std::size_t byte{}; byte < 8; ++byte) row |= static_cast<std::uint64_t>(materials[word * 32 + part * 8 + byte]) << (byte * 8);
+				const auto solid{ (((row & 0x7F7F7F7F7F7F7F7Full) + 0x7F7F7F7F7F7F7F7Full) | row) >> 7 & 0x0101010101010101ull };
+				bits |= static_cast<std::uint32_t>(solid * 0x0102040810204080ull >> 56) << (part * 8);
+			}
+			brick.occupancy[word] = bits;
+		}
+	}
+}
+
 void ax::microvoxel::BrickVolume::write_brick(int index, std::span<const MaterialId, brick_voxels> materials)
 {
 	const auto entry{ m_grid[index] };
@@ -250,20 +272,39 @@ void ax::microvoxel::BrickVolume::write_brick(int index, std::span<const Materia
 	const bool held{ entry != 0 && !(entry & uniform_flag) };
 	if (held && std::ranges::equal(m_pool[entry - 1].materials, materials)) return;
 	auto& brick{ held ? writable(index) : stored(index) };
-	std::ranges::copy(materials, brick.materials.begin());
-	// Eight voxels at a time: the top bit of each byte that is not 0, and then those bits side by side.
-	for (std::size_t word{}; word < brick.occupancy.size(); ++word)
+	fill_brick(brick, materials);
+}
+
+void ax::microvoxel::BrickVolume::write_bricks(std::span<const int> indices, std::span<const std::array<MaterialId, brick_voxels>> materials, const Work& run)
+{
+	// What each becomes: left as it is, all of one material, or a slot of its own.
+	constexpr std::uint32_t same{ 0xffffffffu }, mixed{ 0xfffffffeu };
+	std::vector<std::uint32_t> become(indices.size());
+	run(indices.size(), [&](std::size_t begin, std::size_t end)
 	{
-		std::uint32_t bits{};
-		for (std::size_t part{}; part < 4; ++part)
+		for (auto i{ begin }; i < end; ++i)
 		{
-			std::uint64_t row{};
-			for (std::size_t byte{}; byte < 8; ++byte) row |= static_cast<std::uint64_t>(materials[word * 32 + part * 8 + byte]) << (byte * 8);
-			const auto solid{ (((row & 0x7F7F7F7F7F7F7F7Full) + 0x7F7F7F7F7F7F7F7Full) | row) >> 7 & 0x0101010101010101ull };
-			bits |= static_cast<std::uint32_t>(solid * 0x0102040810204080ull >> 56) << (part * 8);
+			const auto& now{ materials[i] };
+			const auto entry{ m_grid[static_cast<std::size_t>(indices[i])] };
+			const std::uint32_t first{ now[0] };
+			if (std::memcmp(now.data(), now.data() + 1, brick_voxels - 1) == 0) become[i] = first;
+			else become[i] = entry != 0 && !(entry & uniform_flag) && std::memcmp(m_pool[entry - 1].materials.data(), now.data(), brick_voxels) == 0 ? same : mixed;
 		}
-		brick.occupancy[word] = bits;
+	});
+	// The bookkeeping is one thread's, in order.
+	for (std::size_t i{}; i < indices.size(); ++i)
+	{
+		if (become[i] == same) continue;
+		const auto index{ indices[i] };
+		const auto entry{ m_grid[static_cast<std::size_t>(index)] };
+		if (become[i] != mixed) { set_entry(index, become[i] == 0 ? 0u : uniform_flag | become[i]); become[i] = same; continue; }
+		auto& brick{ entry != 0 && !(entry & uniform_flag) ? writable(index) : stored(index) };
+		become[i] = static_cast<std::uint32_t>(&brick - m_pool.data());
 	}
+	run(indices.size(), [&](std::size_t begin, std::size_t end)
+	{
+		for (auto i{ begin }; i < end; ++i) if (become[i] != same) fill_brick(m_pool[become[i]], materials[i]);
+	});
 }
 
 std::uint64_t ax::microvoxel::BrickVolume::brick_hash(int index) const noexcept

@@ -2,6 +2,7 @@
 
 #include "axeng/core/microvoxel/brick_volume.h"
 
+#include <algorithm>
 #include <bit>
 #include <map>
 #include <random>
@@ -227,6 +228,35 @@ TEST(BrickVolume, WholeBricksReadBackAsWritten)
 	volume.write_brick(index, written);
 	EXPECT_EQ(volume.brick_hash(index), 0u);
 	expect_consistent(volume);
+}
+
+TEST(BrickVolume, ManyBricksAtOnceAreAsOneAfterAnother)
+{
+	std::mt19937 random{ 11 };
+	BrickVolume one{ { 8, 8, 8 } }, many{ { 8, 8, 8 } };
+	for (int turn{}; turn < 6; ++turn)
+	{
+		std::vector<int> indices{};
+		std::vector<std::array<MaterialId, BrickVolume::brick_voxels>> materials{};
+		for (int i{}; i < 512; ++i)
+		{
+			if (random() % 3 == 0) continue;
+			// Some empty, some of one material, some mixed, and some as they were.
+			auto& brick{ materials.emplace_back() };
+			indices.push_back(i);
+			const auto kind{ random() % 4 };
+			if (kind == 3) one.read_brick(i, brick);
+			else for (auto& voxel : brick) voxel = static_cast<MaterialId>(kind == 0 ? 0 : kind == 1 ? 7 : random() % 4);
+		}
+		one.clear_dirty();
+		many.clear_dirty();
+		for (std::size_t i{}; i < indices.size(); ++i) one.write_brick(indices[i], materials[i]);
+		many.write_bricks(indices, materials, [](std::size_t count, const auto& body) { for (std::size_t from{}; from < count; from += 50) body(from, std::min(from + 50, count)); });
+		EXPECT_EQ(one.content_hash(), many.content_hash());
+		EXPECT_EQ(one.live_bricks(), many.live_bricks());
+		EXPECT_TRUE(std::ranges::equal(one.dirty(), many.dirty())) << "in the same order";
+		expect_consistent(many);
+	}
 }
 
 TEST(BrickVolume, WrittenBricksKnowWhereTheyAreSolid)
