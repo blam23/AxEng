@@ -13,10 +13,18 @@ struct Face
 {
 	bounced: vec4f,	// light arriving from the sky and other surfaces; w: frames gathered
 	shadows: vec4f,	// share of the lights' light that arrives, by colour; w: share of the sun's
-	direct: vec2u,	// this frame's light from lights, unshadowed (packed f16)
-	smoothBounced: vec2u,	// after the first filter; w: sun (packed f16)
-	smoothShadows: vec2u,	// packed f16
+};
+
+struct Smooth
+{
+	bounced: vec2u,	// after the first filter; w: sun (packed f16)
+	shadows: vec2u,	// packed f16
+};
+
+struct Shade
+{
 	shade: vec2u,	// what the face looks like (packed f16)
+	direct: vec2u,	// this frame's light from lights, unshadowed (packed f16)
 };
 
 fn pack_half4(v: vec4f) -> vec2u
@@ -49,6 +57,8 @@ struct Light
 // A hash of each slot's key, 0 when never used: on their own, so a search reads as little as it can.
 @group(1) @binding(8) var<storage, read_write> checks: array<atomic<u32>>;
 @group(1) @binding(9) var<storage, read> knownChecks: array<u32>;
+@group(1) @binding(10) var<storage, read_write> smoothFaces: array<Smooth>;
+@group(1) @binding(11) var<storage, read_write> shades: array<Shade>;
 
 const moverCells = vec3i(320, 64, 320);
 const moverMacros = vec3i(40, 8, 40);
@@ -117,7 +127,7 @@ fn claim_face(key: vec2u) -> u32
 			keys[best].b = key.y;
 			faces[best].bounced = vec4f(0.0);
 			faces[best].shadows = vec4f(1.0);
-			faces[best].shade = vec2u(0u);
+			shades[best].shade = vec2u(0u);
 			return best;
 		}
 		if (swapped.old_value == check) { return best; }
@@ -329,7 +339,7 @@ fn light_faces(@builtin(global_invocation_id) id: vec3u)
 				var cachedBounce = false;
 				if (known != noFace && frame.size.z - knownKeys[known].x < 120u)
 				{
-					let sh = unpack_half4(faces[known].shade);
+					let sh = unpack_half4(shades[known].shade);
 					if (sh.w > 0.0) { light = sh.rgb; cachedBounce = true; }
 				}
 				if (!cachedBounce)
@@ -380,7 +390,7 @@ fn light_faces(@builtin(global_invocation_id) id: vec3u)
 	}
 	faces[slot].bounced = vec4f(mix(bounced.rgb, light, 1.0 / min(frames, history)), min(frames, 1000.0));
 	faces[slot].shadows = vec4f(share, sunNow);
-	faces[slot].direct = pack_half4(vec4f(direct, 0.0));
+	shades[slot].direct = pack_half4(vec4f(direct, 0.0));
 }
 
 // The key of the face `offset` voxels along in the same plane, or 0 where there can be none.
@@ -440,8 +450,8 @@ fn filter_near(@builtin(global_invocation_id) id: vec3u)
 		// The sun's edges stay crisp.
 		if (i < 4u) { sun += shadows.w * 0.3; sunCount += 0.3; }
 	}
-	faces[slot].smoothBounced = pack_half4(vec4f(bounced / max(weight, 1e-3), sun / sunCount));
-	faces[slot].smoothShadows = pack_half4(vec4f(shares / count, 0.0));
+	smoothFaces[slot].bounced = pack_half4(vec4f(bounced / max(weight, 1e-3), sun / sunCount));
+	smoothFaces[slot].shadows = pack_half4(vec4f(shares / count, 0.0));
 }
 
 // Local crevice occlusion for a world voxel face: checks the 8 neighbours in the air plane just in front of it.
@@ -478,9 +488,9 @@ fn filter_far(@builtin(global_invocation_id) id: vec3u)
 	let key = knownKeys[slot].zw;
 	let s = surface_of(key);
 	let spread = mix(1.0, 0.3, clamp(faces[slot].bounced.w / frame.limits.x, 0.0, 1.0));
-	let ownSmoothBounced = unpack_half4(faces[slot].smoothBounced);
+	let ownSmoothBounced = unpack_half4(smoothFaces[slot].bounced);
 	var bounced = ownSmoothBounced.rgb * 1.5;
-	var share = unpack_half4(faces[slot].smoothShadows).rgb * 1.5;
+	var share = unpack_half4(smoothFaces[slot].shadows).rgb * 1.5;
 	var weight = 1.5;
 	var shareWeight = 1.5;
 	for (var i = 0u; i < 8u; i++)
@@ -491,13 +501,13 @@ fn filter_far(@builtin(global_invocation_id) id: vec3u)
 		if (other == noFace) { continue; }
 		if (frame.size.z != knownKeys[other].x) { continue; }
 		let w = select(1.0, 0.6, i >= 4u);
-		bounced += unpack_half4(faces[other].smoothBounced).rgb * w * spread;
+		bounced += unpack_half4(smoothFaces[other].bounced).rgb * w * spread;
 		weight += w * spread;
-		share += unpack_half4(faces[other].smoothShadows).rgb * w * 0.5;
+		share += unpack_half4(smoothFaces[other].shadows).rgb * w * 0.5;
 		shareWeight += w * 0.5;
 	}
 	let ao = face_ao(key);
 	let sunlight = frame.sunColour.rgb * (max(0.0, dot(s.normal, frame.sun.xyz)) * ownSmoothBounced.w * cloud_sun(s.point));
-	let direct = unpack_half4(faces[slot].direct).rgb * share / shareWeight;
-	faces[slot].shade = pack_half4(vec4f(s.colour * ((sunlight + direct) * mix(1.0, ao, 0.4) + bounced / weight * frame.weather.y * ao) + s.emission, 1.0));
+	let direct = unpack_half4(shades[slot].direct).rgb * share / shareWeight;
+	shades[slot].shade = pack_half4(vec4f(s.colour * ((sunlight + direct) * mix(1.0, ao, 0.4) + bounced / weight * frame.weather.y * ao) + s.emission, 1.0));
 }

@@ -284,7 +284,9 @@ bool ax::microvoxel::Renderer::init(const wgpu::Device& device, const wgpu::Queu
 	m_markBuffer = create_buffer(device, "Microvoxel marks", max_marks * sizeof(MarkGpu), Storage);
 	m_checkBuffer = create_buffer(device, "Microvoxel face checks", m_faceCapacity * 4ull, Storage);
 	m_keyBuffer = create_buffer(device, "Microvoxel face keys", m_faceCapacity * 16ull, Storage);
-	m_faceBuffer = create_buffer(device, "Microvoxel faces", m_faceCapacity * 64ull, Storage);
+	m_faceBuffer = create_buffer(device, "Microvoxel faces", m_faceCapacity * 32ull, Storage);
+	m_smoothBuffer = create_buffer(device, "Microvoxel smooth faces", m_faceCapacity * 16ull, Storage);
+	m_shadeBuffer = create_buffer(device, "Microvoxel face shades", m_faceCapacity * 16ull, Storage);
 	m_visibleBuffer = create_buffer(device, "Microvoxel visible faces", (m_faceCapacity + 8ull) * 4, Storage | CopySrc);
 	m_indirectBuffer = create_buffer(device, "Microvoxel dispatch", 16, Indirect);
 	m_particleBuffer = create_buffer(device, "Microvoxel particles", max_particles * sizeof(ParticleGpu), Storage);
@@ -312,10 +314,12 @@ bool ax::microvoxel::Renderer::init(const wgpu::Device& device, const wgpu::Queu
 	m_particleDrawGroup = create_group(device, m_particleDrawLayout, "Microvoxel particles", { bind(2, m_particleBuffer) });
 	m_faceLayout = create_layout(device, "Microvoxel faces", { buffer_entry(0, ReadOnlyStorage), buffer_entry(1, ReadOnlyStorage),
 		buffer_entry(2, ReadOnlyStorage), buffer_entry(3, wgpu::BufferBindingType::Storage), buffer_entry(4, wgpu::BufferBindingType::Storage),
-		buffer_entry(5, wgpu::BufferBindingType::Storage), buffer_entry(8, wgpu::BufferBindingType::Storage) });
+		buffer_entry(5, wgpu::BufferBindingType::Storage), buffer_entry(8, wgpu::BufferBindingType::Storage),
+		buffer_entry(11, wgpu::BufferBindingType::Storage) });
 	m_knownLayout = create_layout(device, "Microvoxel known faces", { buffer_entry(0, ReadOnlyStorage), buffer_entry(1, ReadOnlyStorage),
 		buffer_entry(2, ReadOnlyStorage), buffer_entry(4, wgpu::BufferBindingType::Storage), buffer_entry(6, ReadOnlyStorage),
-		buffer_entry(7, ReadOnlyStorage), buffer_entry(9, ReadOnlyStorage) });
+		buffer_entry(7, ReadOnlyStorage), buffer_entry(9, ReadOnlyStorage), buffer_entry(10, wgpu::BufferBindingType::Storage),
+		buffer_entry(11, wgpu::BufferBindingType::Storage) });
 	m_seeLayout = create_layout(device, "Microvoxel see", { texture_entry(0, Sample::Uint), texture_entry(1, Sample::Depth),
 		storage_entry(2, wgpu::TextureFormat::RG32Uint), storage_entry(3, wgpu::TextureFormat::R32Float) });
 	m_collectLayout = create_layout(device, "Microvoxel collect", { texture_entry(4, Sample::Uint) });
@@ -897,9 +901,11 @@ void ax::microvoxel::Renderer::create_scene_groups()
 			bind(2, m_gridBuffer), bind(3, m_occupancyBuffer), bind(4, m_materialBuffer), bind(5, m_modelBuffer), bind(6, m_partBuffers[i]) });
 	m_splatGroup = create_group(m_device, m_splatLayout, "Microvoxel splat", { bind(0, m_moverBuffer) });
 	m_faceGroup = create_group(m_device, m_faceLayout, "Microvoxel faces", { bind(0, m_moverBuffer), bind(1, m_lightBuffer),
-		bind(2, m_lightCellBuffer), bind(3, m_keyBuffer), bind(4, m_faceBuffer), bind(5, m_visibleBuffer), bind(8, m_checkBuffer) });
+		bind(2, m_lightCellBuffer), bind(3, m_keyBuffer), bind(4, m_faceBuffer), bind(5, m_visibleBuffer), bind(8, m_checkBuffer),
+		bind(11, m_shadeBuffer) });
 	m_knownGroup = create_group(m_device, m_knownLayout, "Microvoxel known faces", { bind(0, m_moverBuffer), bind(1, m_lightBuffer),
-		bind(2, m_lightCellBuffer), bind(4, m_faceBuffer), bind(6, m_keyBuffer), bind(7, m_visibleBuffer), bind(9, m_checkBuffer) });
+		bind(2, m_lightCellBuffer), bind(4, m_faceBuffer), bind(6, m_keyBuffer), bind(7, m_visibleBuffer), bind(9, m_checkBuffer),
+		bind(10, m_smoothBuffer), bind(11, m_shadeBuffer) });
 	create_target_groups();
 	m_groupsStale = false;
 }
