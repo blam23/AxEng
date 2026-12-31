@@ -370,6 +370,7 @@ struct Surface
 	colour: vec3f,
 	emission: vec3f,
 	part: bool,
+	special: bool,
 };
 
 fn voxel_tint(seed: u32, variation: f32) -> f32 { return 1.0 + variation * (unit(hash_u32(seed)) - 0.5) * 2.0; }
@@ -409,6 +410,7 @@ fn surface_of(key: vec2u) -> Surface
 		s.bitangent = normalize(part_vector(part, v));
 		s.colour = material.colour.rgb * unpack4x8unorm(part.info.z).rgb * voxel_tint(key.y & 0x3ffffu, material.colour.w);
 		s.emission = material.emission.rgb * unpack4x8unorm(part.info.z).rgb * (f32(part.info.w >> 8u) / 16.0 * pulsing(material, local.y * -0.35));
+		s.special = false;
 	}
 	else
 	{
@@ -421,6 +423,7 @@ fn surface_of(key: vec2u) -> Surface
 		s.bitangent = v;
 		s.colour = material.colour.rgb * voxel_tint(key.x ^ ((key.y & 0x3ffffu) * 2654435761u), material.colour.w);
 		s.emission = material.emission.rgb * pulsing(material, f32((voxel.x + voxel.z) & 63) * 0.3);
+		s.special = material.emission.w > 0.02 || material.finish.w > 0.0 || material.more.x > 0.0;
 	}
 	return s;
 }

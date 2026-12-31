@@ -424,7 +424,13 @@ fn compose(@builtin(global_invocation_id) id: vec3u)
 	if (key.y != 0u)
 	{
 		let slot = known_face(key);
-		if (slot != noFace) { colour = unpack_half4(shades[slot].shade).rgb; }
+		var special = true;
+		if (slot != noFace)
+		{
+			let sh = unpack_half4(shades[slot].shade);
+			colour = sh.rgb;
+			special = sh.w > 1.5;
+		}
 		if (slot == noFace || (view != 0u))
 		{
 			let s = surface_of(key);
@@ -450,7 +456,7 @@ fn compose(@builtin(global_invocation_id) id: vec3u)
 					colour = colour * look.x + s.colour * (look.y * facing / frame.finish.x);
 				}
 			}
-			else if ((key.y & keyPart) == 0u && ((key.y >> 10u) & 255u) == 0u)
+			else if ((key.y & keyPart) == 0u && ((key.y >> 10u) & 255u) == 0u && (special || frame.weather.x > 0.0))
 			{
 				let material = palette[volume_material(key_voxel(key))];
 				var gloss = material.emission.w;

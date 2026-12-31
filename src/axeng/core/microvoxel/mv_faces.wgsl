@@ -509,5 +509,5 @@ fn filter_far(@builtin(global_invocation_id) id: vec3u)
 	let ao = face_ao(key);
 	let sunlight = frame.sunColour.rgb * (max(0.0, dot(s.normal, frame.sun.xyz)) * ownSmoothBounced.w * cloud_sun(s.point));
 	let direct = unpack_half4(shades[slot].direct).rgb * share / shareWeight;
-	shades[slot].shade = pack_half4(vec4f(s.colour * ((sunlight + direct) * mix(1.0, ao, 0.4) + bounced / weight * frame.weather.y * ao) + s.emission, 1.0));
+	shades[slot].shade = pack_half4(vec4f(s.colour * ((sunlight + direct) * mix(1.0, ao, 0.4) + bounced / weight * frame.weather.y * ao) + s.emission, select(1.0, 2.0, s.special)));
 }
