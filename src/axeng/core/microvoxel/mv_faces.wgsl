@@ -450,8 +450,9 @@ fn filter_near(@builtin(global_invocation_id) id: vec3u)
 		// The sun's edges stay crisp.
 		if (i < 4u) { sun += shadows.w * 0.3; sunCount += 0.3; }
 	}
+	let s3 = shares / count;
 	smoothFaces[slot].bounced = pack_half4(vec4f(bounced / max(weight, 1e-3), sun / sunCount));
-	smoothFaces[slot].shadows = pack_half4(vec4f(shares / count, 0.0));
+	smoothFaces[slot].shadows = vec2u(pack2x16float(s3.xy), (pack2x16float(vec2f(s3.z, 0.0)) & 0xffffu) | ((frame.size.z & 0xffffu) << 16u));
 }
 
 // Local crevice occlusion for a world voxel face: checks the 8 neighbours in the air plane just in front of it.
@@ -489,8 +490,9 @@ fn filter_far(@builtin(global_invocation_id) id: vec3u)
 	let s = surface_of(key);
 	let spread = mix(1.0, 0.3, clamp(faces[slot].bounced.w / frame.limits.x, 0.0, 1.0));
 	let ownSmoothBounced = unpack_half4(smoothFaces[slot].bounced);
+	let ownSmSh = smoothFaces[slot].shadows;
 	var bounced = ownSmoothBounced.rgb * 1.5;
-	var share = unpack_half4(smoothFaces[slot].shadows).rgb * 1.5;
+	var share = vec3f(unpack2x16float(ownSmSh.x), unpack2x16float(ownSmSh.y).x) * 1.5;
 	var weight = 1.5;
 	var shareWeight = 1.5;
 	for (var i = 0u; i < 8u; i++)
@@ -499,11 +501,12 @@ fn filter_far(@builtin(global_invocation_id) id: vec3u)
 		if (k.y == 0u) { continue; }
 		let other = known_face(k);
 		if (other == noFace) { continue; }
-		if (frame.size.z != knownKeys[other].x) { continue; }
+		let smSh = smoothFaces[other].shadows;
+		if (((frame.size.z - (smSh.y >> 16u)) & 0xffffu) > 16u) { continue; }
 		let w = select(1.0, 0.6, i >= 4u);
 		bounced += unpack_half4(smoothFaces[other].bounced).rgb * w * spread;
 		weight += w * spread;
-		share += unpack_half4(smoothFaces[other].shadows).rgb * w * 0.5;
+		share += vec3f(unpack2x16float(smSh.x), unpack2x16float(smSh.y).x) * w * 0.5;
 		shareWeight += w * 0.5;
 	}
 	let ao = face_ao(key);
