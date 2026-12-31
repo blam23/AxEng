@@ -68,11 +68,9 @@ const bucketSize = 16u;
 
 fn bucket_of(key: vec2u) -> u32
 {
-	// Group 4x2x2 volume faces into the same 16-slot bucket for cache locality across filter_near, filter_far and compose.
-	let isVol = (key.y & keyPart) == 0u;
-	let bx = select(key.x, key.x & 0xfffefffcu, isVol);
-	let by = select(key.y, key.y & 0xfffffffeu, isVol);
-	return (hash_u32(bx ^ hash_u32(by)) & frame.table.x) * bucketSize;
+	// Group 2x2 XZ volume faces into the same 16-slot bucket for cache locality across filter, light and compose.
+	let bx = select(key.x, key.x & 0xfffefffeu, (key.y & keyPart) == 0u);
+	return (hash_u32(bx ^ hash_u32(key.y)) & frame.table.x) * bucketSize;
 }
 fn check_of(key: vec2u) -> u32 { return hash_u32(key.y ^ hash_u32(key.x + 0x9e3779b9u)) | 1u; }
 
