@@ -125,7 +125,7 @@ fn linear_to_srgb(c: vec3f) -> vec3f
 fn fs_tonemap(in: Out) -> @location(0) vec4f
 {
 	let local = in.position.xy - settings.offset;
-	let uv = (local + 0.5) / settings.outputSize;
+	let uv = local / settings.outputSize;	// a fragment's position is its middle already
 	var colour: vec3f;
 	if (all(settings.outputSize == settings.size))
 	{

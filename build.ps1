@@ -24,7 +24,8 @@ foreach ($m in $modes) {
     xmake -y
     if ($LASTEXITCODE) { throw "build failed ($m)" }
     if ($Test) {
-        xmake run Tests
+        # Several at a time; those that go by the clock have the machine to themselves.
+        python "$PSScriptRoot\tools\run_tests.py" "$PSScriptRoot\build\windows\x64\$m\Tests.exe" "--results=$PSScriptRoot\build\test_results\$m" --batch=5 "--alone=FixedRateThread.*:BackgroundWorkerTests.*:NativeTaskTests.*:GpuReadbackRingTests.*:AudioSystem.TimePasses*:AudioSystem.OutputDevice*"
         if ($LASTEXITCODE) { throw "tests failed ($m)" }
     }
     if (-not $NoRun) {

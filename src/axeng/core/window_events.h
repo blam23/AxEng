@@ -58,6 +58,17 @@ namespace ax
 		Window& window;
 	};
 
+	// Before the shapes and text of a stretch of the interface's z, with a pass whose depth buffer they share: once a frame
+	// for all of it, or once for each layer where Window::split_interface_at or a backdrop divides it.
+	struct WindowInterfaceEvent
+	{
+		wgpu::RenderPassEncoder& pass;
+		float low, high;	// low <= z < high
+		wgpu::TextureFormat format;
+		std::uint32_t sampleCount;
+		std::uint32_t width, height;
+	};
+
 	struct WindowUIEvent
 	{
 		double delta;

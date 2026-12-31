@@ -18,3 +18,5 @@ An existing temporary texture with the same name is returned as is, so use a new
 ## Frame captures
 
 `app.window.capture_next_frame_user(name)` (and `capture_next_frame_io(path)` with the IO permission) saves the next rendered frame as a PNG and fires `app.window.on_frame_image` when done. The window is opaque, so the saved alpha channel is always 255 even where only the clear colour was drawn. Requests made during an update callback capture the frame rendered right after it.
+
+`app.res.load_sdf_font(name, font_bytes)` makes a distance field font from the bytes of a TrueType or OpenType file and returns the same table as `app.res.get_sdf_font`: its texture, the place and advance of every ASCII glyph, and its line metrics. It is kept for the lifetime of the app, so asking for the same name again is cheap. `valid` is false if the bytes are not a font or lack an ASCII glyph. Overlapping strokes should be merged in the file first, as they can come out broken.

@@ -283,6 +283,24 @@ local function check_and_copy_audio_samples(project, in_directory, out_directory
     return true
 end
 
+-- Whole folders, with whatever is in them. Lua cannot list a folder, so the native side copies them once this is done
+-- (compiler.cpp), going by the list left for it here.
+local function list_resource_folders(project, out_directory)
+    if project.resource_folders == nil then
+        return true
+    end
+
+    local file = io.open(out_directory .. "/.resource_folders", "wb")
+    if file == nil then
+        return false
+    end
+    for _, folder in ipairs(project.resource_folders) do
+        file:write(folder .. "\n")
+    end
+    file:close()
+    return true
+end
+
 local function copy_custom_resources(project, in_directory, out_directory)
     if project.custom_resources == nil then
         return true
@@ -526,7 +544,7 @@ function compile(in_directory, out_directory, source_scripts)
     end
 
     local copied_resources = copy_custom_resources(project, in_directory, out_directory)
-    if not copied_resources then
+    if not copied_resources or not list_resource_folders(project, out_directory) then
         log.error("Failed to copy custom resources.")
         return error_code.InvalidResource
     end

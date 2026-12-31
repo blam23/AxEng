@@ -18,6 +18,8 @@ Code lives in `src/axeng/core/audio/`:
 | `sfx_synth.h/.cpp` | `SfxParams`, `synthesize()`, `mutate()`, `generate_preset()`. Pure functions, no device needed. |
 | `audio_system.h/.cpp` | `AudioSystem`: output device, mixer, sound bank, voices, buses and the music player. |
 | `music.h/.cpp` | `Music` asset and `MusicManager` (`AssetManager<Music, MusicManager>`). |
+| `audio_stream.h` | `AudioStream`: sound an application makes as it plays (`AudioSystem::play_stream`). |
+| `dynamic_music.h/.cpp` | `DynamicMusicPlayer`: music put together from scenes as it plays. |
 | `instrument.h/.cpp` | Pitched synth/sampler voice state, envelopes, resampling, and sample decoding. |
 | `fm_voice.h/.cpp` | Six-operator FM voice and its algorithm table. |
 | `audio_sample.h/.cpp` | Decoded `AudioSample` assets and `AudioSampleManager`. |
@@ -54,6 +56,51 @@ Add tracks to `project.json` under `music`; the compiler copies them and lists t
 Tracks are validated when the app loads (a bad file logs an error and is skipped). The compressed data stays in
 memory and is decoded while it plays, so Ogg Vorbis is the best choice for size. The audio thread reads the
 assets, so `Application` destroys the `AudioSystem` before unloading music.
+
+## Dynamic music
+
+`DynamicMusicPlayer` (C++ only) plays one piece as a set of short scenes of the same tempo, and moves between them in time
+with the music as the application asks for more or less of it.
+
+```cpp
+std::string why{};
+const auto pack{ ax::audio::load_music_pack(readFile, audio.sample_rate(), why) };	// decodes it all, so off the main thread
+auto player{ std::make_shared<ax::audio::DynamicMusicPlayer>(seed) };
+player->set_pack(pack);
+audio.play_stream(player);	// on the music bus
+player->set_state(ax::audio::MusicRole::Heavy);	// whenever that changes
+```
+
+A pack is a folder with a `track.json`, which AxSynth exports, and a clip for each scene:
+
+```json
+{
+  "name": "example", "tempo": 150, "numerator": 4, "denominator": 4,
+  "scenes": [
+    { "id": "calm", "role": "ambient", "bars": 4, "exit_grid": "half_bar", "file": "calm.ogg" },
+    { "id": "pickup", "role": "build", "bars": 1, "file": "pickup.ogg" },
+    { "id": "riff", "role": "heavy", "bars": 4, "stems": { "base": "riff_b.ogg", "rhythm": "riff_r.ogg", "lead": "riff_l.ogg" } },
+    { "id": "cut", "role": "choke", "bars": 2, "file": "cut.ogg" }
+  ],
+  "transitions": [
+    { "from": "ambient", "to": "heavy", "grid": "half_bar", "bridge": "pickup" },
+    { "from": "heavy", "to": "ambient", "grid": "half_bar", "bridge": "cut" }
+  ]
+}
+```
+
+- **States** are the roles `ambient`, `light`, `heavy`, `peak` and `boss`. Their clips are loops of exactly that many bars, with
+  what rings past the end folded back onto the start. A state with several takes them in turn at random, never the same twice running.
+  One the pack has nothing for becomes the nearest that it has, weaker rather than stronger.
+- **Bridges** are played once on the way from one state to another: `build` and `choke`. They may ring on past their bars,
+  over what follows.
+- **Transitions** say when a scene may be left (`beat`, `half_bar`, `bar`, or `phrase`, which is two bars) and by what bridge.
+  Without one, going up waits for the scene's `exit_grid`, easing off waits for the phrase, and going back to `ambient` waits
+  for the half bar and takes the pack's `choke`.
+- A `stinger` is laid over the music on the next eighth note by `strike`.
+- Changes are exact to the frame. What takes over starts at full strength, so that its first beat is not dulled, and what is
+  cut off fades in 20 ms.
+- Everything is decoded in memory as 16-bit stereo: about 11 MB a minute at 48 kHz.
 
 ## Audio sample assets
 
@@ -458,6 +505,9 @@ out of this with `Config::manualMix` and drive `AudioSystem::mix()` themselves).
 
 `test_fm_sfx.cpp` covers FM sound effects and loop seams: presets are bounded and deterministic, snapped loops
 repeat sample for sample, every FM and sfxr loop preset has a seam of at most 1, and Lua can define FM sounds.
+
+`test_dynamic_music.cpp` drives the player offline with scenes of one value each, so what is heard says which are playing: when it
+changes, by what bridge, turns within a state, tails, missing states, stingers, layers, loading and refusing packs.
 
 `src/tests/core/test_audio.cpp` covers the synth (presets, determinism, envelope length, loop seams, mutation),
 the mixer driven offline through `AudioSystem::mix()` (panning, buses, loops, instance limits, cooldowns,

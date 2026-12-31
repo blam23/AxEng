@@ -131,10 +131,12 @@ namespace
 		Ramp gain{};
 		Ramp pan{};
 		bool loop{ false };
+		bool stereo{ false };
 		bool stopping{ false };
 		ax::audio::Bus bus{ ax::audio::Bus::Sfx };
 		// The previous buffer while crossfading to a live-redefined one.
 		SampleBuffer fadeFrom{};
+		bool fadeStereo{ false };
 		double fadePosition{ 0.0 };
 		std::uint32_t fadeRemaining{ 0 };
 		std::uint32_t fadeLength{ 0 };
@@ -357,6 +359,15 @@ namespace
 		}
 	};
 
+	struct StreamVoice
+	{
+		std::shared_ptr<ax::audio::AudioStream> stream{};
+		ax::audio::Bus bus{ ax::audio::Bus::Music };
+		Ramp gain{};
+		bool stopping{};
+		bool finished{};	// let go of on the main thread, so that the audio thread never frees one
+	};
+
 	struct SoundEntry
 	{
 		std::uint32_t id{};
@@ -365,6 +376,7 @@ namespace
 		std::uint32_t lastVariant{ ~0u };
 		std::chrono::steady_clock::time_point lastPlay{};
 		bool played{ false };
+		bool stereo{ false };
 	};
 
 	float soft_clip(float x) noexcept
@@ -398,6 +410,20 @@ namespace
 		const auto s0{ samples[i0] };
 		const auto s1{ i0 + 1 < size ? samples[i0 + 1] : (loop ? samples[0] : 0.0f) };
 		return s0 + (s1 - s0) * frac;
+	}
+
+	void read_stereo(const std::vector<float>& samples, double position, bool loop, float& outLeft, float& outRight) noexcept
+	{
+		const auto frames{ samples.size() / 2 };
+		const auto i0{ std::min(static_cast<std::size_t>(position), frames - 1) };
+		const auto frac{ static_cast<float>(position - static_cast<double>(i0)) };
+		const auto i1{ i0 + 1 < frames ? i0 + 1 : (loop ? std::size_t{ 0 } : frames) };
+		const auto l0{ samples[i0 * 2] };
+		const auto r0{ samples[i0 * 2 + 1] };
+		const auto l1{ i1 < frames ? samples[i1 * 2] : 0.0f };
+		const auto r1{ i1 < frames ? samples[i1 * 2 + 1] : 0.0f };
+		outLeft = l0 + (l1 - l0) * frac;
+		outRight = r0 + (r1 - r0) * frac;
 	}
 
 	// Crossfade when a playing loop switches to a live-redefined buffer.
@@ -518,6 +544,7 @@ struct ax::audio::AudioSystem::Impl
 	std::array<float, max_buses> busTargets{};
 	std::array<float, max_buses> busGains{};
 
+	std::vector<StreamVoice> streams{};
 	std::vector<std::unique_ptr<MusicStream>> music{};
 	std::vector<const Music*> playlist{};
 	std::vector<std::size_t> playlistOrder{};
@@ -733,8 +760,8 @@ struct ax::audio::AudioSystem::Impl
 			}
 
 			const auto& samples{ *voice.buffer };
-			const auto size{ samples.size() };
-			if (size == 0)
+			const auto frameCount{ voice.stereo ? samples.size() / 2 : samples.size() };
+			if (frameCount == 0)
 			{
 				voice.stopping = true;
 				voice.gain.set(0.0f, 0);
@@ -743,14 +770,26 @@ struct ax::audio::AudioSystem::Impl
 
 			const auto busGain{ bus_gain(voice.bus) };
 			const auto step{ rateScale * static_cast<double>(voice.pitch) };
-			const auto angle{ (std::clamp(voice.pan.value, -1.0f, 1.0f) + 1.0f) * std::numbers::pi_v<float> * 0.25f };
-			const auto left{ std::cos(angle) * std::numbers::sqrt2_v<float> * busGain };
-			const auto right{ std::sin(angle) * std::numbers::sqrt2_v<float> * busGain };
+			const auto panValue{ std::clamp(voice.pan.value, -1.0f, 1.0f) };
+			float left{};
+			float right{};
+			if (voice.stereo)
+			{
+				// Balance control for stereo: full untouched width at pan 0.
+				left = busGain * std::min(1.0f, 1.0f - panValue);
+				right = busGain * std::min(1.0f, 1.0f + panValue);
+			}
+			else
+			{
+				const auto angle{ (panValue + 1.0f) * std::numbers::pi_v<float> * 0.25f };
+				left = std::cos(angle) * std::numbers::sqrt2_v<float> * busGain;
+				right = std::sin(angle) * std::numbers::sqrt2_v<float> * busGain;
+			}
 			voice.pan.advance(frames);
 
 			for (std::uint32_t f{}; f < frames; ++f)
 			{
-				if (voice.position >= static_cast<double>(size))
+				if (voice.position >= static_cast<double>(frameCount))
 				{
 					if (!voice.loop)
 					{
@@ -758,26 +797,49 @@ struct ax::audio::AudioSystem::Impl
 						voice.gain.set(0.0f, 0);
 						break;
 					}
-					voice.position = std::fmod(voice.position, static_cast<double>(size));
+					voice.position = std::fmod(voice.position, static_cast<double>(frameCount));
 				}
 
-				auto sample{ read_sample(samples, voice.position, voice.loop) };
+				float sampleLeft{};
+				float sampleRight{};
+				if (voice.stereo)
+				{
+					read_stereo(samples, voice.position, voice.loop, sampleLeft, sampleRight);
+				}
+				else
+				{
+					sampleLeft = read_sample(samples, voice.position, voice.loop);
+					sampleRight = sampleLeft;
+				}
 				if (voice.fadeRemaining > 0)
 				{
 					const auto& old{ *voice.fadeFrom };
-					if (!old.empty())
+					const auto oldFrames{ voice.fadeStereo ? old.size() / 2 : old.size() };
+					if (oldFrames > 0)
 					{
-						voice.fadePosition = std::fmod(voice.fadePosition, static_cast<double>(old.size()));
+						voice.fadePosition = std::fmod(voice.fadePosition, static_cast<double>(oldFrames));
 						const auto t{ static_cast<float>(voice.fadeRemaining) / static_cast<float>(voice.fadeLength) };
-						sample = sample * (1.0f - t) + read_sample(old, voice.fadePosition, true) * t;
+						float oldLeft{};
+						float oldRight{};
+						if (voice.fadeStereo)
+						{
+							read_stereo(old, voice.fadePosition, true, oldLeft, oldRight);
+						}
+						else
+						{
+							oldLeft = read_sample(old, voice.fadePosition, true);
+							oldRight = oldLeft;
+						}
+						sampleLeft = sampleLeft * (1.0f - t) + oldLeft * t;
+						sampleRight = sampleRight * (1.0f - t) + oldRight * t;
 						voice.fadePosition += step;
 					}
 					if (--voice.fadeRemaining == 0)
 						voice.fadeFrom.reset();
 				}
-				sample *= voice.gain.tick();
-				out[f * 2] += sample * left;
-				out[f * 2 + 1] += sample * right;
+				const auto gain{ voice.gain.tick() };
+				out[f * 2] += sampleLeft * gain * left;
+				out[f * 2 + 1] += sampleRight * gain * right;
 				voice.position += step;
 			}
 		}
@@ -827,6 +889,24 @@ struct ax::audio::AudioSystem::Impl
 				gapRemaining -= frames;
 			else
 				advance_playlist(0.0f);
+		}
+	}
+
+	void mix_streams(float* out, std::uint32_t frames) noexcept
+	{
+		for (auto& voice : streams)
+		{
+			if (voice.finished || (musicPaused && voice.bus == Bus::Music))
+				continue;
+			const auto more{ voice.stream->read(musicScratch.data(), frames) };
+			const auto busGain{ bus_gain(voice.bus) };
+			for (std::uint32_t f{}; f < frames; ++f)
+			{
+				const auto gain{ voice.gain.tick() * busGain };
+				out[f * 2] += musicScratch[f * 2] * gain;
+				out[f * 2 + 1] += musicScratch[f * 2 + 1] * gain;
+			}
+			voice.finished = !more || (voice.stopping && voice.gain.remaining == 0);
 		}
 	}
 
@@ -1156,6 +1236,7 @@ struct ax::audio::AudioSystem::Impl
 
 			mix_voices(out, count);
 			mix_music(out, count);
+			mix_streams(out, count);
 			mix_arrangements(out, count);
 			for (std::uint32_t i{}; i < count * 2; ++i)
 				out[i] = soft_clip(out[i]);
@@ -1261,6 +1342,7 @@ bool ax::audio::AudioSystem::define_sound(const std::string& name, const SoundDe
 	entry.definition = def;
 	entry.variants.assign(def.variants, nullptr);
 	entry.lastVariant = ~0u;
+	entry.stereo = false;
 
 	if (live && !inserted)
 	{
@@ -1275,11 +1357,14 @@ bool ax::audio::AudioSystem::define_sound(const std::string& name, const SoundDe
 			if (voice.loop && def.loop && !buffer->empty())
 			{
 				voice.fadeFrom = std::move(voice.buffer);
+				voice.fadeStereo = voice.stereo;
 				voice.fadePosition = voice.position;
 				voice.fadeLength = std::max<std::uint32_t>(m_impl->frames_for(s_live_fade), 1);
 				voice.fadeRemaining = voice.fadeLength;
 				voice.buffer = buffer;
-				voice.position = std::fmod(voice.position, static_cast<double>(buffer->size()));
+				voice.stereo = entry.stereo;
+				const auto newFrames{ entry.stereo ? buffer->size() / 2 : buffer->size() };
+				voice.position = std::fmod(voice.position, static_cast<double>(newFrames));
 			}
 			else
 			{
@@ -1315,7 +1400,8 @@ std::optional<ax::audio::SoundInfo> ax::audio::AudioSystem::sound_info(const std
 	SoundInfo info{};
 	info.variants = static_cast<std::uint32_t>(entry.variants.size());
 	info.renderedVariants = static_cast<std::uint32_t>(std::ranges::count_if(entry.variants, [](const auto& v) { return v != nullptr; }));
-	info.length = static_cast<float>(first->size()) / static_cast<float>(sfx_sample_rate);
+	const auto infoFrames{ entry.stereo ? first->size() / 2 : first->size() };
+	info.length = static_cast<float>(infoFrames) / static_cast<float>(sfx_sample_rate);
 	double sumSquares{};
 	for (const auto sample : *first)
 	{
@@ -1481,6 +1567,23 @@ bool ax::audio::AudioSystem::set_sound_variants(const std::string& name, std::ve
 		return false;
 	for (std::size_t i{}; i < variants.size(); ++i)
 		it->second.variants[i] = std::make_shared<const std::vector<float>>(std::move(variants[i]));
+	it->second.stereo = false;
+	return true;
+}
+
+bool ax::audio::AudioSystem::set_sound_variants_stereo(const std::string& name, std::vector<std::vector<float>> variants)
+{
+	const auto it{ m_impl->sounds.find(name) };
+	if (it == m_impl->sounds.end() || variants.size() != it->second.variants.size())
+		return false;
+	for (const auto& variant : variants)
+	{
+		if (variant.empty() || (variant.size() % 2) != 0)
+			return false;
+	}
+	for (std::size_t i{}; i < variants.size(); ++i)
+		it->second.variants[i] = std::make_shared<const std::vector<float>>(std::move(variants[i]));
+	it->second.stereo = true;
 	return true;
 }
 
@@ -1584,6 +1687,7 @@ ax::audio::VoiceId ax::audio::AudioSystem::play(const std::string& name, const P
 	voice.level = def.volume * variation;
 	voice.volume = playVolume;
 	voice.loop = options.loop.value_or(def.loop);
+	voice.stereo = entry.stereo;
 	voice.bus = def.bus;
 	voice.pan.set(sanitise(options.pan, -1.0f, 1.0f, 0.0f), 0);
 	if (options.fadeIn > 0.0f)
@@ -1899,6 +2003,36 @@ bool ax::audio::AudioSystem::playlist_active() const
 	m_impl->pump();
 	std::lock_guard lock{ m_impl->mutex };
 	return m_impl->playlistActive;
+}
+
+bool ax::audio::AudioSystem::play_stream(std::shared_ptr<AudioStream> stream, Bus bus, float fade)
+{
+	m_impl->pump();
+	if (!stream || !valid_bus(bus))
+		return false;
+	StreamVoice voice{ .stream = std::move(stream), .bus = bus };
+	voice.gain.value = fade > 0.0f ? 0.0f : 1.0f;
+	voice.gain.set(1.0f, m_impl->frames_for(fade));
+	std::lock_guard lock{ m_impl->mutex };
+	std::erase_if(m_impl->streams, [](const StreamVoice& one) { return one.finished; });
+	if (std::ranges::any_of(m_impl->streams, [&voice](const StreamVoice& one) { return one.stream == voice.stream; }))
+		return false;
+	m_impl->streams.push_back(std::move(voice));
+	return true;
+}
+
+void ax::audio::AudioSystem::stop_stream(const std::shared_ptr<AudioStream>& stream, float fade)
+{
+	m_impl->pump();
+	std::lock_guard lock{ m_impl->mutex };
+	std::erase_if(m_impl->streams, [](const StreamVoice& one) { return one.finished; });
+	for (auto& voice : m_impl->streams)
+	{
+		if (voice.stream != stream || voice.stopping)
+			continue;
+		voice.stopping = true;
+		voice.gain.set(0.0f, std::max<std::uint32_t>(m_impl->frames_for(fade), 32));
+	}
 }
 
 bool ax::audio::AudioSystem::define_arrangement(const std::string& name, Arrangement arrangement,

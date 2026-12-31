@@ -16,3 +16,12 @@ A file outside it is written to the top of the output folder under a flattened n
 folders are joined with `_` (`../shared/scripts/ui.lua` compiles to `_up_shared_scripts_ui.luac`). The manifest lists
 the flattened path, so `ax.import("ui")` and texture names work as usual, and nothing is written outside the output
 folder.
+
+## Whole folders
+
+`resource_folders` lists folders of the project that are copied into the output as they are, with everything in them, for
+files that are found by name while the project runs. They have to be inside the project folder.
+
+```json
+"resource_folders": ["music", "sounds"]
+```

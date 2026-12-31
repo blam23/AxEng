@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <memory>
 #include <queue>
+#include <unordered_map>
 #include <map>
 #include <mutex>
 
@@ -176,6 +177,7 @@ namespace ax
 		std::unique_ptr<audio::AudioSystem> m_audio;
 		FontSheet m_fontSheet{};
 		SdfFont m_msdfFont{};
+		std::unordered_map<std::string, SdfFont> m_loadedFonts{};	// by name, without their pixels
 		type::TypeGenerator m_typeGen{};
 		sol::environment m_env;
 		bool m_create_window{ true };

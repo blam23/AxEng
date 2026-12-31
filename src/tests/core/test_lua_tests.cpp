@@ -103,6 +103,39 @@ TEST(LuaTests, CompilesScriptsOutsideTheProjectFolder)
 	std::filesystem::remove_all(root);
 }
 
+TEST(LuaTests, CopiesResourceFoldersWhole)
+{
+	const auto root{ std::filesystem::temp_directory_path() / ("AxEngResourceFolders_" + std::to_string(::GetCurrentProcessId())) };
+	std::filesystem::remove_all(root);
+	std::filesystem::create_directories(root / "project" / "data" / "deep");
+	const auto write{ [](const std::filesystem::path& path, std::string_view text) { std::ofstream{ path, std::ios::binary } << text; } };
+	const auto project{ [&](std::string_view folder)
+	{
+		write(root / "project" / "project.json", R"({ "name": "Folders", "entry_point": "main", "headless": true, "scripts": { "main": "main.lua" }, "resource_folders": [")"
+			+ std::string{ folder } + "\"] }");
+	} };
+	write(root / "project" / "main.lua", "return error_code.Success\n");
+	write(root / "project" / "data" / "one.bin", "one");
+	write(root / "project" / "data" / "deep" / "two.bin", "two");
+	write(root / "outside.bin", "no");
+	project("data");
+	const auto out{ root / "out" };
+	ASSERT_EQ(ax::Error::Success, ax::comp::compile((root / "project").string(), out.string(), false));
+	EXPECT_EQ(std::filesystem::file_size(out / "data" / "one.bin"), 3u);
+	EXPECT_EQ(std::filesystem::file_size(out / "data" / "deep" / "two.bin"), 3u);
+	EXPECT_FALSE(std::filesystem::exists(out / ".resource_folders"));
+
+	// One that says why, and one that says it failed.
+	testlog::LogCapture::instance().expect_total_error_count(4);
+	for (const auto* folder : { "missing", ".." })
+	{
+		project(folder);
+		std::filesystem::remove_all(out);
+		EXPECT_NE(ax::Error::Success, ax::comp::compile((root / "project").string(), out.string(), false)) << folder;
+	}
+	std::filesystem::remove_all(root);
+}
+
 TEST(LuaTests, RunLuaRenderToSuite)
 {
 	if (!has_d3d12_adapter())
