@@ -91,7 +91,7 @@ fn inside_cut(point: vec3f, cut: vec4f) -> bool
 	return along > 0.0 && p.y > 0.0 && dot(aside, aside) < cut.w * cut.w;
 }
 
-fn cut_away(voxel: vec3i) -> bool
+fn cut_cylinder(voxel: vec3i) -> bool
 {
 	let p = vec3f(voxel) + 0.5;
 	if (frame.cut.w > 0.0 && inside_cut(p, frame.cut)) { return true; }
@@ -100,6 +100,13 @@ fn cut_away(voxel: vec3i) -> bool
 		if (frame.cuts[i].w <= 0.0) { break; }
 		if (inside_cut(p, frame.cuts[i])) { return true; }
 	}
+	return false;
+}
+
+fn cut_away(voxel: vec3i) -> bool
+{
+	if (cut_cylinder(voxel)) { return true; }
+	let p = vec3f(voxel) + 0.5;
 	for (var i = 0u; i < 4u; i++)
 	{
 		let low = frame.openings[i * 2u];
@@ -120,10 +127,37 @@ fn cut_away(voxel: vec3i) -> bool
 	return false;
 }
 
+// True when every voxel in the [lo, lo + size - 1] cube is cut away by an opening box or height mask.
+fn box_cut_away(lo: vec3i, size: i32) -> bool
+{
+	let boxMin = vec3f(lo) + 0.5;
+	let boxMax = vec3f(lo + vec3i(size - 1)) + 0.5;
+	for (var i = 0u; i < 4u; i++)
+	{
+		let low = frame.openings[i * 2u];
+		if (low.w <= 0.0) { break; }
+		if (all(boxMin >= low.xyz) && all(boxMax < frame.openings[i * 2u + 1u].xyz)) { return true; }
+	}
+	if (frame.maskOrigin.w > 0.0)
+	{
+		let c0 = vec2i(floor((vec2f(f32(lo.x), f32(lo.z)) - frame.maskOrigin.xy) / frame.maskOrigin.z));
+		let c1 = vec2i(floor((vec2f(f32(lo.x + size - 1), f32(lo.z + size - 1)) - frame.maskOrigin.xy) / frame.maskOrigin.z));
+		if (all(c0 == c1) && c0.x >= 0 && c0.y >= 0 && c0.x < i32(frame.maskSize.x) && c0.y < i32(frame.maskSize.y))
+		{
+			let idx = u32(c0.y) * frame.maskSize.x + u32(c0.x);
+			let word = frame.maskHeights[idx >> 3u][(idx >> 1u) & 3u];
+			let cutY = (word >> ((idx & 1u) * 16u)) & 0xffffu;
+			if (cutY < 0xffffu && lo.y >= i32(cutY)) { return true; }
+		}
+	}
+	return false;
+}
+
 fn safe_direction(d: vec3f) -> vec3f { return select(d, vec3f(1e-6), abs(d) < vec3f(1e-6)); }
 
 // One loop over cells of 32, 8 and 1 voxels: each step crosses the largest empty cell the ray is in.
-fn trace_volume(o: vec3f, direction: vec3f, tMax: f32, cutting: bool) -> Hit
+// cutMode: 0 = no cutting, 1 = cylinder cuts only, 2 = full cutting with brick-level box/mask skip.
+fn trace_volume_cut(o: vec3f, direction: vec3f, tMax: f32, cutMode: u32) -> Hit
 {
 	let d = safe_direction(direction);
 	let inv = 1.0 / d;
@@ -153,14 +187,15 @@ fn trace_volume(o: vec3f, direction: vec3f, tMax: f32, cutting: bool) -> Hit
 		{
 			let b = cell >> vec3u(3u);
 			let brick = grid[u32(b.x + bricks.x * (b.z + bricks.z * b.y))];
-			if (brick == 0u) { size = 8; }
+			if (brick == 0u || (cutMode == 2u && box_cut_away(b * 8, 8))) { size = 8; }
 			else
 			{
 				let l = vec3u(cell & vec3i(7));
 				let bit = l.x + 8u * (l.z + 8u * l.y);
 				var solid = (brick & uniformBrick) != 0u;
 				if (!solid) { solid = (occupancy[(brick - 1u) * 16u + (bit >> 5u)] & (1u << (bit & 31u))) != 0u; }
-				if (solid && cutting) { solid = !cut_away(cell); }
+				if (solid && cutMode == 1u) { solid = !cut_cylinder(cell); }
+				else if (solid && cutMode == 2u) { solid = !cut_away(cell); }
 				if (solid)
 				{
 					out.t = t;
@@ -181,6 +216,11 @@ fn trace_volume(o: vec3f, direction: vec3f, tMax: f32, cutting: bool) -> Hit
 		else { axis = 2u; cell.z = select(lo.z - 1, lo.z + size, positive.z == 1); }
 	}
 	return out;
+}
+
+fn trace_volume(o: vec3f, direction: vec3f, tMax: f32, cutting: bool) -> Hit
+{
+	return trace_volume_cut(o, direction, tMax, select(0u, 2u, cutting));
 }
 
 fn volume_solid(voxel: vec3i) -> bool

@@ -19,14 +19,13 @@ fn pixel_ray(pixel: vec2f) -> vec3f
 	return frame.forward.xyz + frame.right.xyz * (ndc.x * frame.right.w) + frame.up.xyz * (ndc.y * frame.up.w);
 }
 
-@compute @workgroup_size(8, 8)
-fn see(@builtin(global_invocation_id) id: vec3u)
+fn see_with_mode(id: vec3u, cutMode: u32)
 {
 	if (any(id.xy >= frame.size.xy)) { return; }
 	var key = textureLoad(partKeys, id.xy, 0).xy;
 	let depth = textureLoad(partDepth, id.xy, 0);
 	var t = select(1e6, frame.camera.w / max(depth, 1e-9), key.y != 0u);
-	let h = trace_volume(frame.camera.xyz, pixel_ray(vec2f(id.xy) + 0.5), t, frame.cut.w > 0.0 || frame.openings[0].w > 0.0 || frame.maskOrigin.w > 0.0);
+	let h = trace_volume_cut(frame.camera.xyz, pixel_ray(vec2f(id.xy) + 0.5), t, cutMode);
 	if (h.hit)
 	{
 		key = volume_key(h.voxel, h.face);
@@ -35,6 +34,15 @@ fn see(@builtin(global_invocation_id) id: vec3u)
 	textureStore(seenKeysOut, id.xy, vec4u(key, 0u, 0u));
 	textureStore(distanceOut, id.xy, vec4f(t));
 }
+
+@compute @workgroup_size(8, 8)
+fn see(@builtin(global_invocation_id) id: vec3u) { see_with_mode(id, 0u); }
+
+@compute @workgroup_size(8, 8)
+fn see_cut(@builtin(global_invocation_id) id: vec3u) { see_with_mode(id, 1u); }
+
+@compute @workgroup_size(8, 8)
+fn see_box_cut(@builtin(global_invocation_id) id: vec3u) { see_with_mode(id, 2u); }
 
 @compute @workgroup_size(8, 8)
 fn collect(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_id) local: vec3u)

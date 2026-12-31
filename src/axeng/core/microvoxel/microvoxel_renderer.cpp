@@ -351,7 +351,10 @@ bool ax::microvoxel::Renderer::init(const wgpu::Device& device, const wgpu::Queu
 	const auto pixels{ create_shader(device, joined({ common, text(s_face_shader), text(s_mark_shader), text(s_pixel_shader) }), "Microvoxel pixels") };
 	const auto faceLayout{ create_pipeline_layout(device, { m_sceneLayout, m_faceLayout }) };
 	const auto knownLayout{ create_pipeline_layout(device, { m_sceneLayout, m_knownLayout }) };
-	m_see = compute(pixels, create_pipeline_layout(device, { m_sceneLayout, m_knownLayout, m_seeLayout }), "see", "GPU ms: mv world rays");
+	const auto seePipelineLayout{ create_pipeline_layout(device, { m_sceneLayout, m_knownLayout, m_seeLayout }) };
+	m_see = compute(pixels, seePipelineLayout, "see", "GPU ms: mv world rays");
+	m_seeCut = compute(pixels, seePipelineLayout, "see_cut", "GPU ms: mv world rays");
+	m_seeBoxCut = compute(pixels, seePipelineLayout, "see_box_cut", "GPU ms: mv world rays");
 	m_collect = compute(pixels, create_pipeline_layout(device, { m_sceneLayout, m_faceLayout, m_collectLayout }), "collect", "GPU ms: mv collect faces");
 	m_scatter = compute(pixels, create_pipeline_layout(device, { m_sceneLayout, m_knownLayout, m_scatterLayout }), "scatter", "GPU ms: mv fog");
 	m_compose = compute(pixels, create_pipeline_layout(device, { m_sceneLayout, m_knownLayout, m_composeLayout }), "compose", "GPU ms: mv compose");
@@ -1044,7 +1047,12 @@ void ax::microvoxel::Renderer::encode(wgpu::CommandEncoder& encoder, const Targe
 		}
 		pass.End();
 	}
-	dispatch(m_see, m_knownGroup, &m_seeGroup, tiles);
+	const bool hasOpening{ glm::all(glm::lessThan(m_settings.openings[0].low, m_settings.openings[0].high)) };
+	const bool hasMask{ m_settings.heightMask.size.x > 0 && m_settings.heightMask.size.y > 0 && m_settings.heightMask.cell > 0 };
+	const bool hasBoxCut{ hasOpening || hasMask };
+	const bool hasCylinderCut{ m_settings.cutRadius > 0.0f || m_settings.moreCuts[0].w > 0.0f };
+	const auto& seePass{ hasBoxCut ? m_seeBoxCut : (hasCylinderCut ? m_seeCut : m_see) };
+	dispatch(seePass, m_knownGroup, &m_seeGroup, tiles);
 	dispatch(m_collect, m_faceGroup, &m_collectGroup, tiles);
 	dispatch(m_sizeDispatch, m_faceGroup, nullptr, { 1, 1 });
 	encoder.CopyBufferToBuffer(m_visibleBuffer, 16, m_indirectBuffer, 0, 12);
