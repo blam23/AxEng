@@ -13,11 +13,22 @@ struct Face
 {
 	bounced: vec4f,	// light arriving from the sky and other surfaces; w: frames gathered
 	shadows: vec4f,	// share of the lights' light that arrives, by colour; w: share of the sun's
-	direct: vec4f,	// this frame's light from lights, unshadowed
-	smoothBounced: vec4f,	// after the first filter; w: sun
-	smoothShadows: vec4f,
-	shade: vec4f,	// what the face looks like
+	direct: vec2u,	// this frame's light from lights, unshadowed (packed f16)
+	smoothBounced: vec2u,	// after the first filter; w: sun (packed f16)
+	smoothShadows: vec2u,	// packed f16
+	shade: vec2u,	// what the face looks like (packed f16)
 };
+
+fn pack_half4(v: vec4f) -> vec2u
+{
+	let c = clamp(v, vec4f(-65504.0), vec4f(65504.0));
+	return vec2u(pack2x16float(c.xy), pack2x16float(c.zw));
+}
+
+fn unpack_half4(p: vec2u) -> vec4f
+{
+	return vec4f(unpack2x16float(p.x), unpack2x16float(p.y));
+}
 
 struct Light
 {
@@ -106,7 +117,7 @@ fn claim_face(key: vec2u) -> u32
 			keys[best].b = key.y;
 			faces[best].bounced = vec4f(0.0);
 			faces[best].shadows = vec4f(1.0);
-			faces[best].shade = vec4f(0.0);
+			faces[best].shade = vec2u(0u);
 			return best;
 		}
 		if (swapped.old_value == check) { return best; }
@@ -315,8 +326,13 @@ fn light_faces(@builtin(global_invocation_id) id: vec3u)
 				let key = volume_key(h.voxel, h.face);
 				let known = known_face(key);
 				// One long out of the picture may have been lit by something since gone.
-				if (known != noFace && faces[known].shade.w > 0.0 && frame.size.z - knownKeys[known].x < 120u) { light = faces[known].shade.rgb; }
-				else
+				var cachedBounce = false;
+				if (known != noFace && frame.size.z - knownKeys[known].x < 120u)
+				{
+					let sh = unpack_half4(faces[known].shade);
+					if (sh.w > 0.0) { light = sh.rgb; cachedBounce = true; }
+				}
+				if (!cachedBounce)
 				{
 					let other = surface_of(key);
 					// One of the sun and the lights there, picked in proportion to what it would give.
@@ -364,7 +380,7 @@ fn light_faces(@builtin(global_invocation_id) id: vec3u)
 	}
 	faces[slot].bounced = vec4f(mix(bounced.rgb, light, 1.0 / min(frames, history)), min(frames, 1000.0));
 	faces[slot].shadows = vec4f(share, sunNow);
-	faces[slot].direct = vec4f(direct, 0.0);
+	faces[slot].direct = pack_half4(vec4f(direct, 0.0));
 }
 
 // The key of the face `offset` voxels along in the same plane, or 0 where there can be none.
@@ -424,8 +440,8 @@ fn filter_near(@builtin(global_invocation_id) id: vec3u)
 		// The sun's edges stay crisp.
 		if (i < 4u) { sun += shadows.w * 0.3; sunCount += 0.3; }
 	}
-	faces[slot].smoothBounced = vec4f(bounced / max(weight, 1e-3), sun / sunCount);
-	faces[slot].smoothShadows = vec4f(shares / count, 0.0);
+	faces[slot].smoothBounced = pack_half4(vec4f(bounced / max(weight, 1e-3), sun / sunCount));
+	faces[slot].smoothShadows = pack_half4(vec4f(shares / count, 0.0));
 }
 
 // Local crevice occlusion for a world voxel face: checks the 8 neighbours in the air plane just in front of it.
@@ -462,8 +478,9 @@ fn filter_far(@builtin(global_invocation_id) id: vec3u)
 	let key = knownKeys[slot].zw;
 	let s = surface_of(key);
 	let spread = mix(1.0, 0.3, clamp(faces[slot].bounced.w / frame.limits.x, 0.0, 1.0));
-	var bounced = faces[slot].smoothBounced.rgb * 1.5;
-	var share = faces[slot].smoothShadows.rgb * 1.5;
+	let ownSmoothBounced = unpack_half4(faces[slot].smoothBounced);
+	var bounced = ownSmoothBounced.rgb * 1.5;
+	var share = unpack_half4(faces[slot].smoothShadows).rgb * 1.5;
 	var weight = 1.5;
 	var shareWeight = 1.5;
 	for (var i = 0u; i < 8u; i++)
@@ -474,13 +491,13 @@ fn filter_far(@builtin(global_invocation_id) id: vec3u)
 		if (other == noFace) { continue; }
 		if (frame.size.z != knownKeys[other].x) { continue; }
 		let w = select(1.0, 0.6, i >= 4u);
-		bounced += faces[other].smoothBounced.rgb * w * spread;
+		bounced += unpack_half4(faces[other].smoothBounced).rgb * w * spread;
 		weight += w * spread;
-		share += faces[other].smoothShadows.rgb * w * 0.5;
+		share += unpack_half4(faces[other].smoothShadows).rgb * w * 0.5;
 		shareWeight += w * 0.5;
 	}
 	let ao = face_ao(key);
-	let sunlight = frame.sunColour.rgb * (max(0.0, dot(s.normal, frame.sun.xyz)) * faces[slot].smoothBounced.w * cloud_sun(s.point));
-	let direct = faces[slot].direct.rgb * share / shareWeight;
-	faces[slot].shade = vec4f(s.colour * ((sunlight + direct) * mix(1.0, ao, 0.4) + bounced / weight * frame.weather.y * ao) + s.emission, 1.0);
+	let sunlight = frame.sunColour.rgb * (max(0.0, dot(s.normal, frame.sun.xyz)) * ownSmoothBounced.w * cloud_sun(s.point));
+	let direct = unpack_half4(faces[slot].direct).rgb * share / shareWeight;
+	faces[slot].shade = pack_half4(vec4f(s.colour * ((sunlight + direct) * mix(1.0, ao, 0.4) + bounced / weight * frame.weather.y * ao) + s.emission, 1.0));
 }

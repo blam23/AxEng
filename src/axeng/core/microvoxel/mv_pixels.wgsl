@@ -298,7 +298,7 @@ fn mirrored_part(p: vec3f, r: vec3f, tMax: f32, shift: f32) -> vec4f
 		let behind = z - textureLoad(seenDistance, pixel, 0).x;
 		if (behind < -1.5 || behind > 16.0) { continue; }
 		let slot = known_face(key);
-		if (slot != noFace) { return vec4f(faces[slot].shade.rgb, 1.0); }
+		if (slot != noFace) { return vec4f(unpack_half4(faces[slot].shade).rgb, 1.0); }
 	}
 	return vec4f(0.0);
 }
@@ -334,7 +334,7 @@ fn mirrored(p: vec3f, n: vec3f, r: vec3f, up: vec3f, shift: f32) -> vec3f
 	}
 	let key = volume_key(h.voxel, h.face);
 	let slot = known_face(key);
-	if (slot != noFace) { return faces[slot].shade.rgb; }
+	if (slot != noFace) { return unpack_half4(faces[slot].shade).rgb; }
 	let s = surface_of(key);
 	return s.colour * frame.skyHorizon.rgb + s.emission;
 }
@@ -416,7 +416,7 @@ fn compose(@builtin(global_invocation_id) id: vec3u)
 	if (key.y != 0u)
 	{
 		let slot = known_face(key);
-		if (slot != noFace) { colour = faces[slot].shade.rgb; }
+		if (slot != noFace) { colour = unpack_half4(faces[slot].shade).rgb; }
 		if (slot == noFace || (view != 0u))
 		{
 			let s = surface_of(key);

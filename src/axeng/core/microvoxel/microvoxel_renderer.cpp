@@ -284,7 +284,7 @@ bool ax::microvoxel::Renderer::init(const wgpu::Device& device, const wgpu::Queu
 	m_markBuffer = create_buffer(device, "Microvoxel marks", max_marks * sizeof(MarkGpu), Storage);
 	m_checkBuffer = create_buffer(device, "Microvoxel face checks", m_faceCapacity * 4ull, Storage);
 	m_keyBuffer = create_buffer(device, "Microvoxel face keys", m_faceCapacity * 16ull, Storage);
-	m_faceBuffer = create_buffer(device, "Microvoxel faces", m_faceCapacity * 96ull, Storage);
+	m_faceBuffer = create_buffer(device, "Microvoxel faces", m_faceCapacity * 64ull, Storage);
 	m_visibleBuffer = create_buffer(device, "Microvoxel visible faces", (m_faceCapacity + 8ull) * 4, Storage | CopySrc);
 	m_indirectBuffer = create_buffer(device, "Microvoxel dispatch", 16, Indirect);
 	m_particleBuffer = create_buffer(device, "Microvoxel particles", max_particles * sizeof(ParticleGpu), Storage);
