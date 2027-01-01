@@ -177,6 +177,27 @@ fn trace_volume_cut(o: vec3f, direction: vec3f, tMax: f32, cutMode: u32) -> Hit
 	var cell = vec3i(floor(o + d * t));
 	// On the side it enters by, rounding must not leave it just outside.
 	if (entry > 0.0) { cell = select(cell, select(limit - 1, vec3i(0), positive == vec3i(1)), vec3u(0u, 1u, 2u) == vec3u(axis)); }
+	// Analytically skip cutaway opening boxes the ray starts inside (inset by 1 voxel so boundary face normals stay exact).
+	if (cutMode == 2u)
+	{
+		for (var k = 0u; k < 4u; k++)
+		{
+			let low = frame.openings[k * 2u];
+			if (low.w <= 0.0) { break; }
+			let sLow = low.xyz + 1.0;
+			let sHigh = frame.openings[k * 2u + 1u].xyz - 1.0;
+			if (any(sLow >= sHigh)) { continue; }
+			let t0 = (sLow - o) * inv;
+			let t1 = (sHigh - o) * inv;
+			let enterBox = max(min(t0.x, t1.x), max(min(t0.y, t1.y), min(t0.z, t1.z)));
+			let exitBox = min(max(t0.x, t1.x), min(max(t0.y, t1.y), max(t0.z, t1.z)));
+			if (enterBox <= t && exitBox > t)
+			{
+				t = exitBox;
+				cell = vec3i(floor(o + d * t));
+			}
+		}
+	}
 	for (var i = 0; i < 512; i++)
 	{
 		if (t > tMax || any(cell < vec3i(0)) || any(cell >= limit)) { break; }
