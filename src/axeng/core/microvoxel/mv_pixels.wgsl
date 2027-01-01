@@ -11,6 +11,8 @@
 @group(2) @binding(7) var fogTexture: texture_2d<f32>;
 @group(2) @binding(8) var linearSampler: sampler;
 @group(2) @binding(9) var colourOut: texture_storage_2d<rgba16float, write>;
+@group(2) @binding(12) var tileStyledOut: texture_storage_2d<r32uint, write>;
+@group(2) @binding(13) var tileStyled: texture_2d<u32>;
 
 // One unit along the view for each unit of t, so t is the view distance.
 fn pixel_ray(pixel: vec2f) -> vec3f
@@ -33,6 +35,26 @@ fn see_with_mode(id: vec3u, cutMode: u32)
 	}
 	textureStore(seenKeysOut, id.xy, vec4u(key, 0u, 0u));
 	textureStore(distanceOut, id.xy, vec4f(t));
+	if ((key.y & keyPart) != 0u && (parts[key.x & 0xffffffu].info.y >> 28u) != 0u)
+	{
+		let tCoord = vec2i(id.xy >> vec2u(3u));
+		let tMax = vec2i((frame.size.xy + 7u) / 8u) - 1;
+		textureStore(tileStyledOut, vec2u(tCoord), vec4u(1u));
+		let lx = id.x & 7u;
+		let ly = id.y & 7u;
+		let left = lx < 3u && tCoord.x > 0;
+		let right = lx > 4u && tCoord.x < tMax.x;
+		let up = ly < 3u && tCoord.y > 0;
+		let down = ly > 4u && tCoord.y < tMax.y;
+		if (left) { textureStore(tileStyledOut, vec2u(tCoord + vec2i(-1, 0)), vec4u(1u)); }
+		if (right) { textureStore(tileStyledOut, vec2u(tCoord + vec2i(1, 0)), vec4u(1u)); }
+		if (up) { textureStore(tileStyledOut, vec2u(tCoord + vec2i(0, -1)), vec4u(1u)); }
+		if (down) { textureStore(tileStyledOut, vec2u(tCoord + vec2i(0, 1)), vec4u(1u)); }
+		if (left && up) { textureStore(tileStyledOut, vec2u(tCoord + vec2i(-1, -1)), vec4u(1u)); }
+		if (right && up) { textureStore(tileStyledOut, vec2u(tCoord + vec2i(1, -1)), vec4u(1u)); }
+		if (left && down) { textureStore(tileStyledOut, vec2u(tCoord + vec2i(-1, 1)), vec4u(1u)); }
+		if (right && down) { textureStore(tileStyledOut, vec2u(tCoord + vec2i(1, 1)), vec4u(1u)); }
+	}
 }
 
 @compute @workgroup_size(8, 8)
@@ -553,8 +575,11 @@ fn compose(@builtin(global_invocation_id) id: vec3u)
 		colour *= mix(frame.shadowTint.rgb, frame.highlightTint.rgb, smoothstep(0.05, 0.85, luma));
 		// Over everything that light does, so they read the same in the dark and under a hundred flashes.
 		if (key.y != 0u && (key.y & keyPart) == 0u) { colour = paint_marks(colour, p, select(0.5, 1.0, key_face(key) == 3u)); }
-		let line = outline(id.xy, group, distance);
-		colour = mix(colour, line.rgb / frame.finish.x, line.a);
+		if (textureLoad(tileStyled, id.xy >> vec2u(3u), 0).x != 0u)
+		{
+			let line = outline(id.xy, group, distance);
+			colour = mix(colour, line.rgb / frame.finish.x, line.a);
+		}
 	}
 	textureStore(colourOut, id.xy, vec4f(colour, 1.0));
 }

@@ -342,11 +342,13 @@ bool ax::microvoxel::Renderer::init(const wgpu::Device& device, const wgpu::Queu
 		buffer_entry(7, ReadOnlyStorage), buffer_entry(9, ReadOnlyStorage), buffer_entry(10, wgpu::BufferBindingType::Storage),
 		buffer_entry(11, wgpu::BufferBindingType::Storage) });
 	m_seeLayout = create_layout(device, "Microvoxel see", { texture_entry(0, Sample::Uint), texture_entry(1, Sample::Depth),
-		storage_entry(2, wgpu::TextureFormat::RG32Uint), storage_entry(3, wgpu::TextureFormat::R32Float) });
+		storage_entry(2, wgpu::TextureFormat::RG32Uint), storage_entry(3, wgpu::TextureFormat::R32Float),
+		storage_entry(12, wgpu::TextureFormat::R32Uint) });
 	m_collectLayout = create_layout(device, "Microvoxel collect", { texture_entry(4, Sample::Uint) });
 	m_scatterLayout = create_layout(device, "Microvoxel scatter", { texture_entry(5, Sample::UnfilterableFloat), storage_entry(6, s_hdr) });
 	m_composeLayout = create_layout(device, "Microvoxel compose", { texture_entry(4, Sample::Uint), texture_entry(7, Sample::Float),
-		texture_entry(5, Sample::UnfilterableFloat), sampler_entry(8), storage_entry(9, s_hdr), buffer_entry(10, ReadOnlyStorage), buffer_entry(11, ReadOnlyStorage) });
+		texture_entry(5, Sample::UnfilterableFloat), sampler_entry(8), storage_entry(9, s_hdr), buffer_entry(10, ReadOnlyStorage), buffer_entry(11, ReadOnlyStorage),
+		texture_entry(13, Sample::Uint) });
 	m_steadyLayout = create_layout(device, "Microvoxel steady", { buffer_entry(0, ReadOnlyStorage), texture_entry(1, Sample::Uint),
 		texture_entry(2, Sample::UnfilterableFloat), texture_entry(3, Sample::Float), texture_entry(4, Sample::Float), sampler_entry(5),
 		storage_entry(6, s_hdr) });
@@ -906,6 +908,7 @@ void ax::microvoxel::Renderer::resize(std::uint32_t width, std::uint32_t height)
 	using enum wgpu::TextureUsage;
 	m_partKeys = create_texture(m_device, "Microvoxel part keys", width, height, wgpu::TextureFormat::RG32Uint, RenderAttachment);
 	m_partDepth = create_texture(m_device, "Microvoxel part depth", width, height, wgpu::TextureFormat::Depth32Float, RenderAttachment);
+	m_tileStyled = create_texture(m_device, "Microvoxel tile styled", (width + 7) / 8, (height + 7) / 8, wgpu::TextureFormat::R32Uint, RenderAttachment | StorageBinding);
 	m_seenKeys = create_texture(m_device, "Microvoxel seen keys", width, height, wgpu::TextureFormat::RG32Uint, StorageBinding);
 	m_seenDistance = create_texture(m_device, "Microvoxel seen distance", width, height, wgpu::TextureFormat::R32Float, StorageBinding);
 	m_fog = create_texture(m_device, "Microvoxel fog", (width + 3) / 4, (height + 3) / 4, s_hdr, StorageBinding);
@@ -940,11 +943,11 @@ void ax::microvoxel::Renderer::create_scene_groups()
 void ax::microvoxel::Renderer::create_target_groups()
 {
 	ZoneScopedN("Microvoxel::create_target_groups");
-	m_seeGroup = create_group(m_device, m_seeLayout, "Microvoxel see", { bind(0, m_partKeys), bind(1, m_partDepth), bind(2, m_seenKeys), bind(3, m_seenDistance) });
+	m_seeGroup = create_group(m_device, m_seeLayout, "Microvoxel see", { bind(0, m_partKeys), bind(1, m_partDepth), bind(2, m_seenKeys), bind(3, m_seenDistance), bind(12, m_tileStyled) });
 	m_collectGroup = create_group(m_device, m_collectLayout, "Microvoxel collect", { bind(4, m_seenKeys) });
 	m_scatterGroup = create_group(m_device, m_scatterLayout, "Microvoxel scatter", { bind(5, m_seenDistance), bind(6, m_fog) });
 	m_composeGroup = create_group(m_device, m_composeLayout, "Microvoxel compose", { bind(4, m_seenKeys), bind(5, m_seenDistance), bind(7, m_fog), bind(8, m_sampler),
-		bind(9, m_colour), bind(10, m_markBuffer), bind(11, m_markCellBuffer) });
+		bind(9, m_colour), bind(10, m_markBuffer), bind(11, m_markCellBuffer), bind(13, m_tileStyled) });
 	for (std::size_t i{}; i < 2; ++i)
 		m_steadyGroups[i] = create_group(m_device, m_steadyLayout, "Microvoxel steady", { bind(0, m_partBuffers[1 - i]), bind(1, m_seenKeys),
 			bind(2, m_seenDistance), bind(3, m_colour), bind(4, m_history[1 - i]), bind(5, m_sampler), bind(6, m_history[i]) });
@@ -1070,6 +1073,16 @@ void ax::microvoxel::Renderer::encode(wgpu::CommandEncoder& encoder, const Targe
 			pass.Draw(18, m_particleCount);
 		}
 		pass.End();
+	}
+	{
+		wgpu::RenderPassColorAttachment clearStyled{};
+		clearStyled.view = m_tileStyled.CreateView();
+		clearStyled.loadOp = wgpu::LoadOp::Clear;
+		clearStyled.storeOp = wgpu::StoreOp::Store;
+		wgpu::RenderPassDescriptor clearDesc{};
+		clearDesc.colorAttachmentCount = 1;
+		clearDesc.colorAttachments = &clearStyled;
+		encoder.BeginRenderPass(&clearDesc).End();
 	}
 	const bool hasOpening{ glm::all(glm::lessThan(m_settings.openings[0].low, m_settings.openings[0].high)) };
 	const bool hasMask{ m_settings.heightMask.size.x > 0 && m_settings.heightMask.size.y > 0 && m_settings.heightMask.cell > 0 };

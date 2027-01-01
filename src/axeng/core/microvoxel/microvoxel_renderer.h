@@ -344,7 +344,7 @@ namespace ax::microvoxel
 		gpu::TrackedBuffer m_moverBuffer, m_lightBuffer, m_lightCellBuffer, m_markBuffer, m_markCellBuffer, m_checkBuffer, m_keyBuffer, m_faceBuffer, m_smoothBuffer, m_shadeBuffer, m_visibleBuffer, m_indirectBuffer;
 		gpu::TrackedBuffer m_tonemapBuffer, m_exposureBuffer, m_particleBuffer, m_particleStepBuffer;
 
-		gpu::TrackedTexture m_partKeys, m_partDepth, m_seenKeys, m_seenDistance, m_fog, m_colour, m_tilted;
+		gpu::TrackedTexture m_partKeys, m_partDepth, m_tileStyled, m_seenKeys, m_seenDistance, m_fog, m_colour, m_tilted;
 		bool m_canTilt{};	// whether m_tilted is there: it is only made once it is wanted
 		std::array<gpu::TrackedTexture, 2> m_history;
 		std::vector<gpu::TrackedTexture> m_bloom;
