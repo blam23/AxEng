@@ -32,9 +32,11 @@ struct Frame
 	openings: array<vec4f, 8>,	// two each: the low and high corners of a box left out of the picture; w of the low: 0 for no more
 	tilt: vec4f,	// tilt-shift: the most blur, the middle of what is sharp, how much is, and how far the rest takes to soften; of the picture's height
 	tiltDepth: vec4f,	// x: how much that goes by where a thing stands; yz: which way water drifts; w: how much its foam shines
-	maskOrigin: vec4f,	// xy: origin in voxels (x, z); z: cell size; w: 1 when active
+	maskOrigin: vec4f,	// xy: origin in voxels (x, z); z: cell size; w: 1 when active, 2 when it slopes from one cell's middle to the next
 	maskSize: vec4u,	// xy: cells along x and z (up to 32); z: frames from one lighting of a face to the next; w: steps through the fog
 	maskHeights: array<vec4u, 128>,	// two packed u16 cut heights per u32 (0xffff = uncut)
+	maskSection: vec4f,	// what a sloping mask lays bare: the height it is darkest at, and the one it is brightest at
+	maskLight: vec4f,	// the light on it, as seen
 	wakes: array<vec4f, 16>,	// xy: centre xz (voxels), z: radius, w: strength
 	shadowTint: vec4f,	// rgb: split-tone tint for shadows; w: heat haze strength
 	highlightTint: vec4f,	// rgb: split-tone tint for highlights; w: the height nothing in the volume reaches
@@ -103,6 +105,37 @@ fn cut_cylinder(voxel: vec3i) -> bool
 	return false;
 }
 
+fn mask_height(cell: vec2i) -> u32
+{
+	let idx = u32(cell.y) * frame.maskSize.x + u32(cell.x);
+	return (frame.maskHeights[idx >> 3u][(idx >> 1u) & 3u] >> ((idx & 1u) * 16u)) & 0xffffu;
+}
+
+// Where a sloping mask's cell middles lie round a place: the one before it in xy, and how far it is to the next in zw.
+fn mask_place(at: vec2f) -> vec4f
+{
+	let q = (at - frame.maskOrigin.xy) / frame.maskOrigin.z - 0.5;
+	return vec4f(floor(q), fract(q));
+}
+
+fn mask_holds(cell: vec2i) -> bool { return all(cell >= vec2i(0)) && all(cell + 1 < vec2i(frame.maskSize.xy)); }
+
+// The four heights round it, in the order in which `mask_slope` takes them.
+fn mask_corners(cell: vec2i) -> vec4f
+{
+	return vec4f(f32(mask_height(cell)), f32(mask_height(cell + vec2i(1, 0))), f32(mask_height(cell + vec2i(0, 1))), f32(mask_height(cell + vec2i(1, 1))));
+}
+
+fn mask_slope(h: vec4f, f: vec2f) -> f32 { return mix(mix(h.x, h.y, f.x), mix(h.z, h.w, f.x), f.y); }
+
+// Whether a sloping mask cuts a voxel away.
+fn slope_cuts(voxel: vec3i) -> bool
+{
+	let place = mask_place(vec2f(voxel.xz) + 0.5);
+	let cell = vec2i(place.xy);
+	return mask_holds(cell) && f32(voxel.y) + 0.5 >= mask_slope(mask_corners(cell), place.zw);
+}
+
 fn cut_away(voxel: vec3i) -> bool
 {
 	if (cut_cylinder(voxel)) { return true; }
@@ -113,14 +146,13 @@ fn cut_away(voxel: vec3i) -> bool
 		if (low.w <= 0.0) { break; }
 		if (all(p >= low.xyz) && all(p < frame.openings[i * 2u + 1u].xyz)) { return true; }
 	}
+	if (frame.maskOrigin.w > 1.5) { return slope_cuts(voxel); }
 	if (frame.maskOrigin.w > 0.0)
 	{
 		let cell = vec2i(floor((vec2f(f32(voxel.x), f32(voxel.z)) - frame.maskOrigin.xy) / frame.maskOrigin.z));
 		if (cell.x >= 0 && cell.y >= 0 && cell.x < i32(frame.maskSize.x) && cell.y < i32(frame.maskSize.y))
 		{
-			let idx = u32(cell.y) * frame.maskSize.x + u32(cell.x);
-			let word = frame.maskHeights[idx >> 3u][(idx >> 1u) & 3u];
-			let cutY = (word >> ((idx & 1u) * 16u)) & 0xffffu;
+			let cutY = mask_height(cell);
 			if (cutY < 0xffffu && voxel.y >= i32(cutY)) { return true; }
 		}
 	}
@@ -138,15 +170,24 @@ fn box_cut_away(lo: vec3i, size: i32) -> bool
 		if (low.w <= 0.0) { break; }
 		if (all(boxMin >= low.xyz) && all(boxMax < frame.openings[i * 2u + 1u].xyz)) { return true; }
 	}
+	if (frame.maskOrigin.w > 1.5)
+	{
+		// Between four middles no height is above all of its corners. A box that spans more of them is looked at voxel by voxel.
+		let low = mask_place(boxMin.xz);
+		let high = mask_place(boxMax.xz);
+		let cell = vec2i(low.xy);
+		if (any(low.xy != high.xy) || !mask_holds(cell)) { return false; }
+		let h = mask_corners(cell);
+		let most = max(max(mask_slope(h, low.zw), mask_slope(h, high.zw)), max(mask_slope(h, vec2f(low.z, high.w)), mask_slope(h, vec2f(high.z, low.w))));
+		return boxMin.y >= most;
+	}
 	if (frame.maskOrigin.w > 0.0)
 	{
 		let c0 = vec2i(floor((vec2f(f32(lo.x), f32(lo.z)) - frame.maskOrigin.xy) / frame.maskOrigin.z));
 		let c1 = vec2i(floor((vec2f(f32(lo.x + size - 1), f32(lo.z + size - 1)) - frame.maskOrigin.xy) / frame.maskOrigin.z));
 		if (all(c0 == c1) && c0.x >= 0 && c0.y >= 0 && c0.x < i32(frame.maskSize.x) && c0.y < i32(frame.maskSize.y))
 		{
-			let idx = u32(c0.y) * frame.maskSize.x + u32(c0.x);
-			let word = frame.maskHeights[idx >> 3u][(idx >> 1u) & 3u];
-			let cutY = (word >> ((idx & 1u) * 16u)) & 0xffffu;
+			let cutY = mask_height(c0);
 			if (cutY < 0xffffu && lo.y >= i32(cutY)) { return true; }
 		}
 	}

@@ -162,7 +162,19 @@ namespace ax::microvoxel
 			int cell{ 24 };
 			glm::ivec2 size{};
 			std::array<std::uint16_t, max_side * max_side> heights{};
+			// The heights are those at the middle of each cell, with a slope from one to the next, and nothing is cut beyond the outer
+			// middles: a hole with rounded, sloping sides instead of steps. Give what is uncut a height well above everything, not
+			// 0xffff, or the sides are upright. Fastest when the middles lie on multiples of 8 voxels.
+			bool smooth{};
+			// Smooth masks only. What is laid bare, by this or by any other cut, was buried, where there is no light: it is shown as a section instead, in its
+			// own colours with layers, lit evenly by this much as seen (after exposure), from a tenth at `sectionLow` to all of it at
+			// `sectionHigh`.
+			glm::vec3 sectionLight{};
+			float sectionLow{}, sectionHigh{ 1.0f };
 			HeightMask() { heights.fill(0xffffu); }
+			// From which height up a column is cut, or nothing if it is not.
+			std::optional<float> cut_from(glm::vec2 column) const noexcept;
+			bool cuts(glm::vec3 point) const noexcept { const auto from{ cut_from({ point.x, point.z }) }; return from && point.y >= *from; }
 		};
 		HeightMask heightMask{};
 		float fogDensity{ 0.02f };	// a metre

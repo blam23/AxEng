@@ -78,10 +78,11 @@ namespace
 		glm::vec4 maskOrigin;
 		glm::uvec4 maskSize;
 		std::array<glm::uvec4, 128> maskHeights;
+		glm::vec4 maskSection, maskLight;
 		std::array<glm::vec4, ax::microvoxel::Renderer::max_wakes> wakes;
 		glm::vec4 shadowTint, highlightTint;
 	};
-	static_assert(sizeof(FrameGpu) == 239 * 16);
+	static_assert(sizeof(FrameGpu) == 241 * 16);
 
 	struct MarkGpu
 	{
@@ -287,6 +288,19 @@ namespace
 		if (m11 & 0xf0f0f0f0u) mask |= 1u << 7;
 		return entry | (mask << 23u);
 	}
+}
+
+std::optional<float> ax::microvoxel::Settings::HeightMask::cut_from(glm::vec2 column) const noexcept
+{
+	if (size.x <= 0 || size.y <= 0 || cell <= 0) return std::nullopt;
+	const auto place{ (column - glm::vec2{ origin }) / static_cast<float>(cell) - (smooth ? 0.5f : 0.0f) };
+	const glm::ivec2 at{ glm::floor(place) };
+	const int over{ smooth ? 1 : 0 };
+	if (at.x < 0 || at.y < 0 || at.x + over >= size.x || at.y + over >= size.y) return std::nullopt;
+	const auto height{ [&](int x, int z) { return static_cast<float>(heights[static_cast<std::size_t>((at.y + z) * max_side + at.x + x)]); } };
+	if (!smooth) return height(0, 0) < 65535.0f ? std::optional{ height(0, 0) } : std::nullopt;
+	const auto part{ glm::fract(place) };
+	return glm::mix(glm::mix(height(0, 0), height(1, 0), part.x), glm::mix(height(0, 1), height(1, 1), part.x), part.y);
 }
 
 bool ax::microvoxel::Renderer::init(const wgpu::Device& device, const wgpu::Queue& queue, std::uint32_t faceTableBits)
@@ -851,7 +865,9 @@ void ax::microvoxel::Renderer::upload_frame(const Target& target)
 	const int mh{ std::clamp(mask.size.y, 0, Settings::HeightMask::max_side) };
 	if (mw > 0 && mh > 0 && mask.cell > 0)
 	{
-		frame.maskOrigin = { static_cast<float>(mask.origin.x), static_cast<float>(mask.origin.y), static_cast<float>(mask.cell), 1.0f };
+		frame.maskOrigin = { static_cast<float>(mask.origin.x), static_cast<float>(mask.origin.y), static_cast<float>(mask.cell), mask.smooth ? 2.0f : 1.0f };
+		frame.maskSection = { mask.sectionLow, std::max(mask.sectionHigh, mask.sectionLow + 1.0f), 0.0f, 0.0f };
+		frame.maskLight = { mask.sectionLight, 0.0f };
 		frame.maskSize.x = static_cast<std::uint32_t>(mw);
 		frame.maskSize.y = static_cast<std::uint32_t>(mh);
 		for (int z{}; z < mh; ++z) for (int x{}; x < mw; ++x)

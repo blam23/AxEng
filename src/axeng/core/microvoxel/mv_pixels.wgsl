@@ -433,6 +433,29 @@ fn shine(key: vec2u, colour: vec3f, p: vec3f, ray: vec3f) -> vec3f
 	return out;
 }
 
+// What has been laid bare where there is a sloping mask, as a section through the ground: layers, darker with depth, and a bright rim where it
+// meets the open.
+fn section(key: vec2u, voxel: vec3i) -> vec3f
+{
+	let s = surface_of(key);
+	let at = vec3f(voxel);
+	let high = clamp((at.y - frame.maskSection.x) / (frame.maskSection.y - frame.maskSection.x), 0.0, 1.0);
+	// Layers rise and fall a little along the way.
+	let way = at.xz / frame.sunColour.w;
+	let bed = at.y / frame.sunColour.w * 5.0 + noise(way * 0.45) * 3.0 + noise(way * 1.7) * 0.7;
+	let layers = 0.72 + 0.4 * noise(vec2f(bed, 7.3)) + 0.16 * noise(vec2f(bed * 3.1, 2.9));
+	var rim = 0.0;
+	if (!volume_solid(voxel + vec3i(0, 2, 0))) { rim = 1.0; }
+	else if (!volume_solid(voxel + vec3i(0, 4, 0))) { rim = 0.5; }
+	// Only what stood on the ground reaches higher than that, and it is not to outshine the rim.
+	let above = 1.0 - 0.6 * smoothstep(frame.maskSection.y + 4.0, frame.maskSection.y + 28.0, at.y);
+	// Each way it faces has its own share of the light, so that its shape shows.
+	let facing = 0.62 + 0.38 * max(s.normal.y, 0.0) + 0.14 * abs(s.normal.x);
+	let light = frame.maskLight.rgb * (mix(0.1, 1.0, high * high) * above * layers * facing * (1.0 + rim * 0.9) / frame.finish.x);
+	// Dark ground still has to show its layers.
+	return mix(s.colour, vec3f(brightness(s.colour)), 0.15) * light + light * 0.05 + s.emission;
+}
+
 @compute @workgroup_size(8, 8)
 fn compose(@builtin(global_invocation_id) id: vec3u)
 {
@@ -467,7 +490,10 @@ fn compose(@builtin(global_invocation_id) id: vec3u)
 			let ray = pixel_ray(vec2f(id.xy) + 0.5);
 			p = frame.camera.xyz + ray * distance;
 			let normal = face_normal(key_face(key));
-			if (group != 0u)
+			let whole = (key.y & keyPart) == 0u && ((key.y >> 10u) & 255u) == 0u;
+			let before = key_voxel(key) + vec3i(normal);
+			if (whole && frame.maskOrigin.w > 1.5 && volume_solid(before) && cut_away(before)) { colour = section(key, key_voxel(key)); }
+			else if (group != 0u)
 			{
 				let style = group >> 20u;
 				if (style != 0u)
@@ -478,7 +504,7 @@ fn compose(@builtin(global_invocation_id) id: vec3u)
 					colour = colour * look.x + s.colour * (look.y * facing / frame.finish.x);
 				}
 			}
-			else if ((key.y & keyPart) == 0u && ((key.y >> 10u) & 255u) == 0u && (special || frame.weather.x > 0.0))
+			else if (whole && (special || frame.weather.x > 0.0))
 			{
 				let material = palette[volume_material(key_voxel(key))];
 				var gloss = material.emission.w;
