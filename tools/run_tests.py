@@ -1,13 +1,16 @@
 """Runs a GoogleTest executable's tests in several processes at once.
 
     python tools/run_tests.py <executable> --results <folder> [--filter <glob>] [--runners 8] [--batch 5] [--alone <globs>]
+                               [--timings <folder>] [--status <file>]
 
 Whatever took longest the last time goes first, so that nothing slow is left until the end. What each process printed is kept
-in the results folder, and shown when something failed. Anything else on the command line goes to the executable.
+in the results folder, and shown when something failed. With --status, how far it is, what is running and what has failed is
+written to that file as JSON whenever it changes, for something else to show. Anything else on the command line goes to the executable.
 """
 import argparse
 import fnmatch
 import json
+import os
 import re
 import subprocess
 import sys
@@ -62,6 +65,23 @@ def report_of(path):
     return out
 
 
+def write_status(path, status):
+    """Whole or not at all, so that nobody reads half of it. Somebody reading it may be in the way: that is no reason to stop."""
+    spare = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        spare.write_text(json.dumps(status), "utf-8")
+        for _ in range(20):
+            try:
+                os.replace(spare, path)
+                return
+            except PermissionError:
+                time.sleep(0.01)
+        spare.unlink()
+    except OSError:
+        pass
+
+
 def main():
     options = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     options.add_argument("exe", type=Path)
@@ -71,6 +91,8 @@ def main():
     options.add_argument("--batch", type=float, default=0, help="seconds of one suite's tests to give a process; 0 for one test each")
     options.add_argument("--alone", default="", help="globs, with colons between, of tests to run with nothing beside them")
     options.add_argument("--timeout", type=float, default=3600, help="seconds one process may take")
+    options.add_argument("--timings", type=Path, help="the folder to keep how long they took in, if not the results folder")
+    options.add_argument("--status", type=Path, help="a file to keep up to date with how it is going")
     options.add_argument("--kind", default="usual", help="whose timings to go by, when the same tests are run in different ways")
     options, passed_on = options.parse_known_args()
     exe, results = options.exe.resolve(), options.results.resolve()
@@ -78,7 +100,8 @@ def main():
     for old in [*results.glob("*.txt"), *results.glob("*.report.json")]:
         old.unlink()
 
-    kept = results / f"timings_{options.kind}.json"
+    kept = (options.timings or results).resolve() / f"timings_{options.kind}.json"
+    kept.parent.mkdir(parents=True, exist_ok=True)
     try:
         timings = json.loads(kept.read_text("utf-8"))
     except (OSError, ValueError):
@@ -93,12 +116,28 @@ def main():
     lock = threading.Lock()
     failed, took, numbers = {}, {}, iter(range(1, 1 << 30))
     began = time.monotonic()
+    started, running, waiting_for, ended = int(time.time() * 1000), {}, [], []
+
+    def tell(state="running"):
+        """With the lock held."""
+        if not options.status:
+            return
+        write_status(options.status, {
+            "state": state, "started": started, "updated": int(time.time() * 1000), "runners": options.runners, "results": str(results),
+            "total": len(names), "done": len(ended), "failed": len(failed),
+            # What is left, going by the last time: for a guess at when it will be over.
+            "waiting": {"tests": sum(len(batch) for batch in waiting_for), "seconds": round(sum(timings.get(name, 0.0) for batch in waiting_for for name in batch), 1)},
+            "running": list(running.values()), "tests": ended,
+        })
 
     def run(batch):
         with lock:
             stem = f"{next(numbers):04}_" + re.sub(r"\W", "_", batch[0] if len(batch) == 1 else batch[0].split(".")[0])[:120]
         log, report = results / f"{stem}.txt", results / f"{stem}.report.json"
         ending = ""
+        with lock:
+            running[stem] = {"tests": batch, "log": log.name, "started": int(time.time() * 1000), "usual": round(sum(timings.get(name, 0.0) for name in batch), 1)}
+            tell()
         with open(log, "wb") as out:
             process = subprocess.Popen([str(exe), f"--gtest_filter={':'.join(batch)}", "--gtest_brief=1", f"--gtest_output=json:{report}", *passed_on], cwd=exe.parent, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, creationflags=QUIET)
             try:
@@ -119,10 +158,14 @@ def main():
         with lock:
             took.update({name: seconds for name, (seconds, _) in became.items()})
             failed.update(wrong)
+            del running[stem]
+            ended.extend({"name": name, "seconds": round(became.get(name, (0.0, False))[0], 2), "log": log.name, **({"failed": wrong[name]} if name in wrong else {})} for name in batch)
+            tell()
             if wrong:
                 print(f"FAILED {', '.join(f'{name} ({why})' for name, why in wrong.items())}\n{log.read_text('utf-8', 'replace').rstrip()}\n", flush=True)
 
     def run_all(waiting, runners):
+        nonlocal waiting_for
         waiting.sort(key=lambda batch: -sum(timings.get(name, UNKNOWN) for name in batch))
 
         def work():
@@ -131,6 +174,7 @@ def main():
                     if not waiting:
                         return
                     batch = waiting.pop(0)
+                    waiting_for = waiting + later
                 run(batch)
 
         threads = [threading.Thread(target=work) for _ in range(runners)]
@@ -139,8 +183,12 @@ def main():
         for one in threads:
             one.join()
 
+    later = [[name] for name in alone]
     run_all(batches_of(beside, timings, options.batch), max(1, options.runners))
-    run_all([[name] for name in alone], 1)
+    todo, later = later, []
+    run_all(todo, 1)
+    with lock:
+        tell("failed" if failed else "passed")
 
     timings.update({name: seconds for name, seconds in took.items() if name not in failed})
     kept.write_text(json.dumps(timings, indent=1, sort_keys=True), "utf-8")
