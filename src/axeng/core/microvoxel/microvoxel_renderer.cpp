@@ -266,6 +266,27 @@ namespace
 	{
 		return format == wgpu::TextureFormat::BGRA8UnormSrgb || format == wgpu::TextureFormat::RGBA8UnormSrgb;
 	}
+
+	// 8-bit 2x2x2 octant occupancy mask (4x4x4 sub-bricks) packed into bits 23..30 of GPU grid entries.
+	std::uint32_t pack_grid_entry(std::uint32_t entry, std::span<const ax::microvoxel::BrickVolume::Brick> bricks) noexcept
+	{
+		if (entry == 0u || (entry & ax::microvoxel::BrickVolume::uniform_flag) != 0u) return entry;
+		if (entry >= (1u << 23)) return entry;
+		const auto& occ{ bricks[entry - 1].occupancy };
+		std::uint32_t m00{}, m01{}, m10{}, m11{};
+		for (int y{}; y < 4; ++y) { m00 |= occ[y * 2]; m01 |= occ[y * 2 + 1]; }
+		for (int y{ 4 }; y < 8; ++y) { m10 |= occ[y * 2]; m11 |= occ[y * 2 + 1]; }
+		std::uint32_t mask{};
+		if (m00 & 0x0f0f0f0fu) mask |= 1u << 0;
+		if (m00 & 0xf0f0f0f0u) mask |= 1u << 1;
+		if (m01 & 0x0f0f0f0fu) mask |= 1u << 2;
+		if (m01 & 0xf0f0f0f0u) mask |= 1u << 3;
+		if (m10 & 0x0f0f0f0fu) mask |= 1u << 4;
+		if (m10 & 0xf0f0f0f0u) mask |= 1u << 5;
+		if (m11 & 0x0f0f0f0fu) mask |= 1u << 6;
+		if (m11 & 0xf0f0f0f0u) mask |= 1u << 7;
+		return entry | (mask << 23u);
+	}
 }
 
 bool ax::microvoxel::Renderer::init(const wgpu::Device& device, const wgpu::Queue& queue, std::uint32_t faceTableBits)
@@ -569,7 +590,9 @@ void ax::microvoxel::Renderer::upload_volume()
 		if (m_volumeStale)
 		{
 			m_gridBuffer = create_buffer(m_device, "Microvoxel grid", (grid.size() + macros.size()) * 4, Storage);
-			m_queue.WriteBuffer(m_gridBuffer, 0, grid.data(), grid.size_bytes());
+			std::vector<std::uint32_t> packedGrid(grid.size());
+			for (std::size_t i{}; i < grid.size(); ++i) packedGrid[i] = pack_grid_entry(grid[i], bricks);
+			m_queue.WriteBuffer(m_gridBuffer, 0, packedGrid.data(), packedGrid.size() * 4);
 			m_queue.WriteBuffer(m_gridBuffer, grid.size_bytes(), macros.data(), macros.size_bytes());
 			const auto cell{ std::max(static_cast<std::uint32_t>(m_settings.voxelsPerMetre * 2.0f), 1u) };
 			m_lightCells = (glm::uvec2{ m_volume->size().x, m_volume->size().z } + cell - 1u) / cell;
@@ -606,7 +629,8 @@ void ax::microvoxel::Renderer::upload_volume()
 		const auto size{ m_volume->size_in_bricks() };
 		for (const auto index : m_volume->dirty())
 		{
-			m_queue.WriteBuffer(m_gridBuffer, index * 4ull, &grid[index], 4);
+			const auto packed{ pack_grid_entry(grid[index], bricks) };
+			m_queue.WriteBuffer(m_gridBuffer, index * 4ull, &packed, 4);
 			const glm::ivec3 brick{ static_cast<int>(index) % size.x, static_cast<int>(index) / size.x / size.z, static_cast<int>(index) / size.x % size.z };
 			const auto macro{ m_volume->macro_index(brick / BrickVolume::macro_bricks) };
 			m_queue.WriteBuffer(m_gridBuffer, (grid.size() + macro) * 4ull, &macros[macro], 4);

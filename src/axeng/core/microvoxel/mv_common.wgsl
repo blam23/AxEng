@@ -190,19 +190,25 @@ fn trace_volume_cut(o: vec3f, direction: vec3f, tMax: f32, cutMode: u32) -> Hit
 			if (brick == 0u || (cutMode == 2u && box_cut_away(b * 8, 8))) { size = 8; }
 			else
 			{
-				let l = vec3u(cell & vec3i(7));
-				let bit = l.x + 8u * (l.z + 8u * l.y);
-				var solid = (brick & uniformBrick) != 0u;
-				if (!solid) { solid = (occupancy[(brick - 1u) * 16u + (bit >> 5u)] & (1u << (bit & 31u))) != 0u; }
-				if (solid && cutMode == 1u) { solid = !cut_cylinder(cell); }
-				else if (solid && cutMode == 2u) { solid = !cut_away(cell); }
-				if (solid)
+				let isUniform = (brick & uniformBrick) != 0u;
+				let oct = u32(((cell.x >> 2) & 1) | (((cell.z >> 2) & 1) << 1) | (((cell.y >> 2) & 1) << 2));
+				if (!isUniform && (brick & (1u << (23u + oct))) == 0u) { size = 4; }
+				else
 				{
-					out.t = t;
-					out.voxel = cell;
-					out.hit = true;
-					out.face = axis * 2u + select(0u, 1u, d[axis] <= 0.0);
-					break;
+					let l = vec3u(cell & vec3i(7));
+					let bit = l.x + 8u * (l.z + 8u * l.y);
+					var solid = isUniform;
+					if (!solid) { solid = (occupancy[((brick & 0x7fffffu) - 1u) * 16u + (bit >> 5u)] & (1u << (bit & 31u))) != 0u; }
+					if (solid && cutMode == 1u) { solid = !cut_cylinder(cell); }
+					else if (solid && cutMode == 2u) { solid = !cut_away(cell); }
+					if (solid)
+					{
+						out.t = t;
+						out.voxel = cell;
+						out.hit = true;
+						out.face = axis * 2u + select(0u, 1u, d[axis] <= 0.0);
+						break;
+					}
 				}
 			}
 		}
@@ -233,7 +239,7 @@ fn volume_solid(voxel: vec3i) -> bool
 	if ((brick & uniformBrick) != 0u) { return true; }
 	let l = vec3u(voxel & vec3i(7));
 	let bit = l.x + 8u * (l.z + 8u * l.y);
-	return (occupancy[(brick - 1u) * 16u + (bit >> 5u)] & (1u << (bit & 31u))) != 0u;
+	return (occupancy[((brick & 0x7fffffu) - 1u) * 16u + (bit >> 5u)] & (1u << (bit & 31u))) != 0u;
 }
 
 fn volume_material(voxel: vec3i) -> u32
@@ -246,7 +252,7 @@ fn volume_material(voxel: vec3i) -> u32
 	if ((brick & uniformBrick) != 0u) { return brick & 255u; }
 	let l = vec3u(voxel & vec3i(7));
 	let index = l.x + 8u * (l.z + 8u * l.y);
-	return (materials[(brick - 1u) * 128u + (index >> 2u)] >> ((index & 3u) * 8u)) & 255u;
+	return (materials[((brick & 0x7fffffu) - 1u) * 128u + (index >> 2u)] >> ((index & 3u) * 8u)) & 255u;
 }
 
 fn model_size(model: u32) -> vec3u
