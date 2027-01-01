@@ -39,7 +39,8 @@ fn splat(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) l
 		let bit = 1u << (c & 31u);
 		if ((atomicOr(&movers[moverBits + (c >> 5u)], bit) & bit) != 0u) { continue; }
 		let m = cell / 8;
-		atomicStore(&movers[u32(m.x + moverMacros.x * (m.z + moverMacros.z * m.y))], 1u);
+		let oct = u32(((cell.x >> 2) & 1) | (((cell.z >> 2) & 1) << 1) | (((cell.y >> 2) & 1) << 2));
+		atomicOr(&movers[u32(m.x + moverMacros.x * (m.z + moverMacros.z * m.y))], 1u << oct);
 		let colour = palette[model_material(part.info.x, index)].colour.rgb * unpack4x8unorm(part.info.z).rgb;
 		atomicStore(&movers[moverColours + c], pack4x8unorm(vec4f(colour, 1.0)));
 	}

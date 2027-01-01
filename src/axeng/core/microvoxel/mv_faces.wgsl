@@ -152,7 +152,9 @@ fn trace_movers(start: vec3f, direction: vec3f, tMax: f32) -> f32
 		if (t > tMax || any(cell < vec3i(0)) || any(cell >= moverCells)) { break; }
 		var size = 1;
 		let m = cell >> vec3u(3u);
-		if (movers[u32(m.x + moverMacros.x * (m.z + moverMacros.z * m.y))] == 0u) { size = 8; }
+		let macroMask = movers[u32(m.x + moverMacros.x * (m.z + moverMacros.z * m.y))];
+		if (macroMask == 0u) { size = 8; }
+		else if ((macroMask & (1u << u32(((cell.x >> 2) & 1) | (((cell.z >> 2) & 1) << 1) | (((cell.y >> 2) & 1) << 2)))) == 0u) { size = 4; }
 		else
 		{
 			let c = u32(cell.x + moverCells.x * (cell.z + moverCells.z * cell.y));
@@ -326,7 +328,8 @@ fn light_faces(@builtin(global_invocation_id) id: vec3u)
 			tMax -= radius * 0.5;
 		}
 		let h = trace_volume(o, d, tMax, false);
-		let mover = trace_movers(o + d * ahead, d, h.t - ahead);
+		var mover = -1.0;
+		if (frame.size.w > 0u && (ray == 1u || !h.hit) && h.t > ahead) { mover = trace_movers(o + d * ahead, d, h.t - ahead); }
 		let blocked = h.hit || mover >= 0.0;
 		if (ray == 0u) { sunShare = select(1.0, 0.0, blocked); }
 		else if (ray == 1u)
