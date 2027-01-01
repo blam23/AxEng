@@ -108,7 +108,8 @@ def main():
         timings = {}
     names = tests_of(exe, options.filter)
     if not names:
-        sys.exit("No test has a name like that.")
+        print("No test has a name like that.")
+        return 1
     lonely = [glob for glob in options.alone.split(":") if glob]
     alone = [name for name in names if any(fnmatch.fnmatchcase(name, glob) for glob in lonely)]
     beside = [name for name in names if name not in set(alone)]
