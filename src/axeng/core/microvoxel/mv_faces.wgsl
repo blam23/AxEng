@@ -56,7 +56,7 @@ struct Light
 @group(1) @binding(7) var<storage, read> listed: array<u32>;
 // A hash of each slot's key, 0 when never used: on their own, so a search reads as little as it can.
 @group(1) @binding(8) var<storage, read_write> checks: array<atomic<u32>>;
-@group(1) @binding(9) var<storage, read> knownChecks: array<u32>;
+@group(1) @binding(9) var<storage, read> knownChecks: array<vec4u>;
 @group(1) @binding(10) var<storage, read_write> smoothFaces: array<Smooth>;
 @group(1) @binding(11) var<storage, read_write> shades: array<Shade>;
 
@@ -85,11 +85,17 @@ fn known_face(key: vec2u) -> u32
 {
 	let first = bucket_of(key);
 	let check = check_of(key);
-	for (var i = first; i < first + bucketSize; i++)
+	let want = vec4u(check);
+	let base = first >> 2u;
+	for (var q = 0u; q < 4u; q++)
 	{
-		let found = knownChecks[i];
-		if (found == check) { return i; }
-		if (found == 0u) { break; }
+		let v = knownChecks[base + q];
+		if (any(v == want))
+		{
+			let lane = select(select(select(3u, 2u, v.z == check), 1u, v.y == check), 0u, v.x == check);
+			return first + q * 4u + lane;
+		}
+		if (any(v == vec4u(0u))) { break; }
 	}
 	return noFace;
 }
