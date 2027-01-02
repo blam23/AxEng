@@ -37,6 +37,28 @@ namespace
 	constexpr unsigned char s_steady_shader[] = {
 #embed "mv_steady.wgsl"
 	};
+	constexpr unsigned char s_sky_shader[] = {
+#embed "mv_sky.wgsl"
+	};
+	// Where something was in the last picture, given the way to it from where the camera was.
+	constexpr std::string_view s_still_view{ R"(
+fn place_before(before: vec3f) -> vec2f
+{
+	return vec2f(dot(before, frame.right.xyz) / frame.previousTangents.x, dot(before, frame.up.xyz) / frame.previousTangents.y)
+		/ dot(before, frame.forward.xyz);
+}
+)" };
+	constexpr std::string_view s_turning_view{ R"(
+struct Axes { forward: vec4f, right: vec4f, up: vec4f };
+@group(2) @binding(0) var<uniform> previousAxes: Axes;
+fn place_before(before: vec3f) -> vec2f
+{
+	let away = dot(before, previousAxes.forward.xyz);
+	// Nowhere in it, if it was behind.
+	if (away <= 0.0) { return vec2f(1e3); }
+	return vec2f(dot(before, previousAxes.right.xyz) / frame.previousTangents.x, dot(before, previousAxes.up.xyz) / frame.previousTangents.y) / away;
+}
+)" };
 	constexpr unsigned char s_tilt_shader[] = {
 #embed "mv_tilt.wgsl"
 	};
@@ -130,6 +152,16 @@ namespace
 		descriptor.nextInChain = &wgsl;
 		descriptor.label = label;
 		return device.CreateShaderModule(&descriptor);
+	}
+
+	wgpu::ComputePipeline create_compute(const wgpu::Device& device, const wgpu::ShaderModule& shader, const wgpu::PipelineLayout& layout, const char* entry, const char* label)
+	{
+		wgpu::ComputePipelineDescriptor descriptor{};
+		descriptor.label = label;
+		descriptor.layout = layout;
+		descriptor.compute.module = shader;
+		descriptor.compute.entryPoint = entry;
+		return device.CreateComputePipeline(&descriptor);
 	}
 
 	std::string joined(std::initializer_list<std::string_view> parts)
@@ -375,12 +407,7 @@ bool ax::microvoxel::Renderer::init(const wgpu::Device& device, const wgpu::Queu
 
 	const auto compute{ [&device](const wgpu::ShaderModule& shader, const wgpu::PipelineLayout& layout, const char* entry, const char* timing)
 	{
-		wgpu::ComputePipelineDescriptor descriptor{};
-		descriptor.label = timing;
-		descriptor.layout = layout;
-		descriptor.compute.module = shader;
-		descriptor.compute.entryPoint = entry;
-		return ComputePass{ device.CreateComputePipeline(&descriptor), timing };
+		return ComputePass{ create_compute(device, shader, layout, entry, timing), timing };
 	} };
 	const auto common{ text(s_common) };
 	m_splat = compute(create_shader(device, joined({ common, text(s_splat_shader) }), "Microvoxel splat"),
@@ -399,7 +426,7 @@ bool ax::microvoxel::Renderer::init(const wgpu::Device& device, const wgpu::Queu
 	m_light = compute(pixels, knownLayout, "light_faces", "GPU ms: mv light rays");
 	m_filterNear = compute(pixels, knownLayout, "filter_near", "GPU ms: mv filter");
 	m_filterFar = compute(pixels, knownLayout, "filter_far", "GPU ms: mv filter");
-	m_steady = compute(create_shader(device, joined({ common, text(s_steady_shader) }), "Microvoxel steady"),
+	m_steady = compute(create_shader(device, joined({ common, s_still_view, text(s_steady_shader) }), "Microvoxel steady"),
 		create_pipeline_layout(device, { m_sceneLayout, m_steadyLayout }), "steady", "GPU ms: mv anti-aliasing");
 	m_warp = compute(create_shader(device, joined({ common, text(s_warp_shader) }), "Microvoxel warp"),
 		create_pipeline_layout(device, { m_sceneLayout, m_warpLayout }), "warp", "GPU ms: mv shocks");
@@ -808,7 +835,7 @@ void ax::microvoxel::Renderer::upload_frame(const Target& target)
 	ZoneScopedN("Microvoxel::upload_frame");
 	const auto& settings{ m_settings };
 	const auto forward{ glm::normalize(m_view.forward) };
-	const auto right{ glm::normalize(glm::cross(forward, glm::vec3{ 0.0f, 1.0f, 0.0f })) };
+	const auto right{ glm::normalize(glm::cross(forward, m_view.up)) };
 	const auto up{ glm::cross(right, forward) };
 	const float tanY{ std::tan(m_view.verticalFov * 0.5f) }, tanX{ tanY * static_cast<float>(target.width) / static_cast<float>(target.height) };
 	std::erase_if(m_edits, [this](const Edit& edit) { return edit.until < m_frame; });
@@ -842,7 +869,7 @@ void ax::microvoxel::Renderer::upload_frame(const Target& target)
 	frame.volume = { glm::uvec3{ m_volume->size() }, static_cast<std::uint32_t>(m_volume->grid().size()) };
 	// The coarse grid is about 12.5 cm a cell, round where the view meets the ground.
 	const int cell{ std::max(static_cast<int>(std::lround(settings.voxelsPerMetre / 8.0f)), 1) };
-	const auto ground{ m_view.position + forward * ((settings.fogBase - m_view.position.y) / std::min(forward.y, -0.1f)) };
+	const auto ground{ m_view.middle ? *m_view.middle : m_view.position + forward * ((settings.fogBase - m_view.position.y) / std::min(forward.y, -0.1f)) };
 	auto origin{ glm::ivec3{ glm::floor(ground) } / cell - s_mover_cells / 2 };
 	origin.y = static_cast<int>(settings.fogBase) / cell - 12;
 	frame.movers = { origin / 8 * 8 * cell, cell };
@@ -912,6 +939,32 @@ void ax::microvoxel::Renderer::upload_frame(const Target& target)
 
 	m_previousCamera = m_view.position;
 	m_previousTangents = { tanX, tanY };
+	if (!settings.viewTurns) { m_previousAxes.reset(); return; }
+	const std::array axes{ frame.forward, frame.right, frame.up };
+	make_turning();
+	const auto before{ m_previousAxes.value_or(axes) };
+	m_queue.WriteBuffer(m_axesBuffer, 0, before.data(), sizeof before);
+	m_previousAxes = axes;
+}
+
+void ax::microvoxel::Renderer::make_sky()
+{
+	if (m_sky.pipeline) return;
+	ZoneScopedN("Microvoxel::make_sky");
+	constexpr const char* s_timing{ "GPU ms: mv sky" };
+	const auto shader{ create_shader(m_device, joined({ text(s_common), text(s_face_shader), text(s_mark_shader), text(s_pixel_shader), text(s_sky_shader) }), "Microvoxel sky") };
+	m_sky = { create_compute(m_device, shader, create_pipeline_layout(m_device, { m_sceneLayout, m_knownLayout, m_composeLayout }), "show_sky", s_timing), s_timing };
+}
+
+void ax::microvoxel::Renderer::make_turning()
+{
+	if (m_steadyTurning.pipeline) return;
+	ZoneScopedN("Microvoxel::make_turning");
+	m_axesLayout = create_layout(m_device, "Microvoxel axes", { buffer_entry(0, wgpu::BufferBindingType::Uniform) });
+	m_axesBuffer = create_buffer(m_device, "Microvoxel axes", 3 * sizeof(glm::vec4), wgpu::BufferUsage::Uniform);
+	m_axesGroup = create_group(m_device, m_axesLayout, "Microvoxel axes", { bind(0, m_axesBuffer) });
+	const auto shader{ create_shader(m_device, joined({ text(s_common), s_turning_view, text(s_steady_shader) }), "Microvoxel steady, turning") };
+	m_steadyTurning = { create_compute(m_device, shader, create_pipeline_layout(m_device, { m_sceneLayout, m_steadyLayout, m_axesLayout }), "steady", m_steady.timing), m_steady.timing };
 }
 
 void ax::microvoxel::Renderer::resize(std::uint32_t width, std::uint32_t height)
@@ -1021,7 +1074,7 @@ void ax::microvoxel::Renderer::encode(wgpu::CommandEncoder& encoder, const Targe
 	if (m_modelsStale) upload_models();
 	if (m_paletteStale) m_queue.WriteBuffer(m_paletteBuffer, 0, m_palette.data(), sizeof m_palette);
 	m_paletteStale = false;
-	const float scale{ std::clamp(m_settings.renderScale, 0.4f, 1.0f) };
+	const float scale{ std::clamp(m_settings.renderScale, 0.4f, 2.0f) };
 	const auto scaled{ [scale](std::uint32_t side) { return std::max(static_cast<std::uint32_t>(std::lround(static_cast<float>(side) * scale)), 1u); } };
 	resize(scaled(target.width), scaled(target.height));
 	if (m_groupsStale) create_scene_groups();
@@ -1114,8 +1167,14 @@ void ax::microvoxel::Renderer::encode(wgpu::CommandEncoder& encoder, const Targe
 	dispatch(m_filterFar, m_knownGroup, nullptr, { 0, 0 });
 	if (m_settings.fogDensity > 0.0f && m_settings.fogSteps > 0) dispatch(m_scatter, m_knownGroup, &m_scatterGroup, fogTiles);
 	dispatch(m_compose, m_knownGroup, &m_composeGroup, tiles);
+	if (m_settings.showSky && m_settings.debugView == DebugView::None)
+	{
+		make_sky();
+		dispatch(m_sky, m_knownGroup, &m_composeGroup, tiles);
+	}
 	const bool steady{ m_settings.temporalAntiAliasing };
-	if (steady) dispatch(m_steady, m_steadyGroups[m_flip], nullptr, tiles);
+	if (steady && m_settings.viewTurns) dispatch(m_steadyTurning, m_steadyGroups[m_flip], &m_axesGroup, tiles);
+	else if (steady) dispatch(m_steady, m_steadyGroups[m_flip], nullptr, tiles);
 	m_hasHistory = steady;
 	const bool warped{ steady && (!m_shocks.empty() || m_settings.heatHaze > 0.0f) };
 	if (warped) dispatch(m_warp, m_warpGroups[m_flip], nullptr, tiles);

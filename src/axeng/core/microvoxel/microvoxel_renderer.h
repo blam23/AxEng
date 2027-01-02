@@ -126,6 +126,10 @@ namespace ax::microvoxel
 		glm::vec3 position{};	// voxels
 		glm::vec3 forward{ 0.0f, -1.0f, 0.0f };
 		float verticalFov{ 0.42f };	// radians
+		glm::vec3 up{ 0.0f, 1.0f, 0.0f };	// anything else leans the picture
+		// Parts block and bounce light for some way round this. Without it, round where the view meets the ground, which is no use
+		// for one that looks along the ground or up.
+		std::optional<glm::vec3> middle{};
 	};
 
 	enum class DebugView : std::uint32_t { None, Light, Colour, Faces, MissingFaces };
@@ -190,7 +194,7 @@ namespace ax::microvoxel
 		float frameSeconds{ 1.0f / 60.0f };	// how far particles move each frame
 		float particleGravity{ 220.0f };	// voxels a second, each second
 		bool temporalAntiAliasing{ true };
-		// The picture is drawn at this fraction of the target's size in each direction (0.4 to 1), and scaled up as it is tone mapped.
+		// The picture is drawn at this fraction of the target's size in each direction (0.4 to 2), and scaled as it is tone mapped.
 		float renderScale{ 1.0f };
 		// Each face is lit and filtered once in this many frames (1 to 4). One that has just come into view is lit at once.
 		std::uint32_t lightInterval{ 1 };
@@ -202,6 +206,11 @@ namespace ax::microvoxel
 		float vignette{};	// darkens the corners, 0 to 1
 		glm::vec3 shadowTint{ 1.0f };	// split-tone multiplier for darker areas
 		glm::vec3 highlightTint{ 1.0f };	// split-tone multiplier for brighter areas
+		// Shows the sky where nothing is seen, in place of `background`, for views that look past the edge of the volume or up.
+		// Nothing of it is made before it is asked for.
+		bool showSky{};
+		// Anti-aliasing follows a view that turns as well as one that moves. Nothing of it is made before it is asked for.
+		bool viewTurns{};
 		float heatHaze{};	// 0 to 1: rising air shimmer above hot emissive surfaces
 		// Sharp along a band across the picture and softer above and below it, so that everything looks small. All of these are
 		// shares of the picture's height. No blur, no cost.
@@ -301,6 +310,8 @@ namespace ax::microvoxel
 		void resize(std::uint32_t width, std::uint32_t height);
 		void create_scene_groups();
 		void create_target_groups();
+		void make_sky();
+		void make_turning();
 		wgpu::RenderPipeline tonemap_pipeline(wgpu::TextureFormat, std::uint32_t samples);
 
 		wgpu::Device m_device{};
@@ -348,13 +359,14 @@ namespace ax::microvoxel
 		bool m_hasHistory{};
 		glm::vec3 m_previousCamera{};
 		glm::vec2 m_previousTangents{};
+		std::optional<std::array<glm::vec4, 3>> m_previousAxes{};	// forward, right and up; only kept while the view turns
 		std::uint32_t m_width{}, m_height{}, m_partCount{};
 		std::uint32_t m_flip{};
 
 		gpu::TrackedBuffer m_frameBuffer, m_paletteBuffer, m_gridBuffer, m_occupancyBuffer, m_materialBuffer, m_modelBuffer;
 		std::array<gpu::TrackedBuffer, 2> m_partBuffers;
 		gpu::TrackedBuffer m_moverBuffer, m_lightBuffer, m_lightCellBuffer, m_markBuffer, m_markCellBuffer, m_checkBuffer, m_keyBuffer, m_faceBuffer, m_smoothBuffer, m_shadeBuffer, m_visibleBuffer, m_indirectBuffer;
-		gpu::TrackedBuffer m_tonemapBuffer, m_exposureBuffer, m_particleBuffer, m_particleStepBuffer;
+		gpu::TrackedBuffer m_tonemapBuffer, m_exposureBuffer, m_particleBuffer, m_particleStepBuffer, m_axesBuffer;
 
 		gpu::TrackedTexture m_partKeys, m_partDepth, m_tileStyled, m_seenKeys, m_seenDistance, m_fog, m_colour, m_tilted;
 		bool m_canTilt{};	// whether m_tilted is there: it is only made once it is wanted
@@ -363,16 +375,16 @@ namespace ax::microvoxel
 		wgpu::Sampler m_sampler{};
 
 		wgpu::BindGroupLayout m_sceneLayout{}, m_splatLayout{}, m_faceLayout{}, m_knownLayout{}, m_steadyLayout{}, m_postLayout{}, m_tonemapLayout{};
-		wgpu::BindGroupLayout m_seeLayout{}, m_collectLayout{}, m_scatterLayout{}, m_composeLayout{}, m_particleMoveLayout{}, m_particleDrawLayout{}, m_warpLayout{}, m_tiltLayout{};
+		wgpu::BindGroupLayout m_seeLayout{}, m_collectLayout{}, m_scatterLayout{}, m_composeLayout{}, m_particleMoveLayout{}, m_particleDrawLayout{}, m_warpLayout{}, m_tiltLayout{}, m_axesLayout{};
 		std::array<wgpu::BindGroup, 2> m_sceneGroups{}, m_steadyGroups{}, m_warpGroups{};
 		std::array<wgpu::BindGroup, 3> m_tiltGroups{};
 		wgpu::BindGroup m_tiltFillGroup{};
-		wgpu::BindGroup m_splatGroup{}, m_faceGroup{}, m_knownGroup{}, m_seeGroup{}, m_collectGroup{}, m_scatterGroup{}, m_composeGroup{}, m_particleMoveGroup{}, m_particleDrawGroup{};
+		wgpu::BindGroup m_splatGroup{}, m_faceGroup{}, m_knownGroup{}, m_seeGroup{}, m_collectGroup{}, m_scatterGroup{}, m_composeGroup{}, m_particleMoveGroup{}, m_particleDrawGroup{}, m_axesGroup{};
 		std::vector<wgpu::BindGroup> m_downGroups{}, m_upGroups{};
 		std::array<wgpu::BindGroup, 3> m_tonemapGroups{};
 
 		wgpu::RenderPipeline m_partPipeline{}, m_particlePipeline{}, m_bloomFirst{}, m_bloomDown{}, m_bloomUp{};
-		ComputePass m_moveParticles{}, m_splat{}, m_see{}, m_seeCut{}, m_seeBoxCut{}, m_collect{}, m_sizeDispatch{}, m_light{}, m_filterNear{}, m_filterFar{}, m_scatter{}, m_compose{}, m_steady{}, m_warp{}, m_tilt{}, m_tiltFill{};
+		ComputePass m_moveParticles{}, m_splat{}, m_see{}, m_seeCut{}, m_seeBoxCut{}, m_collect{}, m_sizeDispatch{}, m_light{}, m_filterNear{}, m_filterFar{}, m_scatter{}, m_compose{}, m_steady{}, m_warp{}, m_tilt{}, m_tiltFill{}, m_sky{}, m_steadyTurning{};
 		wgpu::ShaderModule m_tonemapShader{};
 		wgpu::PipelineLayout m_tonemapPipelineLayout{};
 		struct TonemapPipeline

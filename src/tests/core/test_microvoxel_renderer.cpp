@@ -6,7 +6,9 @@
 
 #include <glm/gtc/matrix_transform.hpp>
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstring>
 #include <memory>
 #include <string>
@@ -736,4 +738,78 @@ TEST_F(MicrovoxelRendererTest, SeveralPlacesCanBeCutOpen)
 	EXPECT_FALSE(red(21.0f));
 	EXPECT_FALSE(red(43.0f));
 	EXPECT_TRUE(red(32.0f));
+}
+
+TEST_F(MicrovoxelRendererTest, TheViewMayLean)
+{
+	volume.fill({ 42, 7, 28 }, { 50, 8, 36 }, s_red);
+	render(2);
+	const auto red{ [this](std::uint32_t x, std::uint32_t y) { const auto* p{ &pixels[(y * s_size + x) * 4] }; return p[0] > p[1] * 2; } };
+	constexpr std::uint32_t s_middle{ s_size / 2 }, s_out{ 35 };
+	EXPECT_TRUE(red(s_middle + s_out, s_middle));
+	EXPECT_FALSE(red(s_middle, s_middle - s_out));
+	// What was to the right is at the top.
+	renderer->view().up = { 1.0f, 0.0f, 0.0f };
+	render(2);
+	EXPECT_FALSE(red(s_middle + s_out, s_middle));
+	EXPECT_TRUE(red(s_middle, s_middle - s_out));
+}
+
+TEST_F(MicrovoxelRendererTest, TheSkyIsOnlyShownWhereNothingIs)
+{
+	auto& settings{ renderer->settings() };
+	settings.skyTop = { 0.0f, 0.0f, 0.6f };
+	settings.skyHorizon = { 0.5f, 0.3f, 0.1f };
+	settings.sunDirection = { 0.0f, 1.0f, 1.0f };
+	renderer->view() = { .position = { 32.0f, 12.0f, 60.0f }, .forward = { 0.0f, 0.0f, -1.0f }, .verticalFov = 1.4f };
+	const auto at_row{ [this](std::uint32_t y) { const auto* p{ &pixels[(y * s_size + s_size / 2) * 4] }; return Colour{ p[0], p[1], p[2] }; } };
+	render();
+	EXPECT_LT(at_row(4).sum(), 6);
+	const auto ground{ at_row(s_size - 8) };
+	settings.showSky = true;
+	render();
+	EXPECT_GT(at_row(4).b, at_row(s_size / 2 - 3).b) << "blue above";
+	EXPECT_GT(at_row(s_size / 2 - 3).r, at_row(s_size / 2 - 3).b + 20) << "and not at the horizon";
+	EXPECT_NEAR(at_row(s_size - 8).sum(), ground.sum(), 12);
+	// With everything else there is, without errors.
+	settings.clouds = settings.stars = settings.rain = 1.0f;
+	settings.temporalAntiAliasing = true;
+	render();
+	settings.showSky = false;
+	render(4);
+	EXPECT_LT(at_row(4).sum(), 6);
+}
+
+TEST_F(MicrovoxelRendererTest, ATurningViewStaysSharp)
+{
+	for (int z{}; z < 64; ++z) for (int x{}; x < 64; ++x) if ((x / 2 + z / 2) % 2) volume.fill({ x, 7, z }, { x + 1, 8, z + 1 }, s_red);
+	auto& settings{ renderer->settings() };
+	settings.temporalAntiAliasing = true;
+	settings.debugView = DebugView::Colour;
+	const auto look{ [&](float turn) { renderer->view() = { .position = { 32.0f, 40.0f, 32.0f }, .forward = { std::sin(turn) * 0.7f, -0.7f, std::cos(turn) * 0.7f }, .verticalFov = 0.6f }; } };
+	constexpr float s_turn{ 0.011f };
+	look(s_turn * 24.0f);
+	render(40);
+	const auto still{ pixels };
+	const auto off{ [&](bool turns)
+	{
+		settings.viewTurns = turns;
+		renderer->reset_history();
+		for (int i{}; i <= 24; ++i) { look(s_turn * static_cast<float>(i)); render(1); }
+		double sum{};
+		for (std::size_t i{}; i < pixels.size(); ++i) sum += std::abs(static_cast<int>(pixels[i]) - static_cast<int>(still[i]));
+		return sum;
+	} };
+	const double before{ off(false) };
+	EXPECT_LT(off(true), before * 0.7);
+	// A view that stands still is the same either way, where the jitter is at the same place: it repeats every 8 frames.
+	look(s_turn * 24.0f);
+	settings.viewTurns = false;
+	render(160);
+	const auto ordinary{ pixels };
+	settings.viewTurns = true;
+	render(160);
+	int most{};
+	for (std::size_t i{}; i < pixels.size(); ++i) most = std::max(most, std::abs(static_cast<int>(pixels[i]) - static_cast<int>(ordinary[i])));
+	EXPECT_LE(most, 2);
 }

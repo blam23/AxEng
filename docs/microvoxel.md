@@ -101,6 +101,8 @@ proportion to what it gives. Where a cell's lights change quickly, faces remembe
   gathered on the bed there, and foam that laps at its edges and, when it is rough, breaks on the crests. `Settings::current` is the way it
   drifts, and `surfGlow` lets the foam shine by itself. Everything goes by whole voxels, so it moves as the rest of the world is built.
 - `Settings::clouds` and `Settings::stars` are in the sky for whatever mirrors it, and light nothing. Clouds shade the ground and the fog as they drift.
+- `Settings::showSky` shows that sky, with its clouds, stars and sun, wherever nothing is seen, instead of the plain `background`. Its pass is
+  only made once it is asked for.
 - `Settings::wetness` darkens level ground and fills its hollows with puddles, with drops falling in them.
 
 ### Tilt-shift
@@ -115,7 +117,8 @@ behind, and needs it to be on. It costs nothing while there are none.
 
 ### Spending less
 - `Settings::renderScale` draws the picture smaller than the target and scales it up as it is tone mapped. It saves on whatever goes by the
-  pixel, and on faces too once they are smaller than one. What is drawn over the scene stays sharp.
+  pixel, and on faces too once they are smaller than one. What is drawn over the scene stays sharp. Up to 2 it does the opposite, for
+  pictures with finer edges.
 - `Settings::lightInterval` lights and filters each face once in so many frames. These are most of the cost of a frame, and a face just come
   into view does not wait. Light then trails what moves by a few frames more.
 - `Settings::settledInterval` lets faces of the volume wait so many times longer once their light has settled: nothing sudden in the lights near by, and no
@@ -131,7 +134,8 @@ behind, and needs it to be on. It costs nothing while there are none.
   the next, for a hole with rounded sides, and what it lays bare is shown as a section: its own colours in layers, lit by
   `sectionLight` and darker towards `sectionLow`. `HeightMask::cuts` says whether a point has been cut away.
 - A volume may be up to 1024 voxels high.
-- The view may move and zoom freely. If it turns, call `reset_history`.
+- The view may move and zoom freely. If it turns, set `Settings::viewTurns`, or call `reset_history` at every turn. `View::up` leans it.
+- A view that looks along the ground or up wants `View::middle`, as parts only block and bounce light within some way of it.
 - The face table must hold the faces in view with room to spare: a few hundred thousand at 1440p. Past that, faces are
   drawn with plain ambient light (`DebugView::MissingFaces` shows them).
 - It needs 14 storage buffers a shader stage, more than WebGPU's default of 8, so it does not run in every browser.
@@ -166,4 +170,4 @@ Transparent materials, automatic exposure, and light reuse between neighbouring 
 - `test_microvoxel.cpp`: random edits against a plain map, storage, hashes, carving and hardness, dirty lists.
 - `test_interface_voxels.cpp` (needs a D3D12 device): each kind of piece, stacking by z in one stretch and several, clipping.
 - `test_microvoxel_renderer.cpp` (needs a D3D12 device): shadows from the volume and from parts, edits, buffer growth,
-  turned and hidden parts, lights and walls, light off what is out of the picture, shocks, rain and ripples, cutting away, and every effect and debug view without GPU errors.
+  turned and hidden parts, lights and walls, light off what is out of the picture, shocks, rain and ripples, cutting away, leaning and turning views, the sky, and every effect and debug view without GPU errors.

@@ -1,5 +1,5 @@
-// Temporal anti-aliasing. A point's place last frame needs only the camera's step (views do not turn between frames) and,
-// on a part, the part's last transform.
+// Temporal anti-aliasing. A point's place last frame needs only the camera's step, on a part the part's last transform, and
+// which way the camera looked: see place_before in the renderer, which has one for views that turn and one for those that do not.
 
 @group(1) @binding(0) var<storage, read> previousParts: array<Part>;
 @group(1) @binding(1) var seenKeys: texture_2d<u32>;
@@ -53,8 +53,7 @@ fn steady(@builtin(global_invocation_id) id: vec3u)
 		if (previousParts[index].info.y == parts[index].info.y) { p = part_point(previousParts[index], to_part_point(parts[index], p)); }
 	}
 	let before = p - frame.previousCamera.xyz;
-	let beforeNdc = vec2f(dot(before, frame.right.xyz) / frame.previousTangents.x, dot(before, frame.up.xyz) / frame.previousTangents.y)
-		/ dot(before, frame.forward.xyz);
+	let beforeNdc = place_before(before);
 	let motion = (ndc - beforeNdc) * vec2f(0.5, -0.5);
 	let uv = (vec2f(id.xy) + 0.5) / size - motion;
 	var out = now;
