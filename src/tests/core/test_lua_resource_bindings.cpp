@@ -319,6 +319,11 @@ TEST(LuaResourceBindings, FontsAreLoadedFromTheirBytes)
 		"assert(font.baseline > 0 and font.space_advance > 0 and font.glyph_padding > 0)\n"
 		"local again = app.res.load_sdf_font('test', '')\n"
 		"assert(again.valid and again.ptr == font.ptr and again.glyphs[77].advance == wide.advance)\n"
+		"assert(font.missing_glyph == string.byte('?'))\n"
+		"local builtin = app.res.builtin_font_data()\n"
+		"assert(#builtin > 0)\n"
+		"local sparse = app.res.load_sdf_font('sparse', builtin, { codepoints = { 32, 63, { 0x00E9, 0x00EA }, { 0x0410, 0x0412 } }, atlas_width = 512 })\n"
+		"assert(sparse.valid and sparse.width == 512 and sparse.glyphs[0x00E9].width > 0 and sparse.glyphs[0x0410].width > 0 and sparse.glyphs[65] == nil)\n"
 		"assert(not app.res.load_sdf_font('broken', 'not a font').valid)\n"
 		"return 0"
 	};

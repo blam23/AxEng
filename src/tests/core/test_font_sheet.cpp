@@ -3,6 +3,8 @@
 #include "axeng/core/msdf_font.h"
 #include "axeng/core/sdf_font.h"
 
+#include <array>
+
 #include <gtest/gtest.h>
 
 TEST(SdfFont, GeneratesDistanceFieldGlyphsWithBitmapFontMetrics)
@@ -14,8 +16,9 @@ TEST(SdfFont, GeneratesDistanceFieldGlyphsWithBitmapFontMetrics)
 	ax::SdfFont highResolutionFont{};
 	ASSERT_EQ(ax::generate_sdf_font(fontData, highResolutionFont, 64.0f, 11), ax::Error::Success);
 	EXPECT_FLOAT_EQ(highResolutionFont.texelScale, ax::sdf_font_reference_height / 64.0f);
-	EXPECT_FLOAT_EQ(highResolutionFont.glyphs['A' - ax::font_first_codepoint].advance,
-		font.glyphs['A' - ax::font_first_codepoint].advance);
+	ASSERT_NE(highResolutionFont.find_glyph('A'), nullptr);
+	ASSERT_NE(font.find_glyph('A'), nullptr);
+	EXPECT_FLOAT_EQ(highResolutionFont.find_glyph('A')->advance, font.find_glyph('A')->advance);
 	ax::SdfFont thickenedFont{};
 	ASSERT_EQ(ax::generate_sdf_font(fontData, thickenedFont, ax::sdf_font_pixel_height,
 		ax::sdf_font_spread, 0.5f), ax::Error::Success);
@@ -34,19 +37,21 @@ TEST(SdfFont, GeneratesDistanceFieldGlyphsWithBitmapFontMetrics)
 	};
 	for (size_t i{}; i < ax::font_glyph_count; ++i)
 	{
-		const auto& glyph{ font.glyphs[i] };
-		EXPECT_NEAR(glyph.advance, sheet.glyphs[i].advance, 1e-3f);
-		EXPECT_LE(static_cast<uint32_t>(glyph.x) + glyph.width, font.width);
-		EXPECT_LE(static_cast<uint32_t>(glyph.y) + glyph.height, font.height);
+		const auto* const glyph{ font.find_glyph(static_cast<uint32_t>(ax::font_first_codepoint + i)) };
+		ASSERT_NE(glyph, nullptr);
+		EXPECT_NEAR(glyph->advance, sheet.glyphs[i].advance, 1e-3f);
+		EXPECT_LE(static_cast<uint32_t>(glyph->x) + glyph->width, font.width);
+		EXPECT_LE(static_cast<uint32_t>(glyph->y) + glyph->height, font.height);
 	}
 
-	EXPECT_EQ(font.glyphs[' ' - ax::font_first_codepoint].width, 0);
+	ASSERT_NE(font.find_glyph(' '), nullptr);
+	EXPECT_EQ(font.find_glyph(' ')->width, 0);
 	// The stem of an "I" is inside (above the 128 edge value); the padded corner is outside.
-	const auto& bar{ font.glyphs['I' - ax::font_first_codepoint] };
+	const auto& bar{ *font.find_glyph('I') };
 	ASSERT_GT(bar.width, 2 * ax::sdf_font_spread);
 	EXPECT_GT(distance(bar.x + bar.width / 2, bar.y + bar.height / 2), 128);
 	EXPECT_LT(distance(bar.x, bar.y), 128);
-	const auto& thickenedBar{ thickenedFont.glyphs['I' - ax::font_first_codepoint] };
+	const auto& thickenedBar{ *thickenedFont.find_glyph('I') };
 	bool changedDistance{};
 	for (uint32_t y{}; y < bar.height; ++y)
 	{
@@ -71,6 +76,33 @@ TEST(SdfFont, GeneratesDistanceFieldGlyphsWithBitmapFontMetrics)
 	EXPECT_GT(partial, 4u);
 }
 
+TEST(SdfFont, SupportsSparseUnicodeCodepointsAndAtlasWidth)
+{
+	const auto fontData{ ax::main_font_data() };
+	constexpr std::array<uint32_t, 6> codepoints{ ' ', 'A', 0x00E9u, 0x0142u, 0x0414u, 0x044Fu };
+	ax::SdfFontOptions options{};
+	options.codepoints = codepoints;
+	options.atlasWidth = 512;
+
+	ax::SdfFont font{};
+	ASSERT_EQ(ax::generate_sdf_font(fontData, font, ax::sdf_font_pixel_height, ax::sdf_font_spread, 0.0f, options),
+		ax::Error::Success);
+	EXPECT_EQ(font.width, 512u);
+	EXPECT_EQ(font.glyphs.size(), codepoints.size());
+	EXPECT_EQ(font.find_glyph('B'), nullptr);
+	for (const uint32_t cp : codepoints)
+	{
+		const auto* const glyph{ font.find_glyph(cp) };
+		ASSERT_NE(glyph, nullptr);
+		EXPECT_GT(glyph->advance, 0.0f);
+		if (cp != ' ')
+		{
+			EXPECT_GT(glyph->width, 0u);
+			EXPECT_GT(glyph->height, 0u);
+		}
+	}
+}
+
 TEST(MsdfFont, GeneratesDistanceFieldGlyphsWithBitmapFontMetrics)
 {
 	const auto fontData{ ax::main_font_data() };
@@ -86,13 +118,14 @@ TEST(MsdfFont, GeneratesDistanceFieldGlyphsWithBitmapFontMetrics)
 
 	for (size_t i{}; i < ax::font_glyph_count; ++i)
 	{
-		const auto& glyph{ font.glyphs[i] };
-		EXPECT_NEAR(glyph.advance, sheet.glyphs[i].advance, 1e-3f);
-		EXPECT_LE(static_cast<uint32_t>(glyph.x) + glyph.width, font.width);
-		EXPECT_LE(static_cast<uint32_t>(glyph.y) + glyph.height, font.height);
+		const auto* const glyph{ font.find_glyph(static_cast<uint32_t>(ax::font_first_codepoint + i)) };
+		ASSERT_NE(glyph, nullptr);
+		EXPECT_NEAR(glyph->advance, sheet.glyphs[i].advance, 1e-3f);
+		EXPECT_LE(static_cast<uint32_t>(glyph->x) + glyph->width, font.width);
+		EXPECT_LE(static_cast<uint32_t>(glyph->y) + glyph->height, font.height);
 	}
 
-	const auto& stem{ font.glyphs['I' - ax::font_first_codepoint] };
+	const auto& stem{ *font.find_glyph('I') };
 	ASSERT_GT(stem.width, 2u * static_cast<uint32_t>(ax::msdf_font_spread));
 	const auto sample = [&font](uint32_t x, uint32_t y, size_t channel)
 	{
@@ -108,6 +141,32 @@ TEST(MsdfFont, GeneratesDistanceFieldGlyphsWithBitmapFontMetrics)
 	auto invalidSettings{ ax::MsdfFontSettings{} };
 	invalidSettings.spread = 0;
 	EXPECT_EQ(ax::generate_msdf_font(fontData, font, invalidSettings), ax::Error::InvalidTexture);
+}
+
+TEST(MsdfFont, SupportsSparseUnicodeCodepoints)
+{
+	const auto fontData{ ax::main_font_data() };
+	constexpr std::array<uint32_t, 5> codepoints{ ' ', 0x00F1u, 0x0105u, 0x0416u, 0x0436u };
+	ax::MsdfFontSettings settings{};
+	settings.codepoints = codepoints;
+	settings.atlasWidth = 1024;
+
+	ax::SdfFont font{};
+	ASSERT_EQ(ax::generate_msdf_font(fontData, font, settings), ax::Error::Success);
+	EXPECT_EQ(font.width, 1024u);
+	EXPECT_EQ(font.glyphs.size(), codepoints.size());
+	EXPECT_EQ(font.find_glyph('A'), nullptr);
+	for (const uint32_t cp : codepoints)
+	{
+		const auto* const glyph{ font.find_glyph(cp) };
+		ASSERT_NE(glyph, nullptr);
+		EXPECT_GT(glyph->advance, 0.0f);
+		if (cp != ' ')
+		{
+			EXPECT_GT(glyph->width, 0u);
+			EXPECT_GT(glyph->height, 0u);
+		}
+	}
 }
 
 TEST(FontSheet, GeneratesRegularAndBoldAsciiGlyphs)

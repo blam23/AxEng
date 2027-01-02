@@ -1,5 +1,6 @@
 #include "axeng/core/lua/bindings/lua_resource_bindings.h"
 #include "axeng/core/application.h"
+#include "axeng/core/font_data.h"
 #include "axeng/core/font_sheet.h"
 #include "axeng/core/msdf_font.h"
 #include "axeng/core/lua/bindings/lua_texture_bindings.h"
@@ -46,6 +47,7 @@ void ax::lua::bindings::setup_resource_bindings(ax::Application& app, sol::state
 			texture["baseline"] = app.m_fontSheet.baseline;
 			texture["line_height"] = app.m_fontSheet.lineHeight;
 			texture["space_advance"] = app.m_fontSheet.glyphs[0].advance;
+			texture["missing_glyph"] = static_cast<int>('?');
 		};
 
 		if (app.m_atlasTexture == nullptr)
@@ -169,13 +171,16 @@ void ax::lua::bindings::setup_resource_bindings(ax::Application& app, sol::state
 				}
 
 				auto glyphs{ state.create_table() };
-				for (size_t index{}; index < font_glyph_count; ++index)
+				for (const auto& [codepoint, glyph] : font.glyphs)
 				{
-					const auto& glyph{ font.glyphs[index] };
-					glyphs[static_cast<int>(font_first_codepoint + index)] = state.create_table_with(
+					glyphs[static_cast<lua_Integer>(codepoint)] = state.create_table_with(
 						"x", glyph.x, "y", glyph.y, "width", glyph.width, "height", glyph.height,
 						"x_offset", glyph.xOffset, "y_offset", glyph.yOffset, "advance", glyph.advance);
 				}
+				const auto* const space{ font.find_glyph(' ') };
+				const int missingGlyph{ font.find_glyph(0xFFFDu) != nullptr
+					? 0xFFFD
+					: (font.find_glyph('?') != nullptr ? static_cast<int>('?') : 0) };
 				ret["valid"] = true;
 				ret["sdf"] = true;
 				ret["ptr"] = text;
@@ -186,27 +191,97 @@ void ax::lua::bindings::setup_resource_bindings(ax::Application& app, sol::state
 				ret["glyphs"] = glyphs;
 				ret["baseline"] = font.baseline;
 				ret["line_height"] = font.lineHeight;
-				ret["space_advance"] = font.glyphs[0].advance;
+				ret["space_advance"] = space != nullptr ? space->advance : 0.0f;
 				ret["texel_scale"] = font.texelScale;
 				// Glyph rectangles include the distance field's spread on every side, in reference pixels.
-				ret["glyph_padding"] = static_cast<float>(msdf_font_spread) * font.texelScale;
+				ret["glyph_padding"] = static_cast<float>(font.spread) * font.texelScale;
+				ret["missing_glyph"] = missingGlyph;
 				return ret;
 			};
 
 		resource_lookup_table["get_sdf_font"] =
 			[&app, sdf_font_table]() -> sol::table { return sdf_font_table(app.m_textures.get(std::string{ sdf_font_texture_name }), app.m_msdfFont); };
 
+		resource_lookup_table["builtin_font_data"] =
+			[]() -> std::string
+			{
+				const auto bytes{ main_font_data() };
+				return std::string{ reinterpret_cast<const char*>(bytes.data()), bytes.size() };
+			};
+
 		// A font of the caller's own, from the bytes of a TrueType or OpenType file. The same name gives the same font again.
+		// Optional third argument `options`: { codepoints = { cp | {first, last}, ... }, fallbacks = { bytes, ... }, atlas_width = n, pixel_height = n, spread = n }.
 		resource_lookup_table["load_sdf_font"] =
-			[&app, sdf_font_table](const std::string& name, const std::string& data) -> sol::table
+			[&app, sdf_font_table](const std::string& name, const std::string& data, sol::optional<sol::table> options) -> sol::table
 			{
 				const auto textureName{ std::string{ sdf_font_texture_name } + ":" + name };
 				if (const auto it{ app.m_loadedFonts.find(name) }; it != app.m_loadedFonts.end())
 					return sdf_font_table(app.m_textures.get(textureName), it->second);
 
+				MsdfFontSettings settings{};
+				std::vector<uint32_t> codepoints{};
+				std::vector<std::string> fallbackStorage{};
+				std::vector<std::span<const uint8_t>> fallbackSpans{};
+				if (options)
+				{
+					const sol::table opts{ *options };
+					if (const sol::optional<uint32_t> atlasWidth{ opts["atlas_width"] }; atlasWidth)
+						settings.atlasWidth = *atlasWidth;
+					if (const sol::optional<float> pixelHeight{ opts["pixel_height"] }; pixelHeight)
+						settings.pixelHeight = *pixelHeight;
+					if (const sol::optional<int> spread{ opts["spread"] }; spread)
+						settings.spread = *spread;
+
+					if (const sol::object cpObj{ opts["codepoints"] }; cpObj.is<sol::table>())
+					{
+						const sol::table cpTable{ cpObj.as<sol::table>() };
+						const auto count{ cpTable.size() };
+						for (size_t i{ 1 }; i <= count; ++i)
+						{
+							const sol::object entry{ cpTable[i] };
+							if (entry.is<uint32_t>())
+							{
+								const auto cp{ entry.as<uint32_t>() };
+								if (cp <= 0x10FFFFu)
+									codepoints.push_back(cp);
+							}
+							else if (entry.is<sol::table>())
+							{
+								const sol::table range{ entry.as<sol::table>() };
+								const auto first{ range[1].get_or(1u) };
+								const auto last{ range[2].get_or(0u) };
+								if (first <= last && last <= 0x10FFFFu)
+								{
+									codepoints.reserve(codepoints.size() + (last - first + 1));
+									for (uint32_t cp{ first }; cp <= last; ++cp)
+										codepoints.push_back(cp);
+								}
+							}
+						}
+						if (!codepoints.empty())
+							settings.codepoints = codepoints;
+					}
+
+					if (const sol::object fbObj{ opts["fallbacks"] }; fbObj.is<sol::table>())
+					{
+						const sol::table fbTable{ fbObj.as<sol::table>() };
+						const auto count{ fbTable.size() };
+						fallbackStorage.reserve(count);
+						for (size_t i{ 1 }; i <= count; ++i)
+						{
+							if (const sol::optional<std::string> fbBytes{ fbTable[i] }; fbBytes && !fbBytes->empty())
+								fallbackStorage.push_back(*fbBytes);
+						}
+						fallbackSpans.reserve(fallbackStorage.size());
+						for (const auto& bytes : fallbackStorage)
+							fallbackSpans.emplace_back(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size());
+						settings.fallbacks = fallbackSpans;
+					}
+				}
+
 				SdfFont font{};
 				std::vector<uint8_t> encoded{};
-				if (generate_msdf_font({ reinterpret_cast<const uint8_t*>(data.data()), data.size() }, font) != Error::Success ||
+				if (generate_msdf_font({ reinterpret_cast<const uint8_t*>(data.data()), data.size() }, font, settings) != Error::Success ||
 					encode_png(font.width, font.height, 4, font.pixels.data(), font.width * 4, encoded) != Error::Success)
 				{
 					spdlog::error("The font '{}' could not be read.", name);

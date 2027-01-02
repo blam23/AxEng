@@ -28,6 +28,11 @@ namespace ax
 		double edgeAngleThreshold{ 3.0 };
 		MsdfEdgeColoring edgeColoring{ MsdfEdgeColoring::ByDistance };
 		MsdfErrorCorrection errorCorrection{ MsdfErrorCorrection::EdgePriority };
+		// Codepoints to bake; empty defaults to printable ASCII (32..126).
+		std::span<const uint32_t> codepoints{};
+		// Fallback fonts tried in order when the primary font lacks a glyph for a codepoint.
+		std::span<const std::span<const uint8_t>> fallbacks{};
+		uint32_t atlasWidth{ sdf_font_atlas_width };
 	};
 
 	Error generate_msdf_font(std::span<const uint8_t> fontData, SdfFont& font,

@@ -38,9 +38,8 @@ namespace
 		float textWidth{};
 		for (const unsigned char character : text)
 		{
-			const auto index{ static_cast<std::size_t>(character - ax::font_first_codepoint) };
-			if (index < font.glyphs.size())
-				textWidth += font.glyphs[index].advance * textScale;
+			if (const auto* const glyph{ font.find_glyph(character) }; glyph != nullptr)
+				textWidth += glyph->advance * textScale;
 		}
 
 		float penX{ centerX - textWidth * 0.5f };
@@ -48,24 +47,23 @@ namespace
 		sprites.reserve(text.size());
 		for (const unsigned char character : text)
 		{
-			const auto index{ static_cast<std::size_t>(character - ax::font_first_codepoint) };
-			if (index >= font.glyphs.size())
+			const auto* const glyph{ font.find_glyph(character) };
+			if (glyph == nullptr)
 				continue;
 
-			const auto& glyph{ font.glyphs[index] };
-			if (glyph.width > 0 && glyph.height > 0)
+			if (glyph->width > 0 && glyph->height > 0)
 			{
 				ax::SpriteData sprite{};
-				sprite.pos = { penX + glyph.xOffset * textScale, baselineY + glyph.yOffset * textScale };
+				sprite.pos = { penX + glyph->xOffset * textScale, baselineY + glyph->yOffset * textScale };
 				sprite.scale = { font.texelScale * textScale, font.texelScale * textScale };
 				sprite.tint = tint;
-				sprite.region = { static_cast<float>(glyph.x), static_cast<float>(glyph.y),
-					static_cast<float>(glyph.width), static_cast<float>(glyph.height) };
+				sprite.region = { static_cast<float>(glyph->x), static_cast<float>(glyph->y),
+					static_cast<float>(glyph->width), static_cast<float>(glyph->height) };
 				sprite.useRegion = ax::sprite_flag_region;
 				sprite.screenSpace = 1;
 				sprites.push_back(ax::pack_sdf_sprite(sprite, {}, msdf));
 			}
-			penX += glyph.advance * textScale;
+			penX += glyph->advance * textScale;
 		}
 		return sprites;
 	}
