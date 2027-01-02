@@ -812,6 +812,43 @@ TEST_F(MicrovoxelRendererTest, DeepCloudsAreInTheSkyAndNothingElse)
 	EXPECT_LT(clouded(0, s_size / 2), 4);
 }
 
+TEST_F(MicrovoxelRendererTest, GatheredFramesSettleOnSmoothEdges)
+{
+	auto& settings{ renderer->settings() };
+	settings.showSky = true;
+	settings.bloom = 0.0f;
+	// Askew, so that every edge of the ground crosses pixels at all angles.
+	renderer->view() = { .position = { 20.0f, 30.0f, 70.0f }, .forward = { 0.25f, -0.45f, -1.0f }, .verticalFov = 1.2f };
+	settings.temporalAntiAliasing = true;
+	render(64);
+	const auto usual{ pixels };
+	settings.gather = true;
+	render(256);
+	const auto some{ pixels };
+	render(64);
+	int most{}, apart{};
+	double sum{};
+	for (std::size_t i{}; i < pixels.size(); ++i)
+	{
+		most = std::max(most, std::abs(pixels[i] - some[i]));
+		apart += pixels[i] != usual[i];
+		sum += static_cast<double>(pixels[i]) - usual[i];
+	}
+	EXPECT_LE(most, 3) << "it has settled";
+	EXPECT_GT(apart, 0);
+	EXPECT_LT(std::abs(sum / static_cast<double>(pixels.size())), 1.0) << "and is the same picture";
+	// It begins anew after a reset, at another size, and lets go without errors.
+	renderer->reset_history();
+	settings.renderScale = 2.0f;
+	render(4);
+	settings.gather = false;
+	settings.renderScale = 1.0f;
+	render(64);
+	double back{};
+	for (std::size_t i{}; i < pixels.size(); ++i) back += std::abs(pixels[i] - usual[i]);
+	EXPECT_LT(back / static_cast<double>(pixels.size()), 1.0);
+}
+
 TEST_F(MicrovoxelRendererTest, ATurningViewStaysSharp)
 {
 	for (int z{}; z < 64; ++z) for (int x{}; x < 64; ++x) if ((x / 2 + z / 2) % 2) volume.fill({ x, 7, z }, { x + 1, 8, z + 1 }, s_red);

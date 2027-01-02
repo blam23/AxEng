@@ -37,6 +37,9 @@ namespace
 	constexpr unsigned char s_steady_shader[] = {
 #embed "mv_steady.wgsl"
 	};
+	constexpr unsigned char s_gather_shader[] = {
+#embed "mv_gather.wgsl"
+	};
 	constexpr unsigned char s_sky_shader[] = {
 #embed "mv_sky.wgsl"
 	};
@@ -866,9 +869,9 @@ void ax::microvoxel::Renderer::upload_frame(const Target& target)
 	frame.up = { up, tanY };
 	frame.previousCamera = { m_previousCamera, 0.0f };
 	frame.previousTangents = { m_previousTangents, m_hasHistory ? 1.0f : 0.0f, static_cast<float>(std::clamp(settings.settledInterval, 1u, 4u)) };
-	if (settings.temporalAntiAliasing)
+	if (settings.temporalAntiAliasing || settings.gather)
 	{
-		const auto index{ m_frame % 8 + 1 };
+		const auto index{ settings.gather ? m_gathered + 1 : m_frame % 8 + 1 };
 		frame.jitter = { (halton(index, 2) - 0.5f) * 2.0f / static_cast<float>(m_width),
 			(halton(index, 3) - 0.5f) * 2.0f / static_cast<float>(m_height), 0.0f, 0.0f };
 	}
@@ -1037,6 +1040,24 @@ void ax::microvoxel::Renderer::make_turning()
 	m_steadyTurning = { create_compute(m_device, shader, create_pipeline_layout(m_device, { m_sceneLayout, m_steadyLayout, m_axesLayout }), "steady", m_steady.timing), m_steady.timing };
 }
 
+void ax::microvoxel::Renderer::make_gather()
+{
+	if (!m_gather.pipeline)
+	{
+		ZoneScopedN("Microvoxel::make_gather");
+		using Sample = wgpu::TextureSampleType;
+		m_gatherLayout = create_layout(m_device, "Microvoxel gather", { buffer_entry(0, wgpu::BufferBindingType::Uniform), texture_entry(1, Sample::Float),
+			texture_entry(2, Sample::UnfilterableFloat), storage_entry(3, wgpu::TextureFormat::RGBA32Float), storage_entry(4, s_hdr) });
+		m_gatherBuffer = create_buffer(m_device, "Microvoxel gather", sizeof(glm::uvec4), wgpu::BufferUsage::Uniform);
+		const auto shader{ create_shader(m_device, joined({ text(s_common), text(s_gather_shader) }), "Microvoxel gather") };
+		m_gather = { create_compute(m_device, shader, create_pipeline_layout(m_device, { m_sceneLayout, m_gatherLayout }), "gather", m_steady.timing), m_steady.timing };
+	}
+	if (m_sums[0]) return;
+	for (auto& sum : m_sums) sum = create_texture(m_device, "Microvoxel gather", m_width, m_height, wgpu::TextureFormat::RGBA32Float, wgpu::TextureUsage::StorageBinding);
+	for (std::size_t i{}; i < 2; ++i)
+		m_gatherGroups[i] = create_group(m_device, m_gatherLayout, "Microvoxel gather", { bind(0, m_gatherBuffer), bind(1, m_colour), bind(2, m_sums[1 - i]), bind(3, m_sums[i]), bind(4, m_history[i]) });
+}
+
 void ax::microvoxel::Renderer::resize(std::uint32_t width, std::uint32_t height)
 {
 	ZoneScopedN("Microvoxel::resize");
@@ -1044,6 +1065,9 @@ void ax::microvoxel::Renderer::resize(std::uint32_t width, std::uint32_t height)
 	m_width = width;
 	m_height = height;
 	m_hasHistory = false;
+	m_gathered = 0;
+	m_sums = {};
+	m_gatherGroups = {};
 	using enum wgpu::TextureUsage;
 	m_partKeys = create_texture(m_device, "Microvoxel part keys", width, height, wgpu::TextureFormat::RG32Uint, RenderAttachment);
 	m_partDepth = create_texture(m_device, "Microvoxel part depth", width, height, wgpu::TextureFormat::Depth32Float, RenderAttachment);
@@ -1148,6 +1172,12 @@ void ax::microvoxel::Renderer::encode(wgpu::CommandEncoder& encoder, const Targe
 	const auto scaled{ [scale](std::uint32_t side) { return std::max(static_cast<std::uint32_t>(std::lround(static_cast<float>(side) * scale)), 1u); } };
 	resize(scaled(target.width), scaled(target.height));
 	if (m_groupsStale) create_scene_groups();
+	if (!m_settings.gather && m_sums[0])
+	{
+		m_sums = {};
+		m_gatherGroups = {};
+		m_gathered = 0;
+	}
 	upload_lights();
 	upload_marks();
 	upload_particles();
@@ -1252,8 +1282,15 @@ void ax::microvoxel::Renderer::encode(wgpu::CommandEncoder& encoder, const Targe
 		if (!deepClouds) make_sky();
 		dispatch(deepClouds ? m_cloudSky : m_sky, m_knownGroup, &m_composeGroup, tiles, deepClouds ? &m_cloudGroup : nullptr);
 	}
-	const bool steady{ m_settings.temporalAntiAliasing };
-	if (steady && m_settings.viewTurns) dispatch(m_steadyTurning, m_steadyGroups[m_flip], &m_axesGroup, tiles);
+	const bool steady{ m_settings.temporalAntiAliasing || m_settings.gather };
+	if (m_settings.gather)
+	{
+		make_gather();
+		const glm::uvec4 gathered{ m_gathered++, 0u, 0u, 0u };
+		m_queue.WriteBuffer(m_gatherBuffer, 0, &gathered, sizeof gathered);
+		dispatch(m_gather, m_gatherGroups[m_flip], nullptr, tiles);
+	}
+	else if (steady && m_settings.viewTurns) dispatch(m_steadyTurning, m_steadyGroups[m_flip], &m_axesGroup, tiles);
 	else if (steady) dispatch(m_steady, m_steadyGroups[m_flip], nullptr, tiles);
 	m_hasHistory = steady;
 	const bool warped{ steady && (!m_shocks.empty() || m_settings.heatHaze > 0.0f) };

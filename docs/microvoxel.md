@@ -106,6 +106,8 @@ proportion to what it gives. Where a cell's lights change quickly, faces remembe
 - `Settings::deepClouds` puts clouds with real depth into that sky, and into what mirrors it: the same shapes and light as the large voxel renderer's
   clouds, for fair weather, marched at every pixel. They are for pictures and films, not for play. Their pipelines and noise are only made once
   they are asked for, and nothing else costs more for them.
+- `Settings::gather` is for a picture of something that stands still: the mean of every frame drawn, each from another point in its pixels, in place of
+  the usual anti-aliasing. Some hundreds of them are as good as drawing it as many times larger. Like the two above, it is made only once asked for.
 - `Settings::wetness` darkens level ground and fills its hollows with puddles, with drops falling in them.
 
 ### Tilt-shift

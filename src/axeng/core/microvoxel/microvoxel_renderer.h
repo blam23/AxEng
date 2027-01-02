@@ -220,6 +220,10 @@ namespace ax::microvoxel
 		DeepClouds deepClouds{};
 		// Anti-aliasing follows a view that turns as well as one that moves. Nothing of it is made before it is asked for.
 		bool viewTurns{};
+		// For a picture of a scene and a view that stand still: each frame is averaged with all those before it, from when this was
+		// turned on or the history last reset, in place of the usual anti-aliasing. Some hundreds make edges as smooth as they can
+		// be. Nothing of it is made before it is asked for, and it is let go of afterwards.
+		bool gather{};
 		float heatHaze{};	// 0 to 1: rising air shimmer above hot emissive surfaces
 		// Sharp along a band across the picture and softer above and below it, so that everything looks small. All of these are
 		// shares of the picture's height. No blur, no cost.
@@ -282,7 +286,7 @@ namespace ax::microvoxel
 		Settings& settings() noexcept { return m_settings; }
 
 		// Forgets last frame, for a cut to another place.
-		void reset_history() noexcept { m_hasHistory = false; }
+		void reset_history() noexcept { m_hasHistory = false; m_gathered = 0; }
 
 		struct Target
 		{
@@ -322,6 +326,7 @@ namespace ax::microvoxel
 		void make_sky();
 		void make_clouds();
 		void make_turning();
+		void make_gather();
 		wgpu::RenderPipeline tonemap_pipeline(wgpu::TextureFormat, std::uint32_t samples);
 
 		wgpu::Device m_device{};
@@ -367,6 +372,7 @@ namespace ax::microvoxel
 
 		std::uint32_t m_frame{ 1000 };
 		bool m_hasHistory{};
+		std::uint32_t m_gathered{};	// frames in the mean so far
 		glm::vec3 m_previousCamera{};
 		glm::vec2 m_previousTangents{};
 		std::optional<std::array<glm::vec4, 3>> m_previousAxes{};	// forward, right and up; only kept while the view turns
@@ -376,17 +382,18 @@ namespace ax::microvoxel
 		gpu::TrackedBuffer m_frameBuffer, m_paletteBuffer, m_gridBuffer, m_occupancyBuffer, m_materialBuffer, m_modelBuffer;
 		std::array<gpu::TrackedBuffer, 2> m_partBuffers;
 		gpu::TrackedBuffer m_moverBuffer, m_lightBuffer, m_lightCellBuffer, m_markBuffer, m_markCellBuffer, m_checkBuffer, m_keyBuffer, m_faceBuffer, m_smoothBuffer, m_shadeBuffer, m_visibleBuffer, m_indirectBuffer;
-		gpu::TrackedBuffer m_tonemapBuffer, m_exposureBuffer, m_particleBuffer, m_particleStepBuffer, m_axesBuffer, m_cloudBuffer;
+		gpu::TrackedBuffer m_tonemapBuffer, m_exposureBuffer, m_particleBuffer, m_particleStepBuffer, m_axesBuffer, m_cloudBuffer, m_gatherBuffer;
 
 		gpu::TrackedTexture m_partKeys, m_partDepth, m_tileStyled, m_seenKeys, m_seenDistance, m_fog, m_colour, m_tilted, m_cloudShape, m_cloudDetail;
 		bool m_canTilt{};	// whether m_tilted is there: it is only made once it is wanted
 		std::array<gpu::TrackedTexture, 2> m_history;
+		std::array<gpu::TrackedTexture, 2> m_sums;	// only there while frames are gathered
 		std::vector<gpu::TrackedTexture> m_bloom;
 		wgpu::Sampler m_sampler{};
 
 		wgpu::BindGroupLayout m_sceneLayout{}, m_splatLayout{}, m_faceLayout{}, m_knownLayout{}, m_steadyLayout{}, m_postLayout{}, m_tonemapLayout{};
-		wgpu::BindGroupLayout m_seeLayout{}, m_collectLayout{}, m_scatterLayout{}, m_composeLayout{}, m_particleMoveLayout{}, m_particleDrawLayout{}, m_warpLayout{}, m_tiltLayout{}, m_axesLayout{}, m_cloudLayout{};
-		std::array<wgpu::BindGroup, 2> m_sceneGroups{}, m_steadyGroups{}, m_warpGroups{};
+		wgpu::BindGroupLayout m_seeLayout{}, m_collectLayout{}, m_scatterLayout{}, m_composeLayout{}, m_particleMoveLayout{}, m_particleDrawLayout{}, m_warpLayout{}, m_tiltLayout{}, m_axesLayout{}, m_cloudLayout{}, m_gatherLayout{};
+		std::array<wgpu::BindGroup, 2> m_sceneGroups{}, m_steadyGroups{}, m_warpGroups{}, m_gatherGroups{};
 		std::array<wgpu::BindGroup, 3> m_tiltGroups{};
 		wgpu::BindGroup m_tiltFillGroup{};
 		wgpu::BindGroup m_splatGroup{}, m_faceGroup{}, m_knownGroup{}, m_seeGroup{}, m_collectGroup{}, m_scatterGroup{}, m_composeGroup{}, m_particleMoveGroup{}, m_particleDrawGroup{}, m_axesGroup{}, m_cloudGroup{};
@@ -394,7 +401,7 @@ namespace ax::microvoxel
 		std::array<wgpu::BindGroup, 3> m_tonemapGroups{};
 
 		wgpu::RenderPipeline m_partPipeline{}, m_particlePipeline{}, m_bloomFirst{}, m_bloomDown{}, m_bloomUp{};
-		ComputePass m_moveParticles{}, m_splat{}, m_see{}, m_seeCut{}, m_seeBoxCut{}, m_collect{}, m_sizeDispatch{}, m_light{}, m_filterNear{}, m_filterFar{}, m_scatter{}, m_compose{}, m_steady{}, m_warp{}, m_tilt{}, m_tiltFill{}, m_sky{}, m_cloudSky{}, m_cloudCompose{}, m_steadyTurning{};
+		ComputePass m_moveParticles{}, m_splat{}, m_see{}, m_seeCut{}, m_seeBoxCut{}, m_collect{}, m_sizeDispatch{}, m_light{}, m_filterNear{}, m_filterFar{}, m_scatter{}, m_compose{}, m_steady{}, m_warp{}, m_tilt{}, m_tiltFill{}, m_sky{}, m_cloudSky{}, m_cloudCompose{}, m_steadyTurning{}, m_gather{};
 		wgpu::ShaderModule m_tonemapShader{};
 		wgpu::PipelineLayout m_tonemapPipelineLayout{};
 		struct TonemapPipeline
