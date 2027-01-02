@@ -45,6 +45,16 @@ TEST(Fixed, SquareRoot)
 	EXPECT_EQ(isqrt(std::uint64_t{ 99 }), 9u);
 	EXPECT_EQ(isqrt(std::uint64_t{ 100 }), 10u);
 	EXPECT_EQ(isqrt(~std::uint64_t{}), 4294967295u);
+	// The floor of it on either side of every square, in both widths and across where one gives way to the other.
+	for (int shift{}; shift < 62; ++shift) for (const std::uint64_t extra : { 0ull, 1ull, 12345ull })
+	{
+		const auto root{ (std::uint64_t{ 1 } << shift) + extra };
+		const auto square{ fx::u128{ root } * root };
+		EXPECT_EQ(isqrt(square), root);
+		EXPECT_EQ(isqrt(square - 1), root - 1);
+		EXPECT_EQ(isqrt(square + 2 * fx::u128{ root }), root);
+		if (square >> 64 == 0) EXPECT_EQ(isqrt(static_cast<std::uint64_t>(square)), root);
+	}
 	for (std::int64_t value{ 1 }; value < 1'000'000'000; value = value * 3 + 7)
 	{
 		const auto root{ fx::sqrt(Fixed::from_raw(value)) };

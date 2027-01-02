@@ -4,6 +4,7 @@
 // multiplayer, replays). Nothing here uses floating point except the explicit to_float/to_double conversions, which
 // are for presentation only. See docs/fixed.md.
 
+#include <bit>
 #include <compare>
 #include <cstdint>
 #include <limits>
@@ -16,8 +17,9 @@ namespace ax::fixed
 	// Floor of the square root, bit by bit (no division, no floating point).
 	constexpr std::uint64_t isqrt(std::uint64_t value) noexcept
 	{
-		std::uint64_t result{}, bit{ 1ull << 62 };
-		while (bit > value) bit >>= 2;
+		if (value == 0) return 0;
+		// From the highest power of four that fits.
+		std::uint64_t result{}, bit{ 1ull << ((63 - std::countl_zero(value)) & ~1) };
 		while (bit != 0)
 		{
 			if (value >= result + bit)
@@ -34,6 +36,8 @@ namespace ax::fixed
 
 	constexpr std::uint64_t isqrt(u128 value) noexcept
 	{
+		// Most fit in half as many bits, where each step costs far less.
+		if (value >> 64 == 0) return isqrt(static_cast<std::uint64_t>(value));
 		u128 result{}, bit{ u128{ 1 } << 126 };
 		while (bit > value) bit >>= 2;
 		while (bit != 0)
