@@ -167,7 +167,8 @@ end
 
 local src = path.join(engine_root, "src")
 
-target("AxEngLib")
+-- Without the profiler nothing listens for one: for tools that are never profiled.
+local function engine_library(profiled)
     set_kind("static")
     enable_release_pdbs()
     add_rules("vcpkg.manifest")
@@ -195,7 +196,7 @@ target("AxEngLib")
         -- The browser supplies the surface and the windowing, not GLFW's native handles.
         remove_files(src .. "/axeng/external/glfw3webgpu.c")
     else
-        if has_config("tracy") then
+        if profiled then
             add_defines("TRACY_ENABLE", "TRACY_ON_DEMAND", {public = true})
         end
         if vcpkg_linux then
@@ -205,6 +206,14 @@ target("AxEngLib")
         add_syslinks("bcrypt", "gdi32", "user32", "shell32", "advapi32", "kernel32", "onecore", "ole32", "comctl32", "dxgi", "dxguid", "d3d11", "d3d12", "d3dcompiler", "synchronization", {public = true})
         end
     end
+end
+
+target("AxEngLib")
+    engine_library(has_config("tracy"))
+
+target("AxEngLibUnprofiled")
+    set_default(false)
+    engine_library(false)
 
 target("AxEng")
     set_kind("binary")
