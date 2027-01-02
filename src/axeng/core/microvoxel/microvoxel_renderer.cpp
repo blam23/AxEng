@@ -40,6 +40,25 @@ namespace
 	constexpr unsigned char s_sky_shader[] = {
 #embed "mv_sky.wgsl"
 	};
+	constexpr unsigned char s_flat_sky_shader[] = {
+#embed "mv_flat_sky.wgsl"
+	};
+	constexpr unsigned char s_cloud_shader[] = {
+#embed "mv_clouds.wgsl"
+	};
+	constexpr unsigned char s_cloud_noise_shader[] = {
+#embed "../render3d/scene_cloud_noise.wgsl"
+	};
+	// The sky where nothing else is, and how much of what is beyond it shows.
+	constexpr std::string_view s_flat_sky_seen{ R"(
+fn seen_sky(d: vec3f, pixel: vec2u) -> vec4f
+{
+	// Mirrors look steeply up and need no more than what is overhead. Here it goes on to the horizon, where it all draws together.
+	let far = d.xz * (9.0 / (max(d.y, 0.0) + 0.06));
+	let shifted = frame.camera.xyz + vec3f(1.0, 0.0, 1.0) * (far - d.xz / max(d.y, 0.25) * 9.0).xxy * frame.sunColour.w;
+	return vec4f(mix(frame.skyHorizon.rgb, mirrored_sky(shifted, d), smoothstep(0.0, 0.16, d.y)), 1.0);
+}
+)" };
 	// Where something was in the last picture, given the way to it from where the camera was.
 	constexpr std::string_view s_still_view{ R"(
 fn place_before(before: vec3f) -> vec2f
@@ -412,7 +431,7 @@ bool ax::microvoxel::Renderer::init(const wgpu::Device& device, const wgpu::Queu
 	const auto common{ text(s_common) };
 	m_splat = compute(create_shader(device, joined({ common, text(s_splat_shader) }), "Microvoxel splat"),
 		create_pipeline_layout(device, { m_sceneLayout, m_splatLayout }), "splat", "GPU ms: mv mover grid");
-	const auto pixels{ create_shader(device, joined({ common, text(s_face_shader), text(s_mark_shader), text(s_pixel_shader) }), "Microvoxel pixels") };
+	const auto pixels{ create_shader(device, joined({ common, text(s_face_shader), text(s_mark_shader), text(s_pixel_shader), text(s_flat_sky_shader) }), "Microvoxel pixels") };
 	const auto faceLayout{ create_pipeline_layout(device, { m_sceneLayout, m_faceLayout }) };
 	const auto knownLayout{ create_pipeline_layout(device, { m_sceneLayout, m_knownLayout }) };
 	const auto seePipelineLayout{ create_pipeline_layout(device, { m_sceneLayout, m_knownLayout, m_seeLayout }) };
@@ -952,8 +971,59 @@ void ax::microvoxel::Renderer::make_sky()
 	if (m_sky.pipeline) return;
 	ZoneScopedN("Microvoxel::make_sky");
 	constexpr const char* s_timing{ "GPU ms: mv sky" };
-	const auto shader{ create_shader(m_device, joined({ text(s_common), text(s_face_shader), text(s_mark_shader), text(s_pixel_shader), text(s_sky_shader) }), "Microvoxel sky") };
+	const auto shader{ create_shader(m_device, joined({ text(s_common), text(s_face_shader), text(s_mark_shader), text(s_pixel_shader), text(s_flat_sky_shader), s_flat_sky_seen, text(s_sky_shader) }), "Microvoxel sky") };
 	m_sky = { create_compute(m_device, shader, create_pipeline_layout(m_device, { m_sceneLayout, m_knownLayout, m_composeLayout }), "show_sky", s_timing), s_timing };
+}
+
+void ax::microvoxel::Renderer::make_clouds()
+{
+	if (m_cloudSky.pipeline) return;
+	ZoneScopedN("Microvoxel::make_clouds");
+	// The noise they are cut from, worked out once.
+	constexpr auto s_format{ wgpu::TextureFormat::RGBA8Unorm };
+	auto entry{ storage_entry(0, s_format) };
+	entry.storageTexture.viewDimension = wgpu::TextureViewDimension::e3D;
+	const auto noiseLayout{ create_layout(m_device, "Microvoxel cloud noise", { entry }) };
+	const auto noiseShader{ create_shader(m_device, text(s_cloud_noise_shader), "Microvoxel cloud noise") };
+	const auto encoder{ m_device.CreateCommandEncoder() };
+	const auto bake{ [&](const char* made, std::uint32_t side)
+	{
+		wgpu::TextureDescriptor descriptor{};
+		descriptor.label = "Microvoxel cloud noise";
+		descriptor.dimension = wgpu::TextureDimension::e3D;
+		descriptor.size = { side, side, side };
+		descriptor.format = s_format;
+		descriptor.usage = wgpu::TextureUsage::StorageBinding | wgpu::TextureUsage::TextureBinding;
+		auto out{ gpu::create_texture(m_device, descriptor, s_category) };
+		auto pass{ encoder.BeginComputePass() };
+		pass.SetPipeline(create_compute(m_device, noiseShader, create_pipeline_layout(m_device, { noiseLayout }), made, "Microvoxel cloud noise"));
+		pass.SetBindGroup(0, create_group(m_device, noiseLayout, "Microvoxel cloud noise", { bind(0, out) }));
+		pass.DispatchWorkgroups(side / 4, side / 4, side / 4);
+		pass.End();
+		return out;
+	} };
+	m_cloudShape = bake("cs_shape", 128);
+	m_cloudDetail = bake("cs_detail", 64);
+	const auto commands{ encoder.Finish() };
+	m_queue.Submit(1, &commands);
+
+	wgpu::SamplerDescriptor samplerDescriptor{};
+	samplerDescriptor.label = "Microvoxel cloud noise";
+	samplerDescriptor.addressModeU = samplerDescriptor.addressModeV = samplerDescriptor.addressModeW = wgpu::AddressMode::Repeat;
+	samplerDescriptor.magFilter = samplerDescriptor.minFilter = wgpu::FilterMode::Linear;
+	auto shape{ texture_entry(1, wgpu::TextureSampleType::Float) }, detail{ texture_entry(2, wgpu::TextureSampleType::Float) };
+	shape.texture.viewDimension = detail.texture.viewDimension = wgpu::TextureViewDimension::e3D;
+	m_cloudLayout = create_layout(m_device, "Microvoxel clouds", { buffer_entry(0, wgpu::BufferBindingType::Uniform), shape, detail, sampler_entry(3) });
+	m_cloudBuffer = create_buffer(m_device, "Microvoxel clouds", 2 * sizeof(glm::vec4), wgpu::BufferUsage::Uniform);
+	m_cloudGroup = create_group(m_device, m_cloudLayout, "Microvoxel clouds", { bind(0, m_cloudBuffer), bind(1, m_cloudShape), bind(2, m_cloudDetail),
+		bind(3, m_device.CreateSampler(&samplerDescriptor)) });
+
+	// What mirrors the sky mirrors them too, so that is drawn by a pipeline of its own as well.
+	constexpr const char* s_timing{ "GPU ms: mv sky" };
+	const auto shader{ create_shader(m_device, joined({ text(s_common), text(s_face_shader), text(s_mark_shader), text(s_pixel_shader), text(s_cloud_shader), text(s_sky_shader) }), "Microvoxel clouds") };
+	const auto layout{ create_pipeline_layout(m_device, { m_sceneLayout, m_knownLayout, m_composeLayout, m_cloudLayout }) };
+	m_cloudCompose = { create_compute(m_device, shader, layout, "compose", m_compose.timing), m_compose.timing };
+	m_cloudSky = { create_compute(m_device, shader, layout, "show_sky", s_timing), s_timing };
 }
 
 void ax::microvoxel::Renderer::make_turning()
@@ -1097,7 +1167,7 @@ void ax::microvoxel::Renderer::encode(wgpu::CommandEncoder& encoder, const Targe
 	upload_frame(target);
 
 	const auto timed{ [&timing](const char* category) { return timing ? timing(category) : nullptr; } };
-	const auto dispatch{ [&](const ComputePass& pass, const wgpu::BindGroup& group1, const wgpu::BindGroup* group2, glm::uvec2 groups)
+	const auto dispatch{ [&](const ComputePass& pass, const wgpu::BindGroup& group1, const wgpu::BindGroup* group2, glm::uvec2 groups, const wgpu::BindGroup* group3 = nullptr)
 	{
 		wgpu::ComputePassDescriptor descriptor{};
 		descriptor.timestampWrites = timed(pass.timing);
@@ -1106,6 +1176,7 @@ void ax::microvoxel::Renderer::encode(wgpu::CommandEncoder& encoder, const Targe
 		compute.SetBindGroup(0, m_sceneGroups[m_flip]);
 		compute.SetBindGroup(1, group1);
 		if (group2) compute.SetBindGroup(2, *group2);
+		if (group3) compute.SetBindGroup(3, *group3);
 		if (groups.x > 0) compute.DispatchWorkgroups(groups.x, groups.y);
 		else compute.DispatchWorkgroupsIndirect(m_indirectBuffer, 0);
 		compute.End();
@@ -1166,11 +1237,20 @@ void ax::microvoxel::Renderer::encode(wgpu::CommandEncoder& encoder, const Targe
 	dispatch(m_filterNear, m_knownGroup, nullptr, { 0, 0 });
 	dispatch(m_filterFar, m_knownGroup, nullptr, { 0, 0 });
 	if (m_settings.fogDensity > 0.0f && m_settings.fogSteps > 0) dispatch(m_scatter, m_knownGroup, &m_scatterGroup, fogTiles);
-	dispatch(m_compose, m_knownGroup, &m_composeGroup, tiles);
+	const bool deepClouds{ m_settings.showSky && m_settings.deepClouds.cover > 0.0f };
+	if (deepClouds)
+	{
+		make_clouds();
+		const auto& clouds{ m_settings.deepClouds };
+		const std::array values{ glm::vec4{ std::min(clouds.cover, 1.0f), clouds.base, std::max(clouds.depth, 1.0f), 0.0f }, glm::vec4{ clouds.at, 0.0f, 0.0f } };
+		m_queue.WriteBuffer(m_cloudBuffer, 0, values.data(), sizeof values);
+		dispatch(m_cloudCompose, m_knownGroup, &m_composeGroup, tiles, &m_cloudGroup);
+	}
+	else dispatch(m_compose, m_knownGroup, &m_composeGroup, tiles);
 	if (m_settings.showSky && m_settings.debugView == DebugView::None)
 	{
-		make_sky();
-		dispatch(m_sky, m_knownGroup, &m_composeGroup, tiles);
+		if (!deepClouds) make_sky();
+		dispatch(deepClouds ? m_cloudSky : m_sky, m_knownGroup, &m_composeGroup, tiles, deepClouds ? &m_cloudGroup : nullptr);
 	}
 	const bool steady{ m_settings.temporalAntiAliasing };
 	if (steady && m_settings.viewTurns) dispatch(m_steadyTurning, m_steadyGroups[m_flip], &m_axesGroup, tiles);

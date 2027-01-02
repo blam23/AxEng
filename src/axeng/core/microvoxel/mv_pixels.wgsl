@@ -239,37 +239,20 @@ fn caustics(p: vec2f, time: f32) -> f32
 	return pow(max(1.0 - abs(a) * 3.4, 0.0), 3.0);
 }
 
-// The sky with what is in it, for whatever mirrors it. The clouds are low, or a narrow view would only ever see one of them.
-fn mirrored_sky(p: vec3f, d: vec3f) -> vec3f
+// The stars at a place overhead in metres, where no cloud hides them.
+fn star_light(at: vec2f) -> vec3f
 {
-	var out = sky(d);
+	if (frame.skyHorizon.w <= 0.0) { return vec3f(0.0); }
 	let time = frame.finish.z;
-	let storm = clamp(frame.weather.w, 0.0, 1.0);
-	let at = p.xz / frame.sunColour.w + d.xz / max(d.y, 0.25) * 9.0;
-	var cover = 0.0;
-	if (frame.skyTop.w > 0.0 || storm > 0.0)
-	{
-		let cc = cloud_cover(at, time, frame.skyTop.w, storm);
-		cover = cc.x;
-		let thick = cc.y;
-		// Bright where they are thin in fair weather; heavy slate-dark underbellies during a storm.
-		let fair = (frame.skyHorizon.rgb * 1.3 + frame.sunColour.rgb * 0.13) * (1.0 - 0.35 * thick);
-		let dark = mix(frame.skyHorizon.rgb * 0.72, frame.skyTop.rgb * 0.22, thick);
-		out = mix(out, mix(fair, dark, storm), cover);
-	}
-	if (frame.skyHorizon.w > 0.0)
-	{
-		let q = at * 7.5;
-		let cell = floor(q);
-		let one = lattice(cell);
-		let jitter = vec2f(lattice(cell + 13.7), lattice(cell + 47.3)) - 0.5;
-		let off = fract(q) - 0.5 - jitter * 0.65;
-		let point = pow(max(1.0 - dot(off, off) * 48.0, 0.0), 3.0);
-		let twinkle = 0.55 + 0.45 * sin(time * (1.8 + fract(one * 7.3) * 2.4) + one * 900.0);
-		let glow = point * step(0.945, one) * (0.45 + 0.55 * fract(one * 19.7)) * twinkle;
-		out += (frame.skyHorizon.rgb * 2.6 + 0.35) * (glow * frame.skyHorizon.w * (1.0 - cover) * (1.0 - storm));
-	}
-	return out;
+	let q = at * 7.5;
+	let cell = floor(q);
+	let one = lattice(cell);
+	let jitter = vec2f(lattice(cell + 13.7), lattice(cell + 47.3)) - 0.5;
+	let off = fract(q) - 0.5 - jitter * 0.65;
+	let point = pow(max(1.0 - dot(off, off) * 48.0, 0.0), 3.0);
+	let twinkle = 0.55 + 0.45 * sin(time * (1.8 + fract(one * 7.3) * 2.4) + one * 900.0);
+	let glow = point * step(0.945, one) * (0.45 + 0.55 * fract(one * 19.7)) * twinkle;
+	return (frame.skyHorizon.rgb * 2.6 + 0.35) * (glow * frame.skyHorizon.w * (1.0 - clamp(frame.weather.w, 0.0, 1.0)));
 }
 
 // The slope rain gives a shining surface while it falls, and shocks going by, one for each voxel.

@@ -103,6 +103,9 @@ proportion to what it gives. Where a cell's lights change quickly, faces remembe
 - `Settings::clouds` and `Settings::stars` are in the sky for whatever mirrors it, and light nothing. Clouds shade the ground and the fog as they drift.
 - `Settings::showSky` shows that sky, with its clouds, stars and sun, wherever nothing is seen, instead of the plain `background`. Its pass is
   only made once it is asked for.
+- `Settings::deepClouds` puts clouds with real depth into that sky, and into what mirrors it: the same shapes and light as the large voxel renderer's
+  clouds, for fair weather, marched at every pixel. They are for pictures and films, not for play. Their pipelines and noise are only made once
+  they are asked for, and nothing else costs more for them.
 - `Settings::wetness` darkens level ground and fills its hollows with puddles, with drops falling in them.
 
 ### Tilt-shift
@@ -170,4 +173,4 @@ Transparent materials, automatic exposure, and light reuse between neighbouring 
 - `test_microvoxel.cpp`: random edits against a plain map, storage, hashes, carving and hardness, dirty lists.
 - `test_interface_voxels.cpp` (needs a D3D12 device): each kind of piece, stacking by z in one stretch and several, clipping.
 - `test_microvoxel_renderer.cpp` (needs a D3D12 device): shadows from the volume and from parts, edits, buffer growth,
-  turned and hidden parts, lights and walls, light off what is out of the picture, shocks, rain and ripples, cutting away, leaning and turning views, the sky, and every effect and debug view without GPU errors.
+  turned and hidden parts, lights and walls, light off what is out of the picture, shocks, rain and ripples, cutting away, leaning and turning views, the sky, deep clouds, and every effect and debug view without GPU errors.

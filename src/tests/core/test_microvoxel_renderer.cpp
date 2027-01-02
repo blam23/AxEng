@@ -780,6 +780,38 @@ TEST_F(MicrovoxelRendererTest, TheSkyIsOnlyShownWhereNothingIs)
 	EXPECT_LT(at_row(4).sum(), 6);
 }
 
+TEST_F(MicrovoxelRendererTest, DeepCloudsAreInTheSkyAndNothingElse)
+{
+	auto& settings{ renderer->settings() };
+	settings.skyTop = { 0.0f, 0.0f, 0.4f };
+	settings.skyHorizon = { 0.0f, 0.0f, 0.3f };
+	settings.sunDirection = { 0.0f, 1.0f, 1.0f };
+	settings.showSky = true;
+	renderer->view() = { .position = { 32.0f, 12.0f, 60.0f }, .forward = { 0.0f, 0.0f, -1.0f }, .verticalFov = 1.4f };
+	render();
+	const auto clear{ pixels };
+	settings.deepClouds = { .cover = 0.7f };
+	render();
+	// The sky has no red in it, so what has is cloud, lit by the sun.
+	const auto clouded{ [&](std::uint32_t from, std::uint32_t to)
+	{
+		int out{};
+		for (std::uint32_t i{ from * s_size }; i < to * s_size; ++i) out += pixels[i * 4] > clear[i * 4] + 30;
+		return out;
+	} };
+	EXPECT_GT(clouded(0, s_size / 2), static_cast<int>(s_size * s_size / 40));
+	EXPECT_LT(clouded(s_size * 3 / 4, s_size), 4) << "the ground is as it was";
+	// With everything else there is, without errors, and gone again.
+	settings.stars = settings.rain = settings.wetness = 1.0f;
+	settings.temporalAntiAliasing = true;
+	render();
+	settings.stars = settings.rain = settings.wetness = 0.0f;
+	settings.temporalAntiAliasing = false;
+	settings.deepClouds = {};
+	render();
+	EXPECT_LT(clouded(0, s_size / 2), 4);
+}
+
 TEST_F(MicrovoxelRendererTest, ATurningViewStaysSharp)
 {
 	for (int z{}; z < 64; ++z) for (int x{}; x < 64; ++x) if ((x / 2 + z / 2) % 2) volume.fill({ x, 7, z }, { x + 1, 8, z + 1 }, s_red);
