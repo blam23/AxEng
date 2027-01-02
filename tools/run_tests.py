@@ -118,6 +118,13 @@ def main():
     failed, took, numbers = {}, {}, iter(range(1, 1 << 30))
     began = time.monotonic()
     started, running, waiting_for, ended = int(time.time() * 1000), {}, [], []
+    spent = {"wall": 0.0, "usual": 0.0}  # by the processes that are over, and what they were expected to
+
+    def usual_of(batch):
+        """Seconds, going by the last time. A test never timed counts as an average one."""
+        known = timings or took
+        typical = sum(known.values()) / len(known) if known else 0.0
+        return sum(timings.get(name, typical) for name in batch)
 
     def tell(state="running"):
         """With the lock held."""
@@ -127,7 +134,9 @@ def main():
             "state": state, "started": started, "updated": int(time.time() * 1000), "runners": options.runners, "results": str(results),
             "total": len(names), "done": len(ended), "failed": len(failed),
             # What is left, going by the last time: for a guess at when it will be over.
-            "waiting": {"tests": sum(len(batch) for batch in waiting_for), "seconds": round(sum(timings.get(name, 0.0) for batch in waiting_for for name in batch), 1)},
+            "waiting": {"tests": sum(len(batch) for batch in waiting_for), "seconds": round(sum(usual_of(batch) for batch in waiting_for), 1)},
+            # How many times as long as usual things take today. It starts from 1, and takes a minute of tests to move far from it.
+            "pace": round((spent["wall"] + 60) / (spent["usual"] + 60), 3),
             "running": list(running.values()), "tests": ended,
         })
 
@@ -137,8 +146,9 @@ def main():
         log, report = results / f"{stem}.txt", results / f"{stem}.report.json"
         ending = ""
         with lock:
-            running[stem] = {"tests": batch, "log": log.name, "started": int(time.time() * 1000), "usual": round(sum(timings.get(name, 0.0) for name in batch), 1)}
+            running[stem] = {"tests": batch, "log": log.name, "started": int(time.time() * 1000), "usual": round(usual_of(batch), 1)}
             tell()
+        from_here = time.monotonic()
         with open(log, "wb") as out:
             process = subprocess.Popen([str(exe), f"--gtest_filter={':'.join(batch)}", "--gtest_brief=1", f"--gtest_output=json:{report}", *passed_on], cwd=exe.parent, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, creationflags=QUIET)
             try:
@@ -157,6 +167,8 @@ def main():
         if ending and not wrong:
             wrong = {batch[0]: f"{ending}, though every test in its process passed"}
         with lock:
+            spent["wall"] += time.monotonic() - from_here
+            spent["usual"] += usual_of(batch)
             took.update({name: seconds for name, (seconds, _) in became.items()})
             failed.update(wrong)
             del running[stem]
@@ -170,6 +182,7 @@ def main():
         waiting.sort(key=lambda batch: -sum(timings.get(name, UNKNOWN) for name in batch))
 
         def work():
+            nonlocal waiting_for
             while True:
                 with lock:
                     if not waiting:
