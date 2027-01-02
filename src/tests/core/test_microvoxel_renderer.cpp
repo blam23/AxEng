@@ -849,6 +849,69 @@ TEST_F(MicrovoxelRendererTest, GatheredFramesSettleOnSmoothEdges)
 	EXPECT_LT(back / static_cast<double>(pixels.size()), 1.0);
 }
 
+TEST_F(MicrovoxelRendererTest, ALensIsSharpAtItsFocusAlone)
+{
+	for (int x{}; x < 64; x += 4) volume.fill({ x, 7, 0 }, { x + 2, 8, 64 }, s_red);
+	auto& settings{ renderer->settings() };
+	// How much one pixel differs from the next, which softness takes away, and how bright it all is.
+	const auto seen{ [&]
+	{
+		double edges{}, sum{};
+		for (std::size_t i{ 4 }; i < pixels.size(); ++i)
+		{
+			if (i % (s_size * 4) >= 4) edges += std::abs(pixels[i] - pixels[i - 4]);
+			if (i % 4 != 3) sum += std::pow(pixels[i] / 255.0, 2.2);	// as light, which is what is spread
+		}
+		return std::pair{ edges, sum };
+	} };
+	for (const bool gather : { false, true })
+	{
+		settings.temporalAntiAliasing = true;
+		settings.gather = gather;
+		settings.depthOfField = {};
+		renderer->reset_history();
+		render(64);
+		const auto [edges, sum]{ seen() };
+		// The floor is 120 away.
+		settings.depthOfField = { .radius = 6.0f, .focus = 120.0f };
+		renderer->reset_history();
+		render(gather ? 256 : 64);
+		const auto [sharpEdges, sharpSum]{ seen() };
+		EXPECT_NEAR(sharpEdges / edges, 1.0, 0.08) << gather;
+		EXPECT_NEAR(sharpSum / sum, 1.0, 0.02) << gather;
+		for (const float focus : { 60.0f, 400.0f })
+		{
+			settings.depthOfField.focus = focus;
+			renderer->reset_history();
+			render(gather ? 256 : 64);
+			const auto [softEdges, softSum]{ seen() };
+			EXPECT_LT(softEdges / edges, 0.5) << gather << " " << focus;
+			EXPECT_NEAR(softSum / sum, 1.0, 0.05) << gather << " " << focus;
+		}
+	}
+}
+
+TEST_F(MicrovoxelRendererTest, MeasuresHowFarAwaySomethingIs)
+{
+	volume.fill({ 40, 8, 24 }, { 56, 28, 40 }, s_red);
+	const auto measured{ [&](glm::vec2 at) -> float
+	{
+		renderer->measure(at);
+		for (int i{}; i < 200; ++i)
+		{
+			render(1);
+			if (const auto out{ renderer->measured() }) return *out;
+		}
+		return -1.0f;
+	} };
+	EXPECT_FALSE(renderer->measured());
+	EXPECT_NEAR(measured({ 0.2f, 0.5f }), 120.0f, 0.5f);
+	EXPECT_NEAR(measured({ 0.83f, 0.5f }), 100.0f, 0.5f);
+	EXPECT_FALSE(renderer->measured()) << "only once";
+	renderer->view().forward = { 0.0f, 1.0f, -0.0001f };
+	EXPECT_GE(measured({ 0.5f, 0.5f }), 1e4f) << "nothing is there";
+}
+
 TEST_F(MicrovoxelRendererTest, ATurningViewStaysSharp)
 {
 	for (int z{}; z < 64; ++z) for (int x{}; x < 64; ++x) if ((x / 2 + z / 2) % 2) volume.fill({ x, 7, z }, { x + 1, 8, z + 1 }, s_red);

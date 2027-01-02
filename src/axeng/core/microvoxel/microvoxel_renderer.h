@@ -7,8 +7,10 @@
 #include <webgpu/webgpu_cpp.h>
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string_view>
@@ -224,6 +226,15 @@ namespace ax::microvoxel
 		// turned on or the history last reset, in place of the usual anti-aliasing. Some hundreds make edges as smooth as they can
 		// be. Nothing of it is made before it is asked for, and it is let go of afterwards.
 		bool gather{};
+		// Sharp at one distance, and softer the further anything is from there, as through the lens of a camera. While frames are
+		// gathered each is drawn from another point of the lens, which is exact; otherwise it is made up from one picture. Nothing of
+		// it is made before it is asked for.
+		struct DepthOfField
+		{
+			float radius{};	// of the lens, in voxels: 0 for none
+			float focus{ 200.0f };	// how far away it is sharp, along the view, in voxels
+		};
+		DepthOfField depthOfField{};
 		float heatHaze{};	// 0 to 1: rising air shimmer above hot emissive surfaces
 		// Sharp along a band across the picture and softer above and below it, so that everything looks small. All of these are
 		// shares of the picture's height. No blur, no cost.
@@ -298,6 +309,11 @@ namespace ax::microvoxel
 		using PassTiming = std::function<const wgpu::PassTimestampWrites*(const char*)>;
 		void encode(wgpu::CommandEncoder&, const Target&, const PassTiming& = {});
 
+		// Asks how far away what is seen at a place in the picture is, along the view: 0 to 1 from its top left. The next frame that is
+		// encoded finds out, and some frames later `measured` has it, once, in voxels. 1e4 or more where nothing is seen.
+		void measure(glm::vec2 at) { m_measure.asked = at; }
+		std::optional<float> measured();
+
 		const RendererStats& stats() const noexcept { return m_stats; }
 		static constexpr std::uint32_t max_parts{ 16384 };
 		static constexpr std::uint32_t max_lights{ 1024 };
@@ -327,6 +343,8 @@ namespace ax::microvoxel
 		void make_clouds();
 		void make_turning();
 		void make_gather();
+		void make_lens();
+		void make_measure();
 		wgpu::RenderPipeline tonemap_pipeline(wgpu::TextureFormat, std::uint32_t samples);
 
 		wgpu::Device m_device{};
@@ -372,6 +390,16 @@ namespace ax::microvoxel
 
 		std::uint32_t m_frame{ 1000 };
 		bool m_hasHistory{};
+		struct Measure
+		{
+			std::optional<glm::vec2> asked{};
+			bool encoded{};
+			std::shared_ptr<std::atomic<int>> mapped{};	// 1 once it is, 2 if it cannot be
+			ComputePass pass{};
+			wgpu::BindGroupLayout layout{};
+			gpu::TrackedBuffer where{}, out{}, back{};
+		};
+		Measure m_measure{};
 		std::uint32_t m_gathered{};	// frames in the mean so far
 		glm::vec3 m_previousCamera{};
 		glm::vec2 m_previousTangents{};
@@ -401,7 +429,7 @@ namespace ax::microvoxel
 		std::array<wgpu::BindGroup, 3> m_tonemapGroups{};
 
 		wgpu::RenderPipeline m_partPipeline{}, m_particlePipeline{}, m_bloomFirst{}, m_bloomDown{}, m_bloomUp{};
-		ComputePass m_moveParticles{}, m_splat{}, m_see{}, m_seeCut{}, m_seeBoxCut{}, m_collect{}, m_sizeDispatch{}, m_light{}, m_filterNear{}, m_filterFar{}, m_scatter{}, m_compose{}, m_steady{}, m_warp{}, m_tilt{}, m_tiltFill{}, m_sky{}, m_cloudSky{}, m_cloudCompose{}, m_steadyTurning{}, m_gather{};
+		ComputePass m_moveParticles{}, m_splat{}, m_see{}, m_seeCut{}, m_seeBoxCut{}, m_collect{}, m_sizeDispatch{}, m_light{}, m_filterNear{}, m_filterFar{}, m_scatter{}, m_compose{}, m_steady{}, m_warp{}, m_tilt{}, m_tiltFill{}, m_sky{}, m_cloudSky{}, m_cloudCompose{}, m_steadyTurning{}, m_gather{}, m_lens{}, m_lensFill{};
 		wgpu::ShaderModule m_tonemapShader{};
 		wgpu::PipelineLayout m_tonemapPipelineLayout{};
 		struct TonemapPipeline

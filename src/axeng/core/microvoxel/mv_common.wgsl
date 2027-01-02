@@ -4,12 +4,12 @@
 struct Frame
 {
 	camera: vec4f,	// w: near plane
-	forward: vec4f,
+	forward: vec4f,	// w: how far along x the lens has moved the eye from where it stands
 	right: vec4f,	// w: tangent of half the horizontal field of view
 	up: vec4f,	// w: tangent of half the vertical field of view
-	previousCamera: vec4f,
+	previousCamera: vec4f,	// w: the same along z
 	previousTangents: vec4f,	// xy: last frame's; z: 0 when there is no last frame; w: how many times as long a settled face waits to be lit
-	jitter: vec4f,	// xy: this frame's, in clip space
+	jitter: vec4f,	// xy: this frame's, in clip space; for depth of field z: how far something very close is spread (pixels, times its distance), w: one over the distance that is sharp
 	sun: vec4f,	// towards the sun; w: tangent of its angular radius
 	sunColour: vec4f,	// light on a surface facing it, over pi; w: voxels a metre
 	skyTop: vec4f,	// w: clouds

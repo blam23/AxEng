@@ -115,6 +115,12 @@ proportion to what it gives. Where a cell's lights change quickly, faces remembe
 looks like a model of one. By its `depth` it goes by where things stand, so that something tall in the band is sharp all the way up. It is
 off while its `blur` is 0.
 
+### Depth of field
+`Settings::depthOfField` is a lens: what is at its `focus` is sharp, and the rest softer the further it is from there and the wider the lens.
+With `gather` each frame is drawn from another point of the lens, which gives what a camera would, edges and all; bright things become discs, and
+a wide lens wants more frames. Without, it is made up from one picture and its distances, for seeing it move. `Renderer::measure` asks how
+far away something in the picture is, to focus there. None of it is made before it is asked for.
+
 ### Shocks
 `Renderer::shocks()` bends the picture along the edge of a growing ball and sends a ripple over water and puddles. Fill it
 again every frame, growing the radius and fading the strength. It is done after temporal anti-aliasing, so nothing is left

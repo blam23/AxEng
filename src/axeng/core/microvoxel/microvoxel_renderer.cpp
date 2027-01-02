@@ -1,5 +1,8 @@
 #include "microvoxel_renderer.h"
 
+#include "axeng/core/gpu_wait.h"
+
+#include <glm/gtc/constants.hpp>
 #include <tracy/Tracy.hpp>
 
 #include <spdlog/spdlog.h>
@@ -40,6 +43,12 @@ namespace
 	constexpr unsigned char s_gather_shader[] = {
 #embed "mv_gather.wgsl"
 	};
+	constexpr unsigned char s_lens_shader[] = {
+#embed "mv_lens.wgsl"
+	};
+	constexpr unsigned char s_measure_shader[] = {
+#embed "mv_measure.wgsl"
+	};
 	constexpr unsigned char s_sky_shader[] = {
 #embed "mv_sky.wgsl"
 	};
@@ -58,7 +67,7 @@ fn seen_sky(d: vec3f, pixel: vec2u) -> vec4f
 {
 	// Mirrors look steeply up and need no more than what is overhead. Here it goes on to the horizon, where it all draws together.
 	let far = d.xz * (9.0 / (max(d.y, 0.0) + 0.06));
-	let shifted = frame.camera.xyz + vec3f(1.0, 0.0, 1.0) * (far - d.xz / max(d.y, 0.25) * 9.0).xxy * frame.sunColour.w;
+	let shifted = frame.camera.xyz - vec3f(frame.forward.w, 0.0, frame.previousCamera.w) + vec3f(1.0, 0.0, 1.0) * (far - d.xz / max(d.y, 0.25) * 9.0).xxy * frame.sunColour.w;
 	return vec4f(mix(frame.skyHorizon.rgb, mirrored_sky(shifted, d), smoothstep(0.0, 0.16, d.y)), 1.0);
 }
 )" };
@@ -875,6 +884,29 @@ void ax::microvoxel::Renderer::upload_frame(const Target& target)
 		frame.jitter = { (halton(index, 2) - 0.5f) * 2.0f / static_cast<float>(m_width),
 			(halton(index, 3) - 0.5f) * 2.0f / static_cast<float>(m_height), 0.0f, 0.0f };
 	}
+	if (const auto& lens{ settings.depthOfField }; lens.radius > 0.0f)
+	{
+		const float focus{ std::max(lens.focus, 1.0f) };
+		if (settings.gather)
+		{
+			// From another point of the lens, with the picture shifted so that what is in focus stays where it is.
+			const double index{ static_cast<double>(m_gathered) + 0.5 };
+			const float away{ lens.radius * std::sqrt(static_cast<float>(glm::fract(index * 0.7548776662466927))) };
+			const float angle{ glm::two_pi<float>() * static_cast<float>(glm::fract(index * 0.5698402909980532)) };
+			const glm::vec2 at{ away * std::cos(angle), away * std::sin(angle) };
+			const auto moved{ right * at.x + up * at.y };
+			frame.camera += glm::vec4{ moved, 0.0f };
+			frame.forward.w = moved.x;
+			frame.previousCamera.w = moved.z;
+			frame.jitter.x += at.x / (focus * tanX);
+			frame.jitter.y += at.y / (focus * tanY);
+		}
+		else
+		{
+			frame.jitter.z = lens.radius / tanY * static_cast<float>(m_height) * 0.5f;
+			frame.jitter.w = 1.0f / focus;
+		}
+	}
 	frame.sun = { glm::normalize(settings.sunDirection), settings.sunSoftness };
 	frame.sunColour = { settings.sunColour, settings.voxelsPerMetre };
 	frame.skyTop = { settings.skyTop, std::clamp(settings.clouds, 0.0f, 1.0f) };
@@ -1048,7 +1080,7 @@ void ax::microvoxel::Renderer::make_gather()
 		using Sample = wgpu::TextureSampleType;
 		m_gatherLayout = create_layout(m_device, "Microvoxel gather", { buffer_entry(0, wgpu::BufferBindingType::Uniform), texture_entry(1, Sample::Float),
 			texture_entry(2, Sample::UnfilterableFloat), storage_entry(3, wgpu::TextureFormat::RGBA32Float), storage_entry(4, s_hdr) });
-		m_gatherBuffer = create_buffer(m_device, "Microvoxel gather", sizeof(glm::uvec4), wgpu::BufferUsage::Uniform);
+		m_gatherBuffer = create_buffer(m_device, "Microvoxel gather", sizeof(glm::vec4), wgpu::BufferUsage::Uniform);
 		const auto shader{ create_shader(m_device, joined({ text(s_common), text(s_gather_shader) }), "Microvoxel gather") };
 		m_gather = { create_compute(m_device, shader, create_pipeline_layout(m_device, { m_sceneLayout, m_gatherLayout }), "gather", m_steady.timing), m_steady.timing };
 	}
@@ -1056,6 +1088,54 @@ void ax::microvoxel::Renderer::make_gather()
 	for (auto& sum : m_sums) sum = create_texture(m_device, "Microvoxel gather", m_width, m_height, wgpu::TextureFormat::RGBA32Float, wgpu::TextureUsage::StorageBinding);
 	for (std::size_t i{}; i < 2; ++i)
 		m_gatherGroups[i] = create_group(m_device, m_gatherLayout, "Microvoxel gather", { bind(0, m_gatherBuffer), bind(1, m_colour), bind(2, m_sums[1 - i]), bind(3, m_sums[i]), bind(4, m_history[i]) });
+}
+
+void ax::microvoxel::Renderer::make_lens()
+{
+	if (m_lens.pipeline) return;
+	ZoneScopedN("Microvoxel::make_lens");
+	constexpr const char* s_timing{ "GPU ms: mv depth of field" };
+	const auto shader{ create_shader(m_device, joined({ text(s_common), text(s_lens_shader) }), "Microvoxel depth of field") };
+	const auto layout{ create_pipeline_layout(m_device, { m_sceneLayout, m_tiltLayout }) };
+	m_lens = { create_compute(m_device, shader, layout, "blur", s_timing), s_timing };
+	m_lensFill = { create_compute(m_device, shader, layout, "fill", s_timing), s_timing };
+}
+
+void ax::microvoxel::Renderer::make_measure()
+{
+	if (m_measure.pass.pipeline) return;
+	ZoneScopedN("Microvoxel::make_measure");
+	auto& one{ m_measure };
+	one.layout = create_layout(m_device, "Microvoxel measure", { buffer_entry(0, wgpu::BufferBindingType::Uniform), texture_entry(1, wgpu::TextureSampleType::UnfilterableFloat),
+		buffer_entry(2, wgpu::BufferBindingType::Storage) });
+	one.where = create_buffer(m_device, "Microvoxel measure", sizeof(glm::vec4), wgpu::BufferUsage::Uniform);
+	one.out = create_buffer(m_device, "Microvoxel measure", 4, wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopySrc);
+	one.back = create_buffer(m_device, "Microvoxel measured", 4, wgpu::BufferUsage::MapRead);
+	const auto shader{ create_shader(m_device, joined({ text(s_common), text(s_measure_shader) }), "Microvoxel measure") };
+	one.pass = { create_compute(m_device, shader, create_pipeline_layout(m_device, { m_sceneLayout, one.layout }), "measure", m_see.timing), m_see.timing };
+}
+
+std::optional<float> ax::microvoxel::Renderer::measured()
+{
+	auto& one{ m_measure };
+	if (!one.encoded) return std::nullopt;
+	const wgpu::Buffer& back{ one.back };
+	if (!one.mapped)
+	{
+		one.mapped = std::make_shared<std::atomic<int>>(0);
+		back.MapAsync(wgpu::MapMode::Read, 0, 4, wgpu::CallbackMode::AllowSpontaneous,
+			[mapped = one.mapped](wgpu::MapAsyncStatus status, wgpu::StringView) { mapped->store(status == wgpu::MapAsyncStatus::Success ? 1 : 2); });
+	}
+	poll_device(m_device);
+	const int done{ one.mapped->load() };
+	if (!done) return std::nullopt;
+	one.encoded = false;
+	one.mapped.reset();
+	if (done != 1) return std::nullopt;
+	float out{};
+	if (const auto* data{ back.GetConstMappedRange(0, 4) }) std::memcpy(&out, data, 4);
+	back.Unmap();
+	return out > 0.0f ? std::optional{ out } : std::nullopt;
 }
 
 void ax::microvoxel::Renderer::resize(std::uint32_t width, std::uint32_t height)
@@ -1260,6 +1340,15 @@ void ax::microvoxel::Renderer::encode(wgpu::CommandEncoder& encoder, const Targe
 	const bool hasCylinderCut{ m_settings.cutRadius > 0.0f || m_settings.moreCuts[0].w > 0.0f };
 	const auto& seePass{ hasBoxCut ? m_seeBoxCut : (hasCylinderCut ? m_seeCut : m_see) };
 	dispatch(seePass, m_knownGroup, &m_seeGroup, tiles);
+	if (m_measure.asked && !m_measure.encoded)
+	{
+		make_measure();
+		const glm::vec4 where{ *std::exchange(m_measure.asked, std::nullopt), 0.0f, 0.0f };
+		m_queue.WriteBuffer(m_measure.where, 0, &where, sizeof where);
+		dispatch(m_measure.pass, create_group(m_device, m_measure.layout, "Microvoxel measure", { bind(0, m_measure.where), bind(1, m_seenDistance), bind(2, m_measure.out) }), nullptr, { 1, 1 });
+		encoder.CopyBufferToBuffer(m_measure.out, 0, m_measure.back, 0, 4);
+		m_measure.encoded = true;
+	}
 	dispatch(m_collect, m_faceGroup, &m_collectGroup, tiles);
 	dispatch(m_sizeDispatch, m_faceGroup, nullptr, { 1, 1 });
 	encoder.CopyBufferToBuffer(m_visibleBuffer, 16, m_indirectBuffer, 0, 12);
@@ -1286,7 +1375,7 @@ void ax::microvoxel::Renderer::encode(wgpu::CommandEncoder& encoder, const Targe
 	if (m_settings.gather)
 	{
 		make_gather();
-		const glm::uvec4 gathered{ m_gathered++, 0u, 0u, 0u };
+		const glm::vec4 gathered{ static_cast<float>(m_gathered++), m_settings.depthOfField.radius > 0.0f ? 12.0f : 1.0f, 0.0f, 0.0f };
 		m_queue.WriteBuffer(m_gatherBuffer, 0, &gathered, sizeof gathered);
 		dispatch(m_gather, m_gatherGroups[m_flip], nullptr, tiles);
 	}
@@ -1313,14 +1402,22 @@ void ax::microvoxel::Renderer::encode(wgpu::CommandEncoder& encoder, const Targe
 		pass.End();
 	} };
 	std::size_t source{ steady && !warped ? m_flip : 2u };
-	if (m_settings.tiltShift.blur > 0.0f)
+	const bool lens{ m_settings.depthOfField.radius > 0.0f && !m_settings.gather }, tilts{ m_settings.tiltShift.blur > 0.0f };
+	if ((lens || tilts) && !m_canTilt)
 	{
-		if (!m_canTilt)
-		{
-			m_tilted = create_texture(m_device, "Microvoxel tilt-shift", m_width, m_height, s_hdr, wgpu::TextureUsage::StorageBinding);
-			m_canTilt = true;
-			create_target_groups();
-		}
+		m_tilted = create_texture(m_device, "Microvoxel tilt-shift", m_width, m_height, s_hdr, wgpu::TextureUsage::StorageBinding);
+		m_canTilt = true;
+		create_target_groups();
+	}
+	if (lens)
+	{
+		make_lens();
+		dispatch(m_lens, m_tiltGroups[source], nullptr, tiles);
+		dispatch(m_lensFill, m_tiltFillGroup, nullptr, tiles);
+		source = 2;
+	}
+	if (tilts)
+	{
 		dispatch(m_tilt, m_tiltGroups[source], nullptr, tiles);
 		dispatch(m_tiltFill, m_tiltFillGroup, nullptr, tiles);
 		source = 2;

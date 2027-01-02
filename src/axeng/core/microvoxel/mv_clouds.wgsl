@@ -212,6 +212,7 @@ fn seen_sky(d: vec3f, pixel: vec2u) -> vec4f
 	let p = frame.camera.xyz;
 	let spread = fract(52.9829189 * fract(dot(vec2f(pixel), vec2f(0.06711056, 0.00583715))));
 	let clouds = deep_clouds(p, d, fract(spread + 0.61803399 * f32(frame.size.z & 1023u)));
-	let stars = star_light(p.xz / frame.sunColour.w + d.xz * (9.0 / (max(d.y, 0.0) + 0.06))) * smoothstep(0.0, 0.16, d.y);
+	// Too far away to shift from one side of a lens to the other.
+	let stars = star_light((p.xz - vec2f(frame.forward.w, frame.previousCamera.w)) / frame.sunColour.w + d.xz * (9.0 / (max(d.y, 0.0) + 0.06))) * smoothstep(0.0, 0.16, d.y);
 	return vec4f((sky(d) + stars) * (1.0 - clouds.a) + clouds.rgb, 1.0 - clouds.a);
 }
